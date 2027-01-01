@@ -228,6 +228,8 @@ def default_state():
         "turn_stop_reasons": [],
         "replay_updates": [],
         "turn1_received": False,
+        "split_prefix_sent": False,
+        "eof_turn_received": False,
         "model": "gemini-4-carbon",
         "thought_level": "medium",
         "mode": "default",
@@ -376,6 +378,7 @@ def main():
 
     pending_perm = None
     held_cancel_prompt = None
+    split_prefix_closing = None
     issued_tool_first_perm_ids = set()
 
     for raw_line in sys.stdin:
@@ -723,7 +726,8 @@ def main():
 
             if mode == "tool_first_permission":
                 # Emit session/request_permission directly with ZERO text/thought/user chunks
-                # and NO messageId. Write marker_path ONLY if explicitly approved.
+                # and NO messageId (except optional untagged private thought when requested by
+                # transcript qualification tests). Write marker_path ONLY if explicitly approved.
                 perm_id = f"perm-tf-{turn_num}"
                 tc_id = f"tc-tf-{turn_num}"
                 marker_path = ctrl.get("tool_marker_path")
@@ -738,6 +742,14 @@ def main():
                     "marker_path": marker_path,
                     "cancel_received": False,
                 }
+                if ctrl.get("emit_thought_before_tool_first"):
+                    send_update(
+                        sid,
+                        {
+                            "sessionUpdate": "agent_thought_chunk",
+                            "content": {"type": "text", "text": "SECRET_TOOL_THOUGHT"},
+                        },
+                    )
                 send_json(
                     {
                         "jsonrpc": "2.0",
@@ -1031,6 +1043,206 @@ def main():
                             },
                         },
                     )
+                continue
+
+            if mode == "stream_held_with_thought" and turn_num == 1:
+                user_replay = {
+                    "update": {
+                        "sessionUpdate": "user_message_chunk",
+                        "messageId": "msg-stream-1",
+                        "content": {"type": "text", "text": prompt_text},
+                    },
+                    "_meta": {"clientRequestId": client_req_id} if client_req_id else None,
+                }
+                thought_1 = {
+                    "update": {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": {"type": "text", "text": "PRIVATE_REASONING_T1"},
+                    },
+                }
+                part_1 = {
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": "msg-stream-reply-1",
+                        "content": {"type": "text", "text": "part-1 "},
+                    },
+                }
+                thought_2 = {
+                    "update": {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": {"type": "text", "text": "PRIVATE_REASONING_T1_FINAL"},
+                    },
+                }
+                part_2 = {
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": "msg-stream-reply-1",
+                        "content": {"type": "text", "text": "part-2"},
+                    },
+                }
+
+                def _rec_stream_replay(st):
+                    st["replay_updates"] = [
+                        user_replay,
+                        thought_1,
+                        part_1,
+                        thought_2,
+                        part_2,
+                    ]
+
+                mutate_state(_rec_stream_replay)
+                send_update(sid, user_replay["update"], user_replay["_meta"])
+                send_update(sid, thought_1["update"])
+                send_update(sid, part_1["update"])
+                send_update(
+                    sid,
+                    {
+                        "sessionUpdate": "usage_update",
+                        "used": 1234,
+                        "size": 200000,
+                    },
+                )
+
+                def _finish_stream(session_id_val, prompt_rpc_id_val):
+                    deadline = time.monotonic() + 30.0
+                    while time.monotonic() < deadline and os.path.exists(CONTROL_PATH):
+                        if read_control().get("release_stream_turn_1"):
+                            send_update(session_id_val, thought_2["update"])
+                            send_update(session_id_val, part_2["update"])
+                            finish_active_prompt_counter()
+                            send_result(prompt_rpc_id_val, {"stopReason": "end_turn"})
+                            return
+                        time.sleep(0.015)
+
+                threading.Thread(
+                    target=_finish_stream, args=(sid, rpc_id), daemon=True
+                ).start()
+                continue
+
+            if mode == "split_old_coalesced_fresh":
+                if turn_num == 1:
+                    m1_part1_update = {
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": "M1",
+                        "content": {"type": "text", "text": "old-a "},
+                    }
+                    m1_part2_update = {
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": "M1",
+                        "content": {"type": "text", "text": "old-b"},
+                    }
+                    send_update(sid, m1_part1_update)
+                    finish_active_prompt_counter()
+                    send_result(rpc_id, {"stopReason": "end_turn"})
+
+                    m1_part2_line = json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {"sessionId": sid, "update": m1_part2_update},
+                        },
+                        separators=(",", ":"),
+                    )
+                    prefix_bytes = m1_part2_line[:-1].encode("utf-8")
+                    split_prefix_closing = m1_part2_line[-1:] + "\n"
+                    with stdout_lock:
+                        sys.stdout.flush()
+                        os.write(sys.stdout.fileno(), prefix_bytes)
+
+                    def _rec_split_t1(st):
+                        st["replay_updates"] = [
+                            {
+                                "update": {
+                                    "sessionUpdate": "user_message_chunk",
+                                    "content": {"type": "text", "text": prompt_text},
+                                }
+                            },
+                            {"update": m1_part1_update},
+                            {
+                                "update": {
+                                    "sessionUpdate": "agent_thought_chunk",
+                                    "content": {"type": "text", "text": "REPLAY_SECRET_SPLIT"},
+                                }
+                            },
+                            {"update": m1_part2_update},
+                        ]
+                        st["split_prefix_sent"] = True
+
+                    mutate_state(_rec_split_t1)
+                    continue
+
+                if turn_num == 2:
+                    m2_update = {
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": "M2",
+                        "content": {"type": "text", "text": "fresh-reply"},
+                    }
+                    m2_line = json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {"sessionId": sid, "update": m2_update},
+                        },
+                        separators=(",", ":"),
+                    )
+                    coalesced = ((split_prefix_closing or "") + m2_line + "\n").encode("utf-8")
+                    split_prefix_closing = None
+                    with stdout_lock:
+                        sys.stdout.flush()
+                        os.write(sys.stdout.fileno(), coalesced)
+
+                    def _rec_split_t2(st):
+                        st["replay_updates"].extend(
+                            [
+                                {
+                                    "update": {
+                                        "sessionUpdate": "user_message_chunk",
+                                        "content": {"type": "text", "text": prompt_text},
+                                    }
+                                },
+                                {"update": m2_update},
+                            ]
+                        )
+
+                    mutate_state(_rec_split_t2)
+                    finish_active_prompt_counter()
+                    send_result(rpc_id, {"stopReason": "end_turn"})
+                    continue
+
+            if mode == "eof_inconclusive_any":
+                def _rec_eof_any(st):
+                    st["replay_updates"] = [
+                        {
+                            "update": {
+                                "sessionUpdate": "user_message_chunk",
+                                "content": {"type": "text", "text": prompt_text},
+                            }
+                        },
+                        {
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "messageId": f"msg-eof-replay-{turn_num}",
+                                "content": {
+                                    "type": "text",
+                                    "text": "Visible replay text after EOF",
+                                },
+                            }
+                        },
+                    ]
+                    st["eof_turn_received"] = True
+
+                mutate_state(_rec_eof_any)
+
+                def _watch_drop_any():
+                    deadline = time.monotonic() + 30.0
+                    while time.monotonic() < deadline and os.path.exists(CONTROL_PATH):
+                        if read_control().get("drop_now"):
+                            with stdout_lock:
+                                sys.stdout.flush()
+                            os._exit(0)
+                        time.sleep(0.015)
+
+                threading.Thread(target=_watch_drop_any, daemon=True).start()
                 continue
 
             # Default "normal" mode
@@ -5073,4 +5285,730 @@ fn acp_tool_first_pending_permission_interrupt_and_busy_teardown_recovery() {
             .all(|s| s["id"] != hosted_id),
         "decommissioned ACP session must disappear from /api/v1/sessions: {sessions}"
     );
+}
+
+// ===========================================================================
+// Scenario 14: ACP Transcript Streaming, Private Reasoning Exclusion,
+//              session/load Replay Zero Duplication, session/resume Partial & ?limit=
+// ===========================================================================
+
+#[test]
+fn acp_transcript_streaming_private_thought_exclusion_load_replay_resume_partial_and_limit() {
+    let session_uuid = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1";
+    let mut fx = QualificationFixture::new(json!({
+        "session_id": session_uuid,
+        "prompt_mode": "stream_held_with_thought",
+        "release_stream_turn_1": false,
+    }));
+
+    fx.set_acp_opt_in(true);
+    let hosted_id = fx.spin_up_acp_ok("qual-tx-stream");
+    let prompt_path = format!("{SESSIONS}/{hosted_id}/prompt");
+    let queue_path = format!("{SESSIONS}/{hosted_id}/queue");
+    let tx_path = format!("{SESSIONS}/{hosted_id}/transcript");
+
+    // 1. Freshly spun-up ACP seat returns verified empty 200 transcript.
+    let initial = check(fx.owner_request("GET", &tx_path, None), 200);
+    assert_eq!(initial["session_id"], hosted_id);
+    assert_eq!(initial["resolved_session_id"], session_uuid);
+    assert_eq!(initial["turns"], json!([]));
+    assert_eq!(initial["total_turns"], 0);
+    assert!(initial["context_usage"].is_null());
+    assert!(initial["quota_usage"].is_null());
+    assert_eq!(initial["transcript_availability"], "available");
+    assert_eq!(initial["transcript_truncated"], false);
+    assert_eq!(initial["is_busy"], false);
+    assert_eq!(initial["in_flight_unconfirmed"], false);
+    assert_eq!(initial["queue"], json!([]));
+    assert_eq!(initial["uncertain_permission_fences"], json!([]));
+    assert_eq!(initial["uncertain_permission_fences_count"], 0);
+
+    // 2. Turn 1 held mid-stream after agent_thought_chunk + partial agent_message_chunk("part-1 ").
+    check(
+        fx.owner_request(
+            "POST",
+            &prompt_path,
+            Some(json!({"prompt": "Operator turn 1 prompt"})),
+        ),
+        200,
+    );
+
+    let mut mid_tx = Value::Null;
+    wait_until(
+        Duration::from_secs(5),
+        "mid-stream GET /transcript shows Operator prompt + partial 'part-1 ' while busy",
+        || {
+            drain_ready_session_queues(fx.state());
+            let body = check(fx.owner_request("GET", &tx_path, None), 200);
+            let turns = body["turns"].as_array().unwrap();
+            if turns.len() == 2
+                && turns[1]["content"] == "part-1 "
+                && body["context_usage"]["used_tokens"] == 1234
+            {
+                mid_tx = body;
+                true
+            } else {
+                false
+            }
+        },
+    );
+    assert_eq!(mid_tx["transcript_availability"], "available");
+    assert_eq!(mid_tx["is_busy"], true);
+    assert_eq!(mid_tx["total_turns"], 2);
+    assert_eq!(mid_tx["turns"][0]["index"], 0);
+    assert_eq!(mid_tx["turns"][0]["role"], "user");
+    assert_eq!(mid_tx["turns"][0]["content"], "Operator turn 1 prompt");
+    assert!(mid_tx["turns"][0].get("thinking").is_none());
+    assert_eq!(mid_tx["turns"][1]["index"], 1);
+    assert_eq!(mid_tx["turns"][1]["role"], "assistant");
+    assert_eq!(mid_tx["turns"][1]["content"], "part-1 ");
+    assert!(mid_tx["turns"][1].get("thinking").is_none());
+    assert_eq!(
+        mid_tx["context_usage"],
+        json!({"used_tokens": 1234, "max_tokens": 200000, "source": "reported"})
+    );
+    assert!(
+        !mid_tx.to_string().contains("PRIVATE_REASONING"),
+        "private reasoning leaked into mid-stream transcript: {mid_tx}"
+    );
+
+    // 3. Release final chunk ("part-2") + PromptResult -> repeated polls return exact 2 turns once.
+    fx.update_control(json!({
+        "session_id": session_uuid,
+        "prompt_mode": "stream_held_with_thought",
+        "release_stream_turn_1": true,
+    }));
+    wait_until(
+        Duration::from_secs(5),
+        "Turn 1 settles idle with full streamed assistant reply",
+        || {
+            drain_ready_session_queues(fx.state());
+            let q = check(fx.owner_request("GET", &queue_path, None), 200);
+            q["queue"].as_array().unwrap().is_empty() && q["is_busy"] == false
+        },
+    );
+    for _ in 0..2 {
+        let settled = check(fx.owner_request("GET", &tx_path, None), 200);
+        assert_eq!(settled["transcript_availability"], "available");
+        assert_eq!(settled["is_busy"], false);
+        assert_eq!(settled["total_turns"], 2);
+        let turns = settled["turns"].as_array().unwrap();
+        assert_eq!(turns.len(), 2, "{settled}");
+        assert_eq!(turns[0]["role"], "user");
+        assert_eq!(turns[0]["content"], "Operator turn 1 prompt");
+        assert_eq!(turns[1]["role"], "assistant");
+        assert_eq!(turns[1]["content"], "part-1 part-2");
+        assert!(turns[0].get("thinking").is_none());
+        assert!(turns[1].get("thinking").is_none());
+        assert!(
+            !settled.to_string().contains("PRIVATE_REASONING"),
+            "private reasoning leaked into settled transcript: {settled}"
+        );
+    }
+
+    // 4. Simulate Hub restart -> boot reconciliation via exact-session `session/load` replays
+    //    history (including agent_thought_chunk) with ZERO duplicates and ZERO private reasoning.
+    fx.update_control(json!({
+        "session_id": session_uuid,
+        "prompt_mode": "normal",
+    }));
+    fx.simulate_hub_restart_and_reconcile();
+    assert_eq!(fx.mock_state()["session_load_count"], 1);
+    assert_eq!(fx.mock_state()["session_load_ids"], json!([session_uuid]));
+
+    let replayed = check(fx.owner_request("GET", &tx_path, None), 200);
+    assert_eq!(replayed["transcript_availability"], "available");
+    assert_eq!(replayed["is_busy"], false);
+    assert_eq!(replayed["total_turns"], 2);
+    let replayed_turns = replayed["turns"].as_array().unwrap();
+    assert_eq!(replayed_turns.len(), 2, "{replayed}");
+    assert_eq!(replayed_turns[0]["role"], "user");
+    assert_eq!(replayed_turns[0]["content"], "Operator turn 1 prompt");
+    assert_eq!(replayed_turns[1]["role"], "assistant");
+    assert_eq!(replayed_turns[1]["content"], "part-1 part-2");
+    assert!(
+        !replayed.to_string().contains("PRIVATE_REASONING"),
+        "private reasoning leaked after session/load replay: {replayed}"
+    );
+
+    // 5. Send Turn 2 and verify bounded `?limit=` tail slicing preserves `total_turns` & indices.
+    check(
+        fx.owner_request(
+            "POST",
+            &prompt_path,
+            Some(json!({"prompt": "Operator turn 2 prompt"})),
+        ),
+        200,
+    );
+    wait_until(
+        Duration::from_secs(5),
+        "Turn 2 settles idle after session/load",
+        || {
+            drain_ready_session_queues(fx.state());
+            let q = check(fx.owner_request("GET", &queue_path, None), 200);
+            fx.mock_state()["prompt_count"] == 2
+                && q["queue"].as_array().unwrap().is_empty()
+                && q["is_busy"] == false
+        },
+    );
+    let limited = check(
+        fx.owner_request("GET", &format!("{tx_path}?limit=2"), None),
+        200,
+    );
+    assert_eq!(limited["total_turns"], 4);
+    let limited_turns = limited["turns"].as_array().unwrap();
+    assert_eq!(limited_turns.len(), 2);
+    assert_eq!(limited_turns[0]["index"], 2);
+    assert_eq!(limited_turns[0]["role"], "user");
+    assert_eq!(limited_turns[0]["content"], "Operator turn 2 prompt");
+    assert_eq!(limited_turns[1]["index"], 3);
+    assert_eq!(limited_turns[1]["role"], "assistant");
+    assert_eq!(limited_turns[1]["content"], "Ack: Operator turn 2 prompt");
+
+    let all_tx = check(
+        fx.owner_request("GET", &format!("{tx_path}?limit=all"), None),
+        200,
+    );
+    assert_eq!(all_tx["total_turns"], 4);
+    assert_eq!(all_tx["turns"].as_array().unwrap().len(), 4);
+
+    // 6. Explicit POST /hosted-sessions/:id/restart (`session/resume`) honestly reports
+    //    `transcript_availability == "partial"`, then cleanly displays a new turn.
+    check(
+        fx.owner_request(
+            "POST",
+            &format!("/api/v1/hosted-sessions/{hosted_id}/restart"),
+            None,
+        ),
+        200,
+    );
+    assert_eq!(fx.mock_state()["session_resume_count"], 1);
+    let post_resume = check(fx.owner_request("GET", &tx_path, None), 200);
+    assert_eq!(post_resume["transcript_availability"], "partial");
+    assert_eq!(post_resume["turns"], json!([]));
+    assert_eq!(post_resume["total_turns"], 0);
+    assert_eq!(post_resume["resolved_session_id"], session_uuid);
+
+    check(
+        fx.owner_request(
+            "POST",
+            &prompt_path,
+            Some(json!({"prompt": "Post-resume turn 3"})),
+        ),
+        200,
+    );
+    wait_until(
+        Duration::from_secs(5),
+        "Turn 3 after session/resume settles idle",
+        || {
+            drain_ready_session_queues(fx.state());
+            let q = check(fx.owner_request("GET", &queue_path, None), 200);
+            fx.mock_state()["prompt_count"] == 3
+                && q["queue"].as_array().unwrap().is_empty()
+                && q["is_busy"] == false
+        },
+    );
+    let after_resume_turn = check(fx.owner_request("GET", &tx_path, None), 200);
+    assert_eq!(after_resume_turn["transcript_availability"], "partial");
+    assert_eq!(after_resume_turn["total_turns"], 2);
+    assert_eq!(after_resume_turn["turns"][0]["role"], "user");
+    assert_eq!(
+        after_resume_turn["turns"][0]["content"],
+        "Post-resume turn 3"
+    );
+    assert_eq!(after_resume_turn["turns"][1]["role"], "assistant");
+    assert_eq!(
+        after_resume_turn["turns"][1]["content"],
+        "Ack: Post-resume turn 3"
+    );
+}
+
+// ===========================================================================
+// Scenario 15: End-to-End Split Old Reply + Coalesced Fresh Reply +
+//              session/load Replay Zero Duplication
+// ===========================================================================
+
+#[test]
+fn acp_transcript_split_old_reply_coalesced_fresh_reply_and_load_replay_zero_duplication() {
+    let session_uuid = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee2";
+    let mut fx = QualificationFixture::new(json!({
+        "session_id": session_uuid,
+        "prompt_mode": "split_old_coalesced_fresh",
+    }));
+
+    fx.set_acp_opt_in(true);
+    let hosted_id = fx.spin_up_acp_ok("qual-tx-split");
+    let prompt_path = format!("{SESSIONS}/{hosted_id}/prompt");
+    let queue_path = format!("{SESSIONS}/{hosted_id}/queue");
+    let tx_path = format!("{SESSIONS}/{hosted_id}/transcript");
+
+    // 1. Send Turn 1 -> emits M1 part 1 ("old-a "), finishes Turn 1, and prefix-buffers M1
+    //    part 2 ("old-b") minus closing bytes into stdout BEFORE Turn 2 arrives.
+    check(
+        fx.owner_request("POST", &prompt_path, Some(json!({"prompt": "P1"}))),
+        200,
+    );
+    wait_until(
+        Duration::from_secs(5),
+        "Turn 1 settles and mock writes pre-cut M1 part 2 prefix bytes",
+        || {
+            drain_ready_session_queues(fx.state());
+            let q = check(fx.owner_request("GET", &queue_path, None), 200);
+            fx.mock_state()["split_prefix_sent"] == true
+                && q["queue"].as_array().unwrap().is_empty()
+                && q["is_busy"] == false
+        },
+    );
+    let after_t1 = check(fx.owner_request("GET", &tx_path, None), 200);
+    assert_eq!(after_t1["total_turns"], 2);
+    assert_eq!(after_t1["turns"][0]["content"], "P1");
+    assert_eq!(after_t1["turns"][1]["content"], "old-a ");
+
+    // 2. Send Turn 2 -> acp-client pre-LF cut drains M1 part 2 prefix into Turn 1's epoch,
+    //    then mock writes M1 part 2 closing bytes AND M2 ("fresh-reply") in ONE coalesced write!
+    check(
+        fx.owner_request("POST", &prompt_path, Some(json!({"prompt": "P2"}))),
+        200,
+    );
+    wait_until(
+        Duration::from_secs(5),
+        "Turn 2 settles after coalesced split-old + fresh-reply write",
+        || {
+            drain_ready_session_queues(fx.state());
+            let q = check(fx.owner_request("GET", &queue_path, None), 200);
+            fx.mock_state()["prompt_count"] == 2
+                && q["queue"].as_array().unwrap().is_empty()
+                && q["is_busy"] == false
+        },
+    );
+
+    let assert_exact_four_turns = |label: &str, body: &Value| {
+        assert_eq!(
+            body["transcript_availability"], "available",
+            "{label}: {body}"
+        );
+        assert_eq!(body["total_turns"], 4, "{label}: {body}");
+        let turns = body["turns"].as_array().unwrap();
+        assert_eq!(turns.len(), 4, "{label}: {body}");
+        let pairs: Vec<(u64, &str, &str)> = turns
+            .iter()
+            .map(|t| {
+                assert!(t.get("thinking").is_none(), "{label}: {t}");
+                (
+                    t["index"].as_u64().unwrap(),
+                    t["role"].as_str().unwrap(),
+                    t["content"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                (0, "user", "P1"),
+                (1, "assistant", "old-a old-b"),
+                (2, "user", "P2"),
+                (3, "assistant", "fresh-reply"),
+            ],
+            "{label}: split old reply must stay in Turn 1 and coalesced fresh reply in Turn 2"
+        );
+        assert!(
+            !body.to_string().contains("REPLAY_SECRET_SPLIT"),
+            "{label}: private thought leaked: {body}"
+        );
+    };
+
+    let live_tx = check(fx.owner_request("GET", &tx_path, None), 200);
+    assert_exact_four_turns("live split+coalesced", &live_tx);
+
+    // 3. Simulate Hub restart (`session/load` replay of both turns) -> exact same 4 turns,
+    //    ZERO duplication!
+    fx.update_control(json!({
+        "session_id": session_uuid,
+        "prompt_mode": "normal",
+    }));
+    fx.simulate_hub_restart_and_reconcile();
+    assert_eq!(fx.mock_state()["session_load_count"], 1);
+    assert_eq!(fx.mock_state()["session_load_ids"], json!([session_uuid]));
+
+    let replayed_tx = check(fx.owner_request("GET", &tx_path, None), 200);
+    assert_exact_four_turns("post-restart session/load replay", &replayed_tx);
+}
+
+// ===========================================================================
+// Scenario 16: Tool-First Pending Permission Stop + Queued Successor Reply,
+//              Access/Wrong-Vendor/Replacement Isolation, S5 & Unconfirmed Parity,
+//              and Honest 503 Unavailable
+// ===========================================================================
+
+#[test]
+fn acp_transcript_tool_first_stop_isolation_uncertainty_parity_and_replacement_isolation() {
+    let session_uuid_1 = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee3";
+    let session_uuid_2 = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee4";
+    let mut fx = QualificationFixture::new(json!({
+        "session_id": session_uuid_1,
+        "prompt_mode": "tool_first_permission",
+        "emit_thought_before_tool_first": true,
+    }));
+    let marker = fx.cwd.join("tx_tool_first_marker.txt");
+    fx.update_control(json!({
+        "session_id": session_uuid_1,
+        "prompt_mode": "tool_first_permission",
+        "emit_thought_before_tool_first": true,
+        "tool_marker_path": marker.to_string_lossy().into_owned(),
+    }));
+
+    fx.set_acp_opt_in(true);
+    let persona = "qual-tx-iso";
+    let hosted_id = fx.spin_up_acp_ok(persona);
+    let prompt_path = format!("{SESSIONS}/{hosted_id}/prompt");
+    let queue_path = format!("{SESSIONS}/{hosted_id}/queue");
+    let perms_path = format!("{SESSIONS}/{hosted_id}/permissions");
+    let interrupt_path = format!("{SESSIONS}/{hosted_id}/interrupt");
+    let tx_path = format!("{SESSIONS}/{hosted_id}/transcript");
+
+    // -----------------------------------------------------------------------
+    // Part A: Tool-first pending permission (with private thought) cancelled by Stop
+    //         + queued successor Turn 2 visible reply once, zero tool side-effect
+    // -----------------------------------------------------------------------
+    check(
+        fx.owner_request(
+            "POST",
+            &prompt_path,
+            Some(json!({"prompt": "Turn 1 tool-first cancelled"})),
+        ),
+        200,
+    );
+    wait_until(
+        Duration::from_secs(5),
+        "tool-first permission perm-tf-1 arrives",
+        || {
+            drain_ready_session_queues(fx.state());
+            fx.permission_is_pending(&hosted_id, "perm-tf-1")
+        },
+    );
+
+    check(
+        fx.owner_request(
+            "POST",
+            &prompt_path,
+            Some(json!({"prompt": "Turn 2 queued successor"})),
+        ),
+        200,
+    );
+    fx.update_control(json!({
+        "session_id": session_uuid_1,
+        "prompt_mode": "normal",
+    }));
+
+    let stopped = check(fx.owner_request("POST", &interrupt_path, None), 200);
+    assert_eq!(stopped["interrupted"], true);
+    assert_eq!(stopped.get("turn_id"), Some(&Value::Null));
+
+    wait_until(
+        Duration::from_secs(5),
+        "queued successor Turn 2 completes and settles idle",
+        || {
+            drain_ready_session_queues(fx.state());
+            let q = check(fx.owner_request("GET", &queue_path, None), 200);
+            fx.mock_state()["prompt_count"] == 2
+                && q["queue"].as_array().unwrap().is_empty()
+                && q["is_busy"] == false
+        },
+    );
+    assert!(
+        !marker.exists(),
+        "cancelled tool-first permission must leave zero tool side-effect"
+    );
+
+    let after_a = check(fx.owner_request("GET", &tx_path, None), 200);
+    assert_eq!(after_a["transcript_availability"], "available");
+    assert!(
+        !after_a.to_string().contains("SECRET_TOOL_THOUGHT"),
+        "private thought before tool-first permission must never leak: {after_a}"
+    );
+    let turns_a = after_a["turns"].as_array().unwrap();
+    for turn in turns_a {
+        assert!(turn.get("thinking").is_none(), "{turn}");
+    }
+    let successor_users: Vec<_> = turns_a
+        .iter()
+        .filter(|t| t["role"] == "user" && t["content"] == "Turn 2 queued successor")
+        .collect();
+    let successor_replies: Vec<_> = turns_a
+        .iter()
+        .filter(|t| t["role"] == "assistant" && t["content"] == "Ack: Turn 2 queued successor")
+        .collect();
+    assert_eq!(successor_users.len(), 1, "{after_a}");
+    assert_eq!(successor_replies.len(), 1, "{after_a}");
+    assert_eq!(
+        turns_a.iter().filter(|t| t["role"] == "assistant").count(),
+        1,
+        "cancelled Turn 1 must have zero assistant reply: {after_a}"
+    );
+
+    // -----------------------------------------------------------------------
+    // Part B: Access isolation (401 unauth, Peer 200) & wrong-vendor isolation
+    // -----------------------------------------------------------------------
+    let unauth = handle_http_request(fx.state(), &HttpRequest::new("GET", &tx_path));
+    assert_eq!(unauth.status, 401);
+
+    let peer_tx = check(fx.peer_request("GET", &tx_path, None), 200);
+    assert_eq!(peer_tx["turns"], after_a["turns"]);
+    assert_eq!(peer_tx["resolved_session_id"], session_uuid_1);
+
+    let wrong_vendor = check(
+        fx.owner_request(
+            "GET",
+            &format!("{SESSIONS}/codex:{persona}/transcript"),
+            None,
+        ),
+        503,
+    );
+    assert_eq!(wrong_vendor["code"], "transcript_unavailable");
+
+    // -----------------------------------------------------------------------
+    // Part C: S5 permission fence parity on 200 (with visible reply text!)
+    //         AND on 503 when explicit restart fails (`acp_resume_failed`)
+    // -----------------------------------------------------------------------
+    fx.update_control(json!({
+        "session_id": session_uuid_1,
+        "prompt_mode": "permission",
+        "permission_reply_stop_reason": "cancelled",
+    }));
+    check(
+        fx.owner_request(
+            "POST",
+            &prompt_path,
+            Some(json!({"prompt": "Turn 3 S5 uncertain permission"})),
+        ),
+        200,
+    );
+    wait_until(Duration::from_secs(5), "perm-3 arrives", || {
+        drain_ready_session_queues(fx.state());
+        fx.permission_is_pending(&hosted_id, "perm-3")
+    });
+    let perm_resp = check(
+        fx.owner_request(
+            "POST",
+            &format!("{perms_path}/perm-3/respond"),
+            Some(json!({"decision": "allow_once"})),
+        ),
+        200,
+    );
+    assert_eq!(perm_resp["outcome"], "outcome_unknown");
+
+    wait_until(
+        Duration::from_secs(5),
+        "Turn 3 settles with S5 permission fence latched",
+        || {
+            drain_ready_session_queues(fx.state());
+            let q = check(fx.owner_request("GET", &queue_path, None), 200);
+            q["queue"].as_array().unwrap().is_empty() && q["uncertain_permission_fences_count"] == 1
+        },
+    );
+
+    // 200 transcript with visible reply text STILL preserves S5 fence & is_busy: true!
+    let tx_s5_200 = check(fx.owner_request("GET", &tx_path, None), 200);
+    let q_s5_200 = check(fx.owner_request("GET", &queue_path, None), 200);
+    assert!(
+        tx_s5_200["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["role"] == "assistant" && t["content"] == "Ack: Turn 2 queued successor"),
+        "{tx_s5_200}"
+    );
+    assert_eq!(tx_s5_200["is_busy"], true);
+    assert_eq!(tx_s5_200["in_flight_unconfirmed"], false);
+    assert_eq!(tx_s5_200["uncertain_permission_fences_count"], 1);
+    assert_eq!(
+        tx_s5_200["uncertain_permission_fences"],
+        q_s5_200["uncertain_permission_fences"]
+    );
+    assert_eq!(tx_s5_200["queue"], q_s5_200["queue"]);
+
+    // Queue a follow-up prompt and trigger failed explicit restart -> stopped / 503 with fence parity.
+    check(
+        fx.owner_request(
+            "POST",
+            &prompt_path,
+            Some(json!({"prompt": "Fenced follow-up while stopped"})),
+        ),
+        200,
+    );
+    fx.update_control(json!({
+        "session_id": session_uuid_1,
+        "prompt_mode": "normal",
+        "fail_resume_not_found": true,
+    }));
+    wait_until(
+        Duration::from_secs(5),
+        "failed explicit restart transitions seat to stopped (acp_resume_failed)",
+        || {
+            let resp = fx.owner_request(
+                "POST",
+                &format!("/api/v1/hosted-sessions/{hosted_id}/restart"),
+                None,
+            );
+            let body = resp.json_value().unwrap();
+            if resp.status == 409 && body["code"] == "acp_queue_busy" {
+                return false;
+            }
+            assert_eq!(resp.status, 409, "{body:?}");
+            assert_eq!(body["code"], "acp_resume_failed", "{body:?}");
+            true
+        },
+    );
+
+    let tx_s5_503 = check(fx.owner_request("GET", &tx_path, None), 503);
+    let q_s5_503 = check(fx.owner_request("GET", &queue_path, None), 200);
+    assert_eq!(tx_s5_503["code"], "transcript_unavailable");
+    assert_eq!(tx_s5_503["reason"], "source_not_available");
+    assert_eq!(tx_s5_503["is_busy"], true);
+    assert_eq!(tx_s5_503["in_flight_unconfirmed"], false);
+    assert_eq!(tx_s5_503["uncertain_permission_fences_count"], 1);
+    assert_eq!(
+        tx_s5_503["uncertain_permission_fences"],
+        q_s5_503["uncertain_permission_fences"]
+    );
+    assert_eq!(tx_s5_503["queue"], q_s5_503["queue"]);
+    assert_eq!(tx_s5_503["queue"].as_array().unwrap().len(), 1);
+
+    // -----------------------------------------------------------------------
+    // Part D: Decommission -> old acp_session_id returns 503; replacement ACP
+    //         seat on same persona starts verified empty with zero history bleed
+    // -----------------------------------------------------------------------
+    wait_until(
+        Duration::from_secs(5),
+        "decommission teardown succeeds",
+        || {
+            let resp = fx.owner_request(
+                "POST",
+                &format!("{SESSIONS}/{hosted_id}/decommission"),
+                Some(json!({"mode": "teardown"})),
+            );
+            let body = resp.json_value().unwrap();
+            if resp.status == 409 && body["code"] == "acp_queue_busy" {
+                return false;
+            }
+            assert_eq!(resp.status, 200, "{body:?}");
+            true
+        },
+    );
+    let old_id_503 = check(
+        fx.owner_request(
+            "GET",
+            &format!("{SESSIONS}/{session_uuid_1}/transcript"),
+            None,
+        ),
+        503,
+    );
+    assert_eq!(old_id_503["code"], "transcript_unavailable");
+
+    fx.update_control(json!({
+        "session_id": session_uuid_2,
+        "prompt_mode": "normal",
+    }));
+    let replacement_id = fx.spin_up_acp_ok(persona);
+    assert_eq!(replacement_id, hosted_id);
+
+    // Old acp_session_id STILL returns 503!
+    let old_id_still_503 = check(
+        fx.owner_request(
+            "GET",
+            &format!("{SESSIONS}/{session_uuid_1}/transcript"),
+            None,
+        ),
+        503,
+    );
+    assert_eq!(old_id_still_503["code"], "transcript_unavailable");
+
+    // Replacement seat shows verified empty turns with zero retired history!
+    let repl_empty = check(fx.owner_request("GET", &tx_path, None), 200);
+    assert_eq!(repl_empty["resolved_session_id"], session_uuid_2);
+    assert_eq!(repl_empty["turns"], json!([]));
+    assert_eq!(repl_empty["total_turns"], 0);
+    assert_eq!(repl_empty["transcript_availability"], "available");
+    assert_eq!(repl_empty["uncertain_permission_fences_count"], 0);
+    assert_eq!(repl_empty["is_busy"], false);
+
+    // -----------------------------------------------------------------------
+    // Part E: Unconfirmed EOF head parity on BOTH 503 (crashed child) AND
+    //         200 (after boot reconciliation replays visible assistant text
+    //         without clearing inconclusive unconfirmed head)
+    // -----------------------------------------------------------------------
+    fx.update_control(json!({
+        "session_id": session_uuid_2,
+        "prompt_mode": "eof_inconclusive_any",
+        "drop_now": false,
+    }));
+    check(
+        fx.owner_request(
+            "POST",
+            &prompt_path,
+            Some(json!({"prompt": "Unconfirmed EOF prompt"})),
+        ),
+        200,
+    );
+    wait_until(
+        Duration::from_secs(5),
+        "mock receives inconclusive EOF turn",
+        || {
+            drain_ready_session_queues(fx.state());
+            fx.mock_state()["eof_turn_received"] == true
+        },
+    );
+    fx.update_control(json!({
+        "session_id": session_uuid_2,
+        "prompt_mode": "eof_inconclusive_any",
+        "drop_now": true,
+    }));
+    wait_until(
+        Duration::from_secs(5),
+        "EOF transitions queue head to unconfirmed",
+        || {
+            drain_ready_session_queues(fx.state());
+            let q = check(fx.owner_request("GET", &queue_path, None), 200);
+            q["in_flight_unconfirmed"] == true
+                && q["queue"].as_array().unwrap().iter().any(|item| {
+                    !item["retired_acp"].as_bool().unwrap_or(false)
+                        && item["delivery_state"] == "unconfirmed"
+                })
+        },
+    );
+
+    // Crashed child -> 503 transcript_unavailable WITH exact unconfirmed parity!
+    let tx_eof_503 = check(fx.owner_request("GET", &tx_path, None), 503);
+    let q_eof_503 = check(fx.owner_request("GET", &queue_path, None), 200);
+    assert_eq!(tx_eof_503["code"], "transcript_unavailable");
+    assert_eq!(tx_eof_503["reason"], "source_not_available");
+    assert_eq!(tx_eof_503["is_busy"], true);
+    assert_eq!(tx_eof_503["in_flight_unconfirmed"], true);
+    assert_eq!(tx_eof_503["queue"], q_eof_503["queue"]);
+    assert_eq!(tx_eof_503["queue_epoch"], q_eof_503["queue_epoch"]);
+
+    // Reboot & session/load replay visible assistant text (no clientRequestId correlation):
+    // 200 transcript shows visible assistant reply text while STILL keeping
+    // `is_busy: true` and `in_flight_unconfirmed: true`!
+    fx.update_control(json!({
+        "session_id": session_uuid_2,
+        "prompt_mode": "normal",
+    }));
+    fx.simulate_hub_restart_and_reconcile();
+
+    let tx_eof_200 = check(fx.owner_request("GET", &tx_path, None), 200);
+    let q_eof_200 = check(fx.owner_request("GET", &queue_path, None), 200);
+    assert_eq!(tx_eof_200["transcript_availability"], "available");
+    assert!(
+        tx_eof_200["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["role"] == "assistant" && t["content"] == "Visible replay text after EOF"),
+        "expected replayed visible assistant text: {tx_eof_200}"
+    );
+    assert_eq!(tx_eof_200["is_busy"], true);
+    assert_eq!(tx_eof_200["in_flight_unconfirmed"], true);
+    assert_eq!(tx_eof_200["queue"], q_eof_200["queue"]);
+    assert_eq!(tx_eof_200["queue_epoch"], q_eof_200["queue_epoch"]);
 }

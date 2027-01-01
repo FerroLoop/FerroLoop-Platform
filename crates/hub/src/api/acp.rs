@@ -7,17 +7,19 @@ use std::time::Duration;
 
 use fl_core::SessionProtocolKind;
 use fl_core::vendor_adapter::{
-    AdapterIdentityBinding, AdapterReadiness, InteractiveSessionDriver, TurnDeliveryOutcome,
+    AdapterIdentityBinding, AdapterReadiness, InteractiveSessionDriver,
+    InteractiveTranscriptAvailability, InteractiveTranscriptRole, TurnDeliveryOutcome,
 };
 use fl_store::registry_authority::RegistryAuthorityGuard;
 use fl_wire::hub_managed::{
     HubEnqueueRequest, HubEnqueueResponse, read_enqueue_request, write_enqueue_response,
 };
-use fl_wire::identity::{RouteTable, VendorRoute, parse_hosted_identity};
+use fl_wire::identity::{RouteTable, VendorRoute, canonical_vendor_id, parse_hosted_identity};
 use serde_json::{Value, json};
 
 use super::{DiscoveredSessionSummary, HttpResponse, operator_prompt_refusal, queue_unavailable};
 use crate::acp_sessions::{production_admitted, record_matches_driver};
+use crate::discovery::{ContextWindowSource, SessionContextUsage, TranscriptTurn};
 use crate::lifecycle::{self, HostedSessionRecord, STATUS_RUNNING};
 use crate::{
     DirectPromptInput, DirectQueueRefusal, HubState, QueuedDeliveryState, QueuedOperatorPrompt,
@@ -45,6 +47,75 @@ pub(crate) fn target<'a>(
     });
     let first = candidates.next()?;
     candidates.next().is_none().then_some(first)
+}
+
+enum MatchCardinality<T> {
+    None,
+    One(T),
+    Multiple,
+}
+
+fn match_cardinality<T>(mut iter: impl Iterator<Item = T>) -> MatchCardinality<T> {
+    let Some(first) = iter.next() else {
+        return MatchCardinality::None;
+    };
+    if iter.next().is_some() {
+        MatchCardinality::Multiple
+    } else {
+        MatchCardinality::One(first)
+    }
+}
+
+pub(super) fn target_for_transcript<'a>(
+    records: &'a [HostedSessionRecord],
+    discovered: &[DiscoveredSessionSummary],
+    raw: &str,
+) -> Option<&'a HostedSessionRecord> {
+    let requested = raw.trim();
+    if requested.is_empty() {
+        return None;
+    }
+    let live = records.iter().filter(|record| {
+        record.session_protocol == SessionProtocolKind::AcpV1Stdio
+            && lifecycle::is_live_hosted(record)
+    });
+    match match_cardinality(live.clone().filter(|record| record.session_id == requested)) {
+        MatchCardinality::One(record) => return Some(record),
+        MatchCardinality::Multiple => return None,
+        MatchCardinality::None => {}
+    }
+    match match_cardinality(
+        live.clone()
+            .filter(|record| record.acp_session_id.as_deref() == Some(requested)),
+    ) {
+        MatchCardinality::One(record) => return Some(record),
+        MatchCardinality::Multiple => return None,
+        MatchCardinality::None => {}
+    }
+    if let Ok((vendor, persona)) = parse_hosted_identity(requested) {
+        return match match_cardinality(live.filter(|record| {
+            record.vendor == vendor && record.persona.eq_ignore_ascii_case(&persona)
+        })) {
+            MatchCardinality::One(record) => Some(record),
+            MatchCardinality::None | MatchCardinality::Multiple => None,
+        };
+    }
+    let MatchCardinality::One(first) =
+        match_cardinality(live.filter(|record| record.persona.eq_ignore_ascii_case(requested)))
+    else {
+        return None;
+    };
+    let conflicts_with_non_managed = discovered.iter().any(|session| {
+        session.source != "hub_managed"
+            && session
+                .persona
+                .as_deref()
+                .is_some_and(|persona| persona.eq_ignore_ascii_case(requested))
+            && !(canonical_vendor_id(&session.adapter).eq_ignore_ascii_case(&first.vendor)
+                && (session.id == first.session_id
+                    || first.acp_session_id.as_deref() == Some(session.id.as_str())))
+    });
+    (!conflicts_with_non_managed).then_some(first)
 }
 
 /// A persisted managed route is never permission to attempt a native delivery.
@@ -207,12 +278,28 @@ pub(super) fn prompt_input(
     }
 }
 
-pub(super) fn queue_view(state: &HubState, record: &HostedSessionRecord) -> HttpResponse {
-    let id = &record.session_id;
-    if !state.queue_available() {
-        return queue_unavailable(id);
+struct AcpQueueProjection {
+    queue: Vec<QueuedOperatorPrompt>,
+    queue_epoch: uuid::Uuid,
+    is_busy: bool,
+    in_flight_unconfirmed: bool,
+    uncertain_permission_fences: Vec<lifecycle::AcpUncertainPermissionFence>,
+}
+
+impl AcpQueueProjection {
+    fn attach_to(self, body: &mut Value) {
+        let uncertain_permission_fences_count = self.uncertain_permission_fences.len();
+        body["queue"] = json!(self.queue);
+        body["queue_epoch"] = json!(self.queue_epoch);
+        body["is_busy"] = json!(self.is_busy);
+        body["in_flight_unconfirmed"] = json!(self.in_flight_unconfirmed);
+        body["uncertain_permission_fences"] = json!(self.uncertain_permission_fences);
+        body["uncertain_permission_fences_count"] = json!(uncertain_permission_fences_count);
     }
-    state.schedule_acp_queue_drain(id);
+}
+
+fn acp_queue_projection(state: &HubState, record: &HostedSessionRecord) -> AcpQueueProjection {
+    let id = &record.session_id;
     let queue = state.acp_queue_with_history(id);
     let mut current_items = queue.iter().filter(|item| {
         !item.retired_acp
@@ -232,18 +319,134 @@ pub(super) fn queue_view(state: &HubState, record: &HostedSessionRecord) -> Http
             Ok(AdapterReadiness::ReadyIdle)
         )
     });
-    HttpResponse::json(
-        200,
-        json!({
-            "session_id": id,
-            "queue": queue,
-            "queue_epoch": state.queue_epoch,
-            "is_busy": !idle || in_flight_unconfirmed || is_sending || !uncertain_permission_fences.is_empty(),
-            "in_flight_unconfirmed": in_flight_unconfirmed,
-            "uncertain_permission_fences": uncertain_permission_fences,
-            "uncertain_permission_fences_count": uncertain_permission_fences.len(),
-        }),
-    )
+    AcpQueueProjection {
+        queue,
+        queue_epoch: state.queue_epoch,
+        is_busy: !idle
+            || in_flight_unconfirmed
+            || is_sending
+            || !uncertain_permission_fences.is_empty(),
+        in_flight_unconfirmed,
+        uncertain_permission_fences,
+    }
+}
+
+pub(super) fn queue_view(state: &HubState, record: &HostedSessionRecord) -> HttpResponse {
+    let id = &record.session_id;
+    if !state.queue_available() {
+        return queue_unavailable(id);
+    }
+    state.schedule_acp_queue_drain(id);
+    let mut body = json!({
+        "session_id": id,
+    });
+    acp_queue_projection(state, record).attach_to(&mut body);
+    HttpResponse::json(200, body)
+}
+
+pub(super) fn transcript_view(
+    state: &HubState,
+    record: &HostedSessionRecord,
+    requested_session_id: &str,
+    limit_raw: Option<&str>,
+) -> HttpResponse {
+    if state.queue_available() {
+        state.schedule_acp_queue_drain(&record.session_id);
+    }
+    let attach_queue = |body: &mut Value| {
+        if state.queue_available() {
+            acp_queue_projection(state, record).attach_to(body);
+        } else {
+            body["queue_unavailable"] = json!(true);
+        }
+    };
+    let unavailable_response = |reason: &str| {
+        let mut body = json!({
+            "code": "transcript_unavailable",
+            "reason": reason,
+        });
+        attach_queue(&mut body);
+        HttpResponse::json(503, body)
+    };
+
+    let Some(driver) = active_driver(state, record) else {
+        return unavailable_response("source_not_available");
+    };
+    let driver_binding = driver.binding();
+    let snapshot = driver.transcript_snapshot();
+    if let Some(snap_binding) = snapshot.binding.as_ref()
+        && (snap_binding != &driver_binding
+            || snap_binding.vendor_session_id != record.acp_session_id
+            || Some(snap_binding.generation) != record.acp_generation)
+    {
+        return unavailable_response("unstable_or_unreadable");
+    }
+
+    let availability = match snapshot.availability {
+        InteractiveTranscriptAvailability::Available => "available",
+        InteractiveTranscriptAvailability::Partial => "partial",
+        InteractiveTranscriptAvailability::Unavailable => {
+            let reason = snapshot
+                .unavailable_reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or("source_not_available");
+            return unavailable_response(reason);
+        }
+    };
+
+    let all_turns: Vec<TranscriptTurn> = snapshot
+        .entries
+        .into_iter()
+        .enumerate()
+        .map(|(index, entry)| TranscriptTurn {
+            index,
+            role: match entry.role {
+                InteractiveTranscriptRole::User => "user".to_string(),
+                InteractiveTranscriptRole::Assistant => "assistant".to_string(),
+            },
+            content: entry.content,
+            thinking: None,
+            tool_calls: Vec::new(),
+            created_at: entry.created_at,
+        })
+        .collect();
+    let total_turns = all_turns.len();
+    let limit_opt = match limit_raw.map(str::trim) {
+        Some("all" | "0") => None,
+        Some(raw) => raw.parse::<usize>().ok().or(Some(250)),
+        None => Some(250),
+    };
+    let turns = match limit_opt {
+        Some(limit) if total_turns > limit => &all_turns[total_turns - limit..],
+        _ => &all_turns[..],
+    };
+    let context_usage = driver.usage_snapshot().and_then(|usage| {
+        match (usage.used_tokens, usage.context_window_tokens) {
+            (Some(used_tokens), Some(max_tokens)) if max_tokens > 0 => Some(SessionContextUsage {
+                used_tokens,
+                max_tokens,
+                source: ContextWindowSource::Reported,
+                offered_windows: Vec::new(),
+            }),
+            _ => None,
+        }
+    });
+
+    let mut body = json!({
+        "session_id": requested_session_id,
+        "resolved_session_id": record.acp_session_id,
+        "turns": turns,
+        "total_turns": total_turns,
+        "context_usage": context_usage,
+        "quota_usage": Value::Null,
+        "transcript_availability": availability,
+        "transcript_truncated": snapshot.truncated,
+        "transcript_revision": snapshot.revision,
+    });
+    attach_queue(&mut body);
+    HttpResponse::json(200, body)
 }
 
 pub(super) fn retired_queue_view(state: &HubState, id: &str) -> Option<HttpResponse> {
@@ -1888,6 +2091,8 @@ mod tests {
         on_binding: NthBindingHook,
         fenced_on_unknown_permission: std::sync::atomic::AtomicBool,
         clear_pending_on_unknown: std::sync::atomic::AtomicBool,
+        transcript_snapshot_override:
+            std::sync::Mutex<Option<fl_core::vendor_adapter::InteractiveTranscriptSnapshot>>,
     }
 
     impl InteractiveControlDriver {
@@ -2034,6 +2239,7 @@ mod tests {
                 on_binding: NthBindingHook::default(),
                 fenced_on_unknown_permission: std::sync::atomic::AtomicBool::new(false),
                 clear_pending_on_unknown: std::sync::atomic::AtomicBool::new(false),
+                transcript_snapshot_override: std::sync::Mutex::new(None),
             })
         }
 
@@ -2446,6 +2652,16 @@ mod tests {
             snapshot
         }
 
+        fn transcript_snapshot(&self) -> fl_core::vendor_adapter::InteractiveTranscriptSnapshot {
+            if let Some(snapshot) = self.transcript_snapshot_override.lock().unwrap().clone() {
+                return snapshot;
+            }
+            fl_core::vendor_adapter::InteractiveTranscriptSnapshot::unavailable(
+                "source_not_available",
+            )
+            .with_binding(self.binding.clone())
+        }
+
         fn operation_support(&self) -> fl_core::vendor_adapter::InteractiveOperationSupport {
             Self::support()
         }
@@ -2472,8 +2688,20 @@ mod tests {
 
     impl InteractiveControlFactory {
         fn new(initial_permission: bool, block_for_approval: bool) -> Arc<Self> {
+            Self::with_vendor(
+                FakeFactory::default().vendor_id(),
+                initial_permission,
+                block_for_approval,
+            )
+        }
+
+        fn with_vendor(
+            vendor: &'static str,
+            initial_permission: bool,
+            block_for_approval: bool,
+        ) -> Arc<Self> {
             Arc::new(Self {
-                vendor: FakeFactory::default().vendor_id(),
+                vendor,
                 initial_permission,
                 block_for_approval,
                 allow_resume: std::sync::Mutex::new(false),
@@ -10034,6 +10262,881 @@ mod tests {
         assert_eq!(
             state.acp_uncertain_permission_fences_for_binding(&id, &binding),
             Some(vec![latched])
+        );
+    }
+
+    fn antigravity_interactive_fixture()
+    -> (tempfile::TempDir, HubState, Arc<InteractiveControlFactory>) {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let state = HubState::new(crate::HubServerConfig {
+            repo_root: home.path().into(),
+            store_path: home.path().join("store.redb"),
+            home_override: Some(home.path().into()),
+            owner_token: Some("owner-token".into()),
+            peer_token: Some("peer-token".into()),
+            ..Default::default()
+        });
+        let factory = InteractiveControlFactory::with_vendor(ANTIGRAVITY_VENDOR, false, false);
+        state.acp_sessions.registry.register(factory.clone());
+        (home, state, factory)
+    }
+
+    fn make_transcript_entry(
+        role: fl_core::vendor_adapter::InteractiveTranscriptRole,
+        content: &str,
+        created_at: Option<&str>,
+    ) -> fl_core::vendor_adapter::InteractiveTranscriptEntry {
+        fl_core::vendor_adapter::InteractiveTranscriptEntry {
+            role,
+            content: content.to_string(),
+            streaming: false,
+            entry_key: None,
+            turn_id: None,
+            message_id: None,
+            client_request_id: None,
+            created_at: created_at.map(str::to_string),
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_transcript_available_empty_partial_truncated_limit_and_nullable_context_usage() {
+        use fl_core::vendor_adapter::{
+            InteractiveTranscriptRole as Role, InteractiveTranscriptSnapshot,
+            InteractiveUsageSnapshot,
+        };
+
+        let (home, state, factory) = antigravity_interactive_fixture();
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, ANTIGRAVITY_VENDOR).status,
+            200 | 201
+        ));
+        let hosted_id = format!("{ANTIGRAVITY_VENDOR}:acp-test");
+        let driver = factory.latest_driver();
+        let binding = driver.binding();
+        let native_id = driver.vendor_session_id();
+        let path = format!("{SESSIONS}/{hosted_id}/transcript");
+
+        // 1. Verified empty `Available` snapshot -> 200 with empty turns and queue parity.
+        *driver.transcript_snapshot_override.lock().unwrap() = Some(
+            InteractiveTranscriptSnapshot::available(Vec::new(), false, 0)
+                .with_binding(binding.clone()),
+        );
+        let empty = check(request(&state, "GET", &path, None), 200);
+        assert_eq!(empty["session_id"], hosted_id);
+        assert_eq!(empty["resolved_session_id"], native_id);
+        assert_eq!(empty["turns"], json!([]));
+        assert_eq!(empty["total_turns"], 0);
+        assert!(empty["context_usage"].is_null());
+        assert!(empty["quota_usage"].is_null());
+        assert_eq!(empty["transcript_availability"], "available");
+        assert_eq!(empty["transcript_truncated"], false);
+        assert_eq!(empty["transcript_revision"], 0);
+        assert_eq!(empty["queue"], json!([]));
+        assert_eq!(empty["queue_epoch"], json!(state.queue_epoch));
+        assert_eq!(empty["is_busy"], false);
+        assert_eq!(empty["in_flight_unconfirmed"], false);
+        assert_eq!(empty["uncertain_permission_fences"], json!([]));
+        assert_eq!(empty["uncertain_permission_fences_count"], 0);
+
+        // 2. Populated `Available` entries + `?limit=` tail slicing preserving original indices.
+        let entries = vec![
+            make_transcript_entry(Role::User, "prompt 0", Some("2027-01-01T00:00:00Z")),
+            make_transcript_entry(Role::Assistant, "reply 1", Some("2027-01-01T00:00:01Z")),
+            make_transcript_entry(Role::User, "prompt 2", None),
+            make_transcript_entry(Role::Assistant, "reply 3", None),
+        ];
+        *driver.transcript_snapshot_override.lock().unwrap() = Some(
+            InteractiveTranscriptSnapshot::available(entries, false, 7)
+                .with_binding(binding.clone()),
+        );
+        let full = check(request(&state, "GET", &path, None), 200);
+        assert_eq!(full["total_turns"], 4);
+        assert_eq!(full["transcript_availability"], "available");
+        assert_eq!(full["transcript_truncated"], false);
+        assert_eq!(full["transcript_revision"], 7);
+        let turns = full["turns"].as_array().unwrap();
+        assert_eq!(turns.len(), 4);
+        assert_eq!(turns[0]["index"], 0);
+        assert_eq!(turns[0]["role"], "user");
+        assert_eq!(turns[0]["content"], "prompt 0");
+        assert_eq!(turns[0]["created_at"], "2027-01-01T00:00:00Z");
+        assert_eq!(turns[0]["tool_calls"], json!([]));
+        assert!(turns[0].get("thinking").is_none());
+        assert_eq!(turns[1]["index"], 1);
+        assert_eq!(turns[1]["role"], "assistant");
+        assert_eq!(turns[1]["content"], "reply 1");
+        assert!(turns[1].get("thinking").is_none());
+        assert!(turns[2].get("created_at").is_none());
+
+        let sliced = check(
+            request(&state, "GET", &format!("{path}?limit=2"), None),
+            200,
+        );
+        assert_eq!(sliced["total_turns"], 4);
+        let sliced_turns = sliced["turns"].as_array().unwrap();
+        assert_eq!(sliced_turns.len(), 2);
+        assert_eq!(sliced_turns[0]["index"], 2);
+        assert_eq!(sliced_turns[0]["content"], "prompt 2");
+        assert_eq!(sliced_turns[1]["index"], 3);
+        assert_eq!(sliced_turns[1]["content"], "reply 3");
+
+        for limit in ["all", "0"] {
+            let all_resp = check(
+                request(&state, "GET", &format!("{path}?limit={limit}"), None),
+                200,
+            );
+            assert_eq!(all_resp["total_turns"], 4);
+            assert_eq!(all_resp["turns"].as_array().unwrap().len(), 4);
+        }
+
+        // Default limit caps at last 250 turns while preserving `total_turns` and original indices.
+        let many: Vec<_> = (0..260)
+            .map(|i| {
+                make_transcript_entry(
+                    if i % 2 == 0 {
+                        Role::User
+                    } else {
+                        Role::Assistant
+                    },
+                    &format!("msg-{i}"),
+                    None,
+                )
+            })
+            .collect();
+        *driver.transcript_snapshot_override.lock().unwrap() = Some(
+            InteractiveTranscriptSnapshot::available(many, false, 9).with_binding(binding.clone()),
+        );
+        let default_capped = check(request(&state, "GET", &path, None), 200);
+        assert_eq!(default_capped["total_turns"], 260);
+        let capped_turns = default_capped["turns"].as_array().unwrap();
+        assert_eq!(capped_turns.len(), 250);
+        assert_eq!(capped_turns[0]["index"], 10);
+        assert_eq!(capped_turns[0]["content"], "msg-10");
+        assert_eq!(capped_turns[249]["index"], 259);
+        assert_eq!(capped_turns[249]["content"], "msg-259");
+
+        // 3. `Partial` + `truncated: true`.
+        *driver.transcript_snapshot_override.lock().unwrap() = Some(
+            InteractiveTranscriptSnapshot::partial(
+                vec![make_transcript_entry(Role::Assistant, "suffix reply", None)],
+                true,
+                11,
+            )
+            .with_binding(binding.clone()),
+        );
+        let partial = check(request(&state, "GET", &path, None), 200);
+        assert_eq!(partial["transcript_availability"], "partial");
+        assert_eq!(partial["transcript_truncated"], true);
+        assert_eq!(partial["transcript_revision"], 11);
+        assert_eq!(partial["total_turns"], 1);
+        assert_eq!(partial["turns"][0]["content"], "suffix reply");
+
+        // 4. `context_usage` strictly preserves nullable occupancy (`None` vs `Some(0)`),
+        //    requires `max > 0`, and never alters `acp_production_admitted` or `Usage` capability.
+        *driver.usage.lock().unwrap() = Some(InteractiveUsageSnapshot {
+            used_tokens: None,
+            context_window_tokens: Some(200_000),
+            ..Default::default()
+        });
+        assert!(check(request(&state, "GET", &path, None), 200)["context_usage"].is_null());
+
+        *driver.usage.lock().unwrap() = Some(InteractiveUsageSnapshot {
+            used_tokens: Some(100),
+            context_window_tokens: None,
+            ..Default::default()
+        });
+        assert!(check(request(&state, "GET", &path, None), 200)["context_usage"].is_null());
+
+        *driver.usage.lock().unwrap() = Some(InteractiveUsageSnapshot {
+            used_tokens: Some(100),
+            context_window_tokens: Some(0),
+            ..Default::default()
+        });
+        assert!(check(request(&state, "GET", &path, None), 200)["context_usage"].is_null());
+
+        *driver.usage.lock().unwrap() = Some(InteractiveUsageSnapshot {
+            used_tokens: Some(0),
+            context_window_tokens: Some(200_000),
+            ..Default::default()
+        });
+        let zero_usage = check(request(&state, "GET", &path, None), 200);
+        assert_eq!(
+            zero_usage["context_usage"],
+            json!({
+                "used_tokens": 0,
+                "max_tokens": 200_000,
+                "source": "reported",
+            })
+        );
+
+        *driver.usage.lock().unwrap() = Some(InteractiveUsageSnapshot {
+            used_tokens: Some(12_500),
+            context_window_tokens: Some(200_000),
+            ..Default::default()
+        });
+        let reported_usage = check(request(&state, "GET", &path, None), 200);
+        assert_eq!(
+            reported_usage["context_usage"],
+            json!({
+                "used_tokens": 12_500,
+                "max_tokens": 200_000,
+                "source": "reported",
+            })
+        );
+
+        let sessions = check(request(&state, "GET", SESSIONS, None), 200);
+        let row = sessions["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == hosted_id)
+            .unwrap();
+        assert_eq!(row["acp_production_admitted"], false);
+        assert_eq!(row["operation_support"]["usage"], "unproven");
+    }
+
+    #[tokio::test]
+    async fn acp_transcript_unavailable_stopped_binding_mismatch_queue_parity_and_stale_hub() {
+        use fl_core::vendor_adapter::{
+            InteractiveTranscriptRole as Role, InteractiveTranscriptSnapshot,
+        };
+
+        let (home, state, factory) = antigravity_interactive_fixture();
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, ANTIGRAVITY_VENDOR).status,
+            200 | 201
+        ));
+        let hosted_id = format!("{ANTIGRAVITY_VENDOR}:acp-test");
+        let driver = factory.latest_driver();
+        let binding = driver.binding();
+        let path = format!("{SESSIONS}/{hosted_id}/transcript");
+        let queue_path = format!("{SESSIONS}/{hosted_id}/queue");
+
+        // Latch an S5 fence + unconfirmed queue item so parity is verified on every 503 path.
+        let fence_key = lifecycle::AcpPermissionFenceKey {
+            hosted_session_id: hosted_id.clone(),
+            vendor_session_id: binding.vendor_session_id.clone().unwrap(),
+            agent_id: binding.agent_id.clone(),
+            generation: binding.generation,
+            turn_id: "turn-s5".into(),
+            permission_id: "perm-s5".into(),
+            attempt_id: "att-s5".into(),
+        };
+        {
+            let store = state.open_store().unwrap();
+            let auth = RegistryAuthorityGuard::acquire(&store, false).unwrap();
+            drop(store);
+            let dyn_driver: Arc<dyn InteractiveSessionDriver> = driver.clone();
+            state
+                .latch_acp_uncertain_permission_fence(
+                    &auth,
+                    &hosted_id,
+                    &dyn_driver,
+                    fence_key,
+                    "allow_once",
+                    "uncertain-write",
+                    "owner",
+                )
+                .unwrap();
+        }
+        let _ = state
+            .enqueue_acp_prompt(
+                &hosted_id,
+                &binding,
+                test_acp_prompt_input(ANTIGRAVITY_VENDOR, "unconfirmed head"),
+                None,
+            )
+            .ok()
+            .flatten()
+            .expect("admitted prompt");
+        *driver.reconcile_outcome_override.lock().unwrap() = Some(
+            fl_core::vendor_adapter::TurnDeliveryOutcome::OutcomeUnknown {
+                stage: "session/load".into(),
+                message: "inconclusive replay".into(),
+            },
+        );
+        {
+            let mut queues = state.prompt_queues.lock().unwrap();
+            queues.queues.get_mut(&hosted_id).unwrap()[0].mark_unconfirmed();
+        }
+
+        let assert_queue_parity = |tx_body: &Value| {
+            let q = check(request(&state, "GET", &queue_path, None), 200);
+            for key in [
+                "queue",
+                "queue_epoch",
+                "is_busy",
+                "in_flight_unconfirmed",
+                "uncertain_permission_fences",
+                "uncertain_permission_fences_count",
+            ] {
+                assert_eq!(
+                    tx_body[key], q[key],
+                    "parity mismatch on `{key}`: {tx_body} vs {q}"
+                );
+            }
+            assert_eq!(tx_body["is_busy"], true);
+            assert_eq!(tx_body["in_flight_unconfirmed"], true);
+            assert_eq!(tx_body["uncertain_permission_fences_count"], 1);
+            assert_eq!(tx_body["queue"].as_array().unwrap().len(), 1);
+        };
+
+        // 1. Default `Unavailable("source_not_available")` snapshot -> 503 + exact parity.
+        let unavail_default = check(request(&state, "GET", &path, None), 503);
+        assert_eq!(unavail_default["code"], "transcript_unavailable");
+        assert_eq!(unavail_default["reason"], "source_not_available");
+        assert_queue_parity(&unavail_default);
+
+        // 2. Explicit `Unavailable("protocol_integrity_fenced")` -> 503 preserving reason + parity.
+        *driver.transcript_snapshot_override.lock().unwrap() = Some(
+            InteractiveTranscriptSnapshot::unavailable("protocol_integrity_fenced")
+                .with_binding(binding.clone()),
+        );
+        let fenced_unavail = check(request(&state, "GET", &path, None), 503);
+        assert_eq!(fenced_unavail["code"], "transcript_unavailable");
+        assert_eq!(fenced_unavail["reason"], "protocol_integrity_fenced");
+        assert_queue_parity(&fenced_unavail);
+
+        // 3. Snapshot binding mismatch (wrong vendor_session_id or generation) -> 503 unstable_or_unreadable.
+        let mut wrong_sid_binding = binding.clone();
+        wrong_sid_binding.vendor_session_id = Some("other-vendor-session".into());
+        *driver.transcript_snapshot_override.lock().unwrap() = Some(
+            InteractiveTranscriptSnapshot::available(
+                vec![make_transcript_entry(Role::Assistant, "leaked?", None)],
+                false,
+                2,
+            )
+            .with_binding(wrong_sid_binding),
+        );
+        let wrong_sid = check(request(&state, "GET", &path, None), 503);
+        assert_eq!(wrong_sid["code"], "transcript_unavailable");
+        assert_eq!(wrong_sid["reason"], "unstable_or_unreadable");
+        assert!(wrong_sid.get("turns").is_none());
+        assert_queue_parity(&wrong_sid);
+
+        let mut wrong_gen_binding = binding.clone();
+        wrong_gen_binding.generation = binding.generation + 1;
+        *driver.transcript_snapshot_override.lock().unwrap() = Some(
+            InteractiveTranscriptSnapshot::available(
+                vec![make_transcript_entry(Role::Assistant, "leaked?", None)],
+                false,
+                3,
+            )
+            .with_binding(wrong_gen_binding),
+        );
+        let wrong_gen = check(request(&state, "GET", &path, None), 503);
+        assert_eq!(wrong_gen["code"], "transcript_unavailable");
+        assert_eq!(wrong_gen["reason"], "unstable_or_unreadable");
+        assert_queue_parity(&wrong_gen);
+
+        // 4. Stale Hub (`!state.queue_available()`) emits `queue_unavailable: true` on BOTH 200 and 503.
+        *driver.transcript_snapshot_override.lock().unwrap() = Some(
+            InteractiveTranscriptSnapshot::available(
+                vec![make_transcript_entry(
+                    Role::Assistant,
+                    "stale-hub readable",
+                    None,
+                )],
+                false,
+                4,
+            )
+            .with_binding(binding.clone()),
+        );
+        let blocker = home.path().join("store.fls.operator-queue/write.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        assert!(!state.prompt_queues.lock().unwrap().checkpoint());
+        assert!(!state.queue_available());
+        let stale_ok = check(request(&state, "GET", &path, None), 200);
+        assert_eq!(stale_ok["queue_unavailable"], true);
+        assert_eq!(stale_ok["turns"][0]["content"], "stale-hub readable");
+        for omitted in [
+            "queue",
+            "queue_epoch",
+            "is_busy",
+            "in_flight_unconfirmed",
+            "uncertain_permission_fences",
+            "uncertain_permission_fences_count",
+        ] {
+            assert!(
+                stale_ok.get(omitted).is_none(),
+                "stale Hub must omit `{omitted}`: {stale_ok}"
+            );
+        }
+        *driver.transcript_snapshot_override.lock().unwrap() = Some(
+            InteractiveTranscriptSnapshot::unavailable("source_not_available")
+                .with_binding(binding.clone()),
+        );
+        let stale_503 = check(request(&state, "GET", &path, None), 503);
+        assert_eq!(stale_503["code"], "transcript_unavailable");
+        assert_eq!(stale_503["queue_unavailable"], true);
+        assert!(stale_503.get("queue").is_none());
+        assert!(stale_503.get("is_busy").is_none());
+
+        // 5. Stopped seat / missing driver (`acp_resume_failed`) on a fresh Hub -> 503 + exact parity.
+        let (home2, state2, factory2) = antigravity_interactive_fixture();
+        let _ingress2 = WireIngress::start(&state2).unwrap();
+        check(
+            request(&state2, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state2, &home2, ANTIGRAVITY_VENDOR).status,
+            200 | 201
+        ));
+        let driver2 = factory2.latest_driver();
+        let binding2 = driver2.binding();
+        let fence_key2 = lifecycle::AcpPermissionFenceKey {
+            hosted_session_id: hosted_id.clone(),
+            vendor_session_id: binding2.vendor_session_id.clone().unwrap(),
+            agent_id: binding2.agent_id.clone(),
+            generation: binding2.generation,
+            turn_id: "turn-stopped".into(),
+            permission_id: "perm-stopped".into(),
+            attempt_id: "att-stopped".into(),
+        };
+        {
+            let store = state2.open_store().unwrap();
+            let auth = RegistryAuthorityGuard::acquire(&store, false).unwrap();
+            drop(store);
+            let dyn_driver: Arc<dyn InteractiveSessionDriver> = driver2.clone();
+            state2
+                .latch_acp_uncertain_permission_fence(
+                    &auth,
+                    &hosted_id,
+                    &dyn_driver,
+                    fence_key2,
+                    "deny",
+                    "stopped-seat-fence",
+                    "owner",
+                )
+                .unwrap();
+        }
+        let _ = state2
+            .enqueue_acp_prompt(
+                &hosted_id,
+                &binding2,
+                test_acp_prompt_input(ANTIGRAVITY_VENDOR, "pending while stopped"),
+                None,
+            )
+            .ok()
+            .flatten()
+            .expect("pending prompt");
+        {
+            let store = state2.open_store().unwrap();
+            let mut rec = lifecycle::get_hosted_session_by_id(&*store, &hosted_id)
+                .unwrap()
+                .unwrap();
+            rec.status = lifecycle::STATUS_STOPPED.to_string();
+            rec.stop_reason = Some("acp_resume_failed".into());
+            lifecycle::persist_hosted_session(&*store, &rec, "test").unwrap();
+        }
+        let dyn_driver2: Arc<dyn InteractiveSessionDriver> = driver2.clone();
+        state2.remove_exited_acp_driver(&hosted_id, &dyn_driver2);
+        state2.discovery_snapshots.invalidate();
+
+        let stopped_503 = check(request(&state2, "GET", &path, None), 503);
+        let stopped_q = check(request(&state2, "GET", &queue_path, None), 200);
+        assert_eq!(stopped_503["code"], "transcript_unavailable");
+        assert_eq!(stopped_503["reason"], "source_not_available");
+        assert_eq!(stopped_503["is_busy"], true);
+        assert_eq!(stopped_503["uncertain_permission_fences_count"], 1);
+        assert_eq!(
+            stopped_503["uncertain_permission_fences"],
+            stopped_q["uncertain_permission_fences"]
+        );
+        assert_eq!(stopped_503["queue"], stopped_q["queue"]);
+        assert_eq!(stopped_503["queue_epoch"], stopped_q["queue_epoch"]);
+        assert_eq!(
+            stopped_503["in_flight_unconfirmed"],
+            stopped_q["in_flight_unconfirmed"]
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_transcript_access_wrong_vendor_bare_persona_safety_and_replacement_isolation() {
+        use fl_core::vendor_adapter::{
+            InteractiveTranscriptRole as Role, InteractiveTranscriptSnapshot,
+        };
+
+        let (home, state, factory) = antigravity_interactive_fixture();
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, ANTIGRAVITY_VENDOR).status,
+            200 | 201
+        ));
+        let hosted_id = format!("{ANTIGRAVITY_VENDOR}:acp-test");
+        let driver1 = factory.latest_driver();
+        let native_id_1 = driver1.vendor_session_id();
+        *driver1.transcript_snapshot_override.lock().unwrap() = Some(
+            InteractiveTranscriptSnapshot::available(
+                vec![
+                    make_transcript_entry(Role::User, "seat 1 prompt", None),
+                    make_transcript_entry(Role::Assistant, "seat 1 reply", None),
+                ],
+                false,
+                2,
+            )
+            .with_binding(driver1.binding()),
+        );
+
+        // 1. Unauthenticated -> 401.
+        let unauth = handle_http_request(
+            &state,
+            &HttpRequest::new("GET", format!("{SESSIONS}/{hosted_id}/transcript")),
+        );
+        assert_eq!(unauth.status, 401);
+
+        // 2. Owner and Peer can both read via hosted_id, native_id, agy: alias, and bare persona.
+        for target_id in [
+            hosted_id.as_str(),
+            native_id_1.as_str(),
+            "agy:acp-test",
+            "acp-test",
+        ] {
+            let tx_path = format!("{SESSIONS}/{target_id}/transcript");
+            let owner_body = check(request(&state, "GET", &tx_path, None), 200);
+            assert_eq!(owner_body["session_id"], target_id);
+            assert_eq!(owner_body["resolved_session_id"], native_id_1);
+            assert_eq!(owner_body["turns"][1]["content"], "seat 1 reply");
+
+            let peer_body = check(peer_request(&state, "GET", &tx_path, None), 200);
+            assert_eq!(peer_body["resolved_session_id"], native_id_1);
+            assert_eq!(peer_body["turns"][1]["content"], "seat 1 reply");
+        }
+
+        // 3. Wrong-vendor qualified request (`codex:acp-test`) MUST NOT resolve to Antigravity ACP.
+        let wrong_vendor = check(
+            request(
+                &state,
+                "GET",
+                &format!("{SESSIONS}/codex:acp-test/transcript"),
+                None,
+            ),
+            503,
+        );
+        assert_eq!(wrong_vendor["code"], "transcript_unavailable");
+
+        // 4. Replacement isolation: decommission seat 1 -> old native_id returns 503;
+        //    replacement seat 2 on same persona starts verified empty with zero history bleed.
+        check(
+            request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/{hosted_id}/decommission"),
+                Some(json!({"mode": "teardown"})),
+            ),
+            200,
+        );
+        let retired_old_id = check(
+            request(
+                &state,
+                "GET",
+                &format!("{SESSIONS}/{native_id_1}/transcript"),
+                None,
+            ),
+            503,
+        );
+        assert_eq!(retired_old_id["code"], "transcript_unavailable");
+        let retired_hosted = check(
+            request(
+                &state,
+                "GET",
+                &format!("{SESSIONS}/{hosted_id}/transcript"),
+                None,
+            ),
+            503,
+        );
+        assert_eq!(retired_hosted["code"], "transcript_unavailable");
+
+        assert!(matches!(
+            spin_up(&state, &home, ANTIGRAVITY_VENDOR).status,
+            200 | 201
+        ));
+        let driver2 = factory.latest_driver();
+        let native_id_2 = driver2.vendor_session_id();
+        assert_ne!(native_id_1, native_id_2);
+        *driver2.transcript_snapshot_override.lock().unwrap() = Some(
+            InteractiveTranscriptSnapshot::available(Vec::new(), false, 0)
+                .with_binding(driver2.binding()),
+        );
+
+        // Old native_id STILL returns 503 even after replacement is running.
+        let still_retired = check(
+            request(
+                &state,
+                "GET",
+                &format!("{SESSIONS}/{native_id_1}/transcript"),
+                None,
+            ),
+            503,
+        );
+        assert_eq!(still_retired["code"], "transcript_unavailable");
+
+        // Replacement seat returns verified empty turns with zero retired history.
+        let fresh = check(
+            request(
+                &state,
+                "GET",
+                &format!("{SESSIONS}/{hosted_id}/transcript"),
+                None,
+            ),
+            200,
+        );
+        assert_eq!(fresh["resolved_session_id"], native_id_2);
+        assert_eq!(fresh["turns"], json!([]));
+        assert_eq!(fresh["total_turns"], 0);
+        assert_eq!(fresh["transcript_availability"], "available");
+    }
+
+    #[tokio::test]
+    async fn acp_transcript_text_never_clears_unconfirmed_or_s5_permission_fences() {
+        use fl_core::vendor_adapter::{
+            InteractiveTranscriptRole as Role, InteractiveTranscriptSnapshot,
+        };
+
+        let (home, state, factory) = antigravity_interactive_fixture();
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, ANTIGRAVITY_VENDOR).status,
+            200 | 201
+        ));
+        let hosted_id = format!("{ANTIGRAVITY_VENDOR}:acp-test");
+        let driver = factory.latest_driver();
+        let binding = driver.binding();
+        let tx_path = format!("{SESSIONS}/{hosted_id}/transcript");
+        let queue_path = format!("{SESSIONS}/{hosted_id}/queue");
+
+        // Driver is ReadyIdle and reports a complete visible assistant reply.
+        *driver.readiness.lock().unwrap() = fl_core::vendor_adapter::AdapterReadiness::ReadyIdle;
+        *driver.transcript_snapshot_override.lock().unwrap() = Some(
+            InteractiveTranscriptSnapshot::available(
+                vec![
+                    make_transcript_entry(Role::User, "finish the task", None),
+                    make_transcript_entry(Role::Assistant, "All done!", None),
+                ],
+                false,
+                2,
+            )
+            .with_binding(binding.clone()),
+        );
+
+        // Case A: Unconfirmed queue head stays unconfirmed & busy despite visible reply text.
+        *driver.reconcile_outcome_override.lock().unwrap() = Some(
+            fl_core::vendor_adapter::TurnDeliveryOutcome::OutcomeUnknown {
+                stage: "session/load".into(),
+                message: "inconclusive replay".into(),
+            },
+        );
+        let _ = state
+            .enqueue_acp_prompt(
+                &hosted_id,
+                &binding,
+                test_acp_prompt_input(ANTIGRAVITY_VENDOR, "finish the task"),
+                None,
+            )
+            .ok()
+            .flatten()
+            .expect("admitted prompt");
+        {
+            let mut queues = state.prompt_queues.lock().unwrap();
+            queues.queues.get_mut(&hosted_id).unwrap()[0].mark_unconfirmed();
+        }
+        for _ in 0..2 {
+            let tx = check(request(&state, "GET", &tx_path, None), 200);
+            let q = check(request(&state, "GET", &queue_path, None), 200);
+            assert_eq!(tx["turns"][1]["content"], "All done!");
+            assert_eq!(tx["is_busy"], true);
+            assert_eq!(tx["in_flight_unconfirmed"], true);
+            assert_eq!(tx["queue"], q["queue"]);
+            assert_eq!(tx["is_busy"], q["is_busy"]);
+            assert_eq!(tx["in_flight_unconfirmed"], q["in_flight_unconfirmed"]);
+        }
+
+        // Case B: Clear queue item, latch S5 permission fence -> stays busy & fenced despite text.
+        state
+            .prompt_queues
+            .lock()
+            .unwrap()
+            .queues
+            .remove(&hosted_id);
+        let fence_key = lifecycle::AcpPermissionFenceKey {
+            hosted_session_id: hosted_id.clone(),
+            vendor_session_id: binding.vendor_session_id.clone().unwrap(),
+            agent_id: binding.agent_id.clone(),
+            generation: binding.generation,
+            turn_id: "turn-fence".into(),
+            permission_id: "perm-fence".into(),
+            attempt_id: "att-fence".into(),
+        };
+        {
+            let store = state.open_store().unwrap();
+            let auth = RegistryAuthorityGuard::acquire(&store, false).unwrap();
+            drop(store);
+            let dyn_driver: Arc<dyn InteractiveSessionDriver> = driver.clone();
+            state
+                .latch_acp_uncertain_permission_fence(
+                    &auth,
+                    &hosted_id,
+                    &dyn_driver,
+                    fence_key,
+                    "allow_once",
+                    "reply-text-is-not-proof",
+                    "owner",
+                )
+                .unwrap();
+        }
+        for _ in 0..2 {
+            let tx = check(request(&state, "GET", &tx_path, None), 200);
+            let q = check(request(&state, "GET", &queue_path, None), 200);
+            assert_eq!(tx["turns"][1]["content"], "All done!");
+            assert_eq!(tx["is_busy"], true);
+            assert_eq!(tx["in_flight_unconfirmed"], false);
+            assert_eq!(tx["uncertain_permission_fences_count"], 1);
+            assert_eq!(
+                tx["uncertain_permission_fences"],
+                q["uncertain_permission_fences"]
+            );
+        }
+    }
+
+    #[test]
+    fn target_for_transcript_enforces_unambiguous_live_acp_and_bare_persona_isolation() {
+        let make_record = |vendor: &str, persona: &str, native_id: &str, status: &str| {
+            serde_json::from_value::<lifecycle::HostedSessionRecord>(json!({
+                "session_id": format!("{vendor}:{persona}"),
+                "persona": persona,
+                "project": "proj",
+                "role": "assistant",
+                "vendor": vendor,
+                "model": null,
+                "node_id": "node-local",
+                "hosted": true,
+                "status": status,
+                "restart_policy": "never",
+                "restart_count": 0,
+                "tmux_target": null,
+                "cwd": "/tmp/proj",
+                "hydration_dispatched": false,
+                "created_at_ms": 1,
+                "updated_at_ms": 1,
+                "session_protocol": "acp_v1_stdio",
+                "acp_session_id": native_id,
+                "acp_generation": 1,
+            }))
+            .unwrap()
+        };
+        let make_discovered = |source: &str, adapter: &str, persona: &str, id: &str| {
+            super::DiscoveredSessionSummary {
+                id: id.into(),
+                source: source.into(),
+                adapter: adapter.into(),
+                persona: Some(persona.into()),
+                hosted_launch: None,
+                status: "active".into(),
+                updated_at: None,
+                cwd: None,
+                record_id: None,
+                transcript_path: None,
+                quota_usage: None,
+                model: None,
+                thinking_level: None,
+                available_models: Vec::new(),
+                context_usage: None,
+                execution_mode: None,
+                model_is_default: false,
+            }
+        };
+
+        let live_agy = make_record(
+            "antigravity",
+            "ada",
+            "acp-uuid-1",
+            lifecycle::STATUS_RUNNING,
+        );
+        let retired_agy = make_record("antigravity", "bea", "acp-old-uuid", "decommissioned");
+        let mut native_rec = make_record(
+            "antigravity",
+            "cara",
+            "native-uuid",
+            lifecycle::STATUS_RUNNING,
+        );
+        native_rec.session_protocol = fl_core::SessionProtocolKind::Native;
+        let records = vec![live_agy.clone(), retired_agy, native_rec];
+
+        // Retired and Native records are NEVER matched.
+        assert!(super::target_for_transcript(&records, &[], "antigravity:bea").is_none());
+        assert!(super::target_for_transcript(&records, &[], "acp-old-uuid").is_none());
+        assert!(super::target_for_transcript(&records, &[], "bea").is_none());
+        assert!(super::target_for_transcript(&records, &[], "antigravity:cara").is_none());
+        assert!(super::target_for_transcript(&records, &[], "cara").is_none());
+
+        // Hub-managed discovery entry for same ACP session does NOT block bare persona match.
+        let own_managed = vec![make_discovered(
+            "hub_managed",
+            "antigravity",
+            "ada",
+            "antigravity:ada",
+        )];
+        assert_eq!(
+            super::target_for_transcript(&records, &own_managed, "ADA")
+                .map(|r| r.session_id.as_str()),
+            Some("antigravity:ada")
+        );
+
+        // Non-hub_managed discovered session on another vendor blocks bare persona hijacking,
+        // while exact session_id, native acp_session_id, and qualified vendor:persona still match.
+        let with_native_codex = vec![
+            make_discovered("hub_managed", "antigravity", "ada", "antigravity:ada"),
+            make_discovered("route", "codex", "ada", "codex-thread-99"),
+        ];
+        assert!(super::target_for_transcript(&records, &with_native_codex, "ada").is_none());
+        assert!(super::target_for_transcript(&records, &with_native_codex, "codex:ada").is_none());
+        assert_eq!(
+            super::target_for_transcript(&records, &with_native_codex, "antigravity:ada")
+                .map(|r| r.session_id.as_str()),
+            Some("antigravity:ada")
+        );
+        assert_eq!(
+            super::target_for_transcript(&records, &with_native_codex, "agy:ada")
+                .map(|r| r.session_id.as_str()),
+            Some("antigravity:ada")
+        );
+        assert_eq!(
+            super::target_for_transcript(&records, &with_native_codex, "acp-uuid-1")
+                .map(|r| r.session_id.as_str()),
+            Some("antigravity:ada")
+        );
+
+        // Two live ACP records sharing bare persona on different vendors -> bare persona is None,
+        // qualified vendor:persona is unambiguous.
+        let two_live = vec![
+            live_agy,
+            make_record("codex", "ada", "acp-uuid-2", lifecycle::STATUS_RUNNING),
+        ];
+        assert!(super::target_for_transcript(&two_live, &[], "ada").is_none());
+        assert_eq!(
+            super::target_for_transcript(&two_live, &[], "codex:ada")
+                .map(|r| r.session_id.as_str()),
+            Some("codex:ada")
         );
     }
 }
