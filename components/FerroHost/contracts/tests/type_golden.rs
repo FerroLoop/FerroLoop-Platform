@@ -7,10 +7,12 @@
 //! moved with the types.
 
 use ferrohost_contracts::{
-    AdapterIdentityBinding, AttachOrResumeRequest, AutoApproval, LaunchPrerequisiteRefusal,
-    LaunchSignInIssue, LaunchSpec, PostCompactionContext, Posture, RulePreset, SandboxChoice,
-    StartupPromptRule, TeardownOutcome, TeardownTarget, UnenforcedDefaults, VendorAdapterError,
-    VendorDaemonLaunchEvidence, VendorLaunchOptions, VendorLaunchPlan, VendorLaunchRequest,
+    AdapterIdentityBinding, AttachOrResumeRequest, AutoApproval, InteractiveTranscriptAvailability,
+    InteractiveTranscriptEntry, InteractiveTranscriptRole, InteractiveTranscriptSnapshot,
+    LaunchPrerequisiteRefusal, LaunchSignInIssue, LaunchSpec, PostCompactionContext, Posture,
+    RulePreset, SandboxChoice, StartupPromptRule, TeardownOutcome, TeardownTarget,
+    UnenforcedDefaults, VendorAdapterError, VendorDaemonLaunchEvidence, VendorLaunchOptions,
+    VendorLaunchPlan, VendorLaunchRequest,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -510,5 +512,70 @@ fn launch_and_screen_data_types_keep_their_defaults() {
     assert_eq!(
         format!("{rule:?}"),
         r#"StartupPromptRule { match_text: "Trust this folder?", response_keys: "Enter", warn_on_miss: true }"#
+    );
+}
+
+#[test]
+fn interactive_transcript_contract_serde_golden() {
+    golden(&InteractiveTranscriptRole::User, r#""user""#);
+    golden(&InteractiveTranscriptRole::Assistant, r#""assistant""#);
+    assert!(serde_json::from_str::<InteractiveTranscriptRole>(r#""User""#).is_err());
+
+    golden(
+        &InteractiveTranscriptAvailability::Available,
+        r#""available""#,
+    );
+    golden(&InteractiveTranscriptAvailability::Partial, r#""partial""#);
+    golden(
+        &InteractiveTranscriptAvailability::Unavailable,
+        r#""unavailable""#,
+    );
+    assert!(serde_json::from_str::<InteractiveTranscriptAvailability>(r#""Available""#).is_err());
+
+    let minimal_entry = InteractiveTranscriptEntry {
+        role: InteractiveTranscriptRole::User,
+        content: "hi".into(),
+        streaming: false,
+        entry_key: None,
+        turn_id: None,
+        message_id: None,
+        client_request_id: None,
+        created_at: None,
+    };
+    golden(&minimal_entry, r#"{"role":"user","content":"hi"}"#);
+
+    let full_entry = InteractiveTranscriptEntry {
+        role: InteractiveTranscriptRole::Assistant,
+        content: "hello".into(),
+        streaming: true,
+        entry_key: Some("ek-1".into()),
+        turn_id: Some("t-1".into()),
+        message_id: Some("m-1".into()),
+        client_request_id: Some("r-1".into()),
+        created_at: Some("2027-01-01T00:00:00Z".into()),
+    };
+    golden(
+        &full_entry,
+        r#"{"role":"assistant","content":"hello","streaming":true,"entry_key":"ek-1","turn_id":"t-1","message_id":"m-1","client_request_id":"r-1","created_at":"2027-01-01T00:00:00Z"}"#,
+    );
+
+    golden(
+        &InteractiveTranscriptSnapshot::available(vec![minimal_entry.clone()], false, 3),
+        r#"{"availability":"available","entries":[{"role":"user","content":"hi"}],"revision":3}"#,
+    );
+    golden(
+        &InteractiveTranscriptSnapshot::available(vec![minimal_entry], false, 3)
+            .with_binding(binding()),
+        &format!(
+            r#"{{"availability":"available","binding":{BINDING_JSON},"entries":[{{"role":"user","content":"hi"}}],"revision":3}}"#
+        ),
+    );
+    golden(
+        &InteractiveTranscriptSnapshot::partial(vec![full_entry], true, 4),
+        r#"{"availability":"partial","entries":[{"role":"assistant","content":"hello","streaming":true,"entry_key":"ek-1","turn_id":"t-1","message_id":"m-1","client_request_id":"r-1","created_at":"2027-01-01T00:00:00Z"}],"truncated":true,"revision":4}"#,
+    );
+    golden(
+        &InteractiveTranscriptSnapshot::unavailable("source_not_available"),
+        r#"{"availability":"unavailable","unavailable_reason":"source_not_available","entries":[],"revision":0}"#,
     );
 }

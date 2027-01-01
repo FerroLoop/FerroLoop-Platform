@@ -78,6 +78,128 @@ pub struct InteractiveUsageSnapshot {
     pub total_tokens: Option<u64>,
 }
 
+/// Speaker role for one user-visible interactive transcript entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InteractiveTranscriptRole {
+    User,
+    Assistant,
+}
+
+/// Availability state of a vendor-neutral interactive session transcript projection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InteractiveTranscriptAvailability {
+    /// Complete or verified-empty user-visible transcript is available.
+    Available,
+    /// Only a subset or suffix of user-visible conversation messages is available.
+    Partial,
+    /// No supported interactive transcript source is available for this session.
+    Unavailable,
+}
+
+/// One user-visible conversation message projected from an interactive session.
+///
+/// This contract carries only user-visible conversation messages and intentionally omits any
+/// private-reasoning or `thinking` field so internal model reasoning can never cross the
+/// contract boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InteractiveTranscriptEntry {
+    pub role: InteractiveTranscriptRole,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub streaming: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+}
+
+/// Non-blocking snapshot of user-visible conversation messages projected from an interactive
+/// session.
+///
+/// Transcript projections are display/inspection snapshots only and MUST NEVER be treated as
+/// delivery or execution proof.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InteractiveTranscriptSnapshot {
+    pub availability: InteractiveTranscriptAvailability,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<AdapterIdentityBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+    #[serde(default)]
+    pub entries: Vec<InteractiveTranscriptEntry>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    #[serde(default)]
+    pub revision: u64,
+}
+
+impl InteractiveTranscriptSnapshot {
+    /// Construct an [`InteractiveTranscriptAvailability::Available`] transcript snapshot.
+    ///
+    /// An empty `entries` list with `Available` explicitly distinguishes a verified empty
+    /// conversation from [`InteractiveTranscriptAvailability::Partial`] or
+    /// [`InteractiveTranscriptAvailability::Unavailable`].
+    pub fn available(
+        entries: Vec<InteractiveTranscriptEntry>,
+        truncated: bool,
+        revision: u64,
+    ) -> Self {
+        Self {
+            availability: InteractiveTranscriptAvailability::Available,
+            binding: None,
+            unavailable_reason: None,
+            entries,
+            truncated,
+            revision,
+        }
+    }
+
+    /// Construct an [`InteractiveTranscriptAvailability::Partial`] transcript snapshot
+    /// (for example, when only a suffix or subset of turns is available after resume).
+    pub fn partial(
+        entries: Vec<InteractiveTranscriptEntry>,
+        truncated: bool,
+        revision: u64,
+    ) -> Self {
+        Self {
+            availability: InteractiveTranscriptAvailability::Partial,
+            binding: None,
+            unavailable_reason: None,
+            entries,
+            truncated,
+            revision,
+        }
+    }
+
+    /// Construct an [`InteractiveTranscriptAvailability::Unavailable`] transcript snapshot
+    /// with a machine-readable reason code.
+    pub fn unavailable(reason: impl Into<String>) -> Self {
+        Self {
+            availability: InteractiveTranscriptAvailability::Unavailable,
+            binding: None,
+            unavailable_reason: Some(reason.into()),
+            entries: Vec::new(),
+            truncated: false,
+            revision: 0,
+        }
+    }
+
+    /// Attach the exact [`AdapterIdentityBinding`] pinning this snapshot to one bound
+    /// interactive session generation.
+    pub fn with_binding(mut self, binding: AdapterIdentityBinding) -> Self {
+        self.binding = Some(binding);
+        self
+    }
+}
+
 /// Capability classification for one high-level interactive session operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -211,6 +333,20 @@ pub trait InteractiveSessionDriver:
     fn pending_permissions(&self) -> Vec<InteractivePendingPermission>;
 
     fn usage_snapshot(&self) -> Option<InteractiveUsageSnapshot>;
+
+    /// Non-blocking snapshot of user-visible conversation messages projected from this session.
+    ///
+    /// Implementations MUST project only supported user-visible conversation messages from the
+    /// interactive protocol stream or official session replay (never private reasoning / thinking
+    /// chunks and never vendor-internal database scraping).
+    ///
+    /// Transcript text and snapshot contents MUST NEVER be treated as delivery or execution
+    /// proof; delivery, reconciliation, and interrupt authority remain exclusively with
+    /// [`TurnDelivery`], [`TurnReconciliation`], and [`TurnInterrupt`].
+    fn transcript_snapshot(&self) -> InteractiveTranscriptSnapshot {
+        InteractiveTranscriptSnapshot::unavailable("source_not_available")
+            .with_binding(self.binding())
+    }
 
     fn operation_support(&self) -> InteractiveOperationSupport;
 
