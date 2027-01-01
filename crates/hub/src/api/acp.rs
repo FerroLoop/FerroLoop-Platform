@@ -1629,6 +1629,10 @@ mod tests {
         respond_gate: std::sync::Mutex<Option<SyncGate>>,
         respond_calls: std::sync::atomic::AtomicUsize,
         set_thought_error: std::sync::Mutex<Option<String>>,
+        delivered_prompts: std::sync::Mutex<Vec<String>>,
+        close_calls: std::sync::atomic::AtomicUsize,
+        observe_calls: std::sync::atomic::AtomicUsize,
+        fenced_on_unknown_permission: std::sync::atomic::AtomicBool,
     }
 
     impl InteractiveControlDriver {
@@ -1759,6 +1763,10 @@ mod tests {
                 respond_gate: std::sync::Mutex::new(None),
                 respond_calls: std::sync::atomic::AtomicUsize::new(0),
                 set_thought_error: std::sync::Mutex::new(None),
+                delivered_prompts: std::sync::Mutex::new(Vec::new()),
+                close_calls: std::sync::atomic::AtomicUsize::new(0),
+                observe_calls: std::sync::atomic::AtomicUsize::new(0),
+                fenced_on_unknown_permission: std::sync::atomic::AtomicBool::new(false),
             })
         }
 
@@ -1793,6 +1801,8 @@ mod tests {
             fl_core::vendor_adapter::VendorAdapterError,
         > {
             assert_eq!(binding, &self.binding);
+            self.observe_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(*self.readiness.lock().unwrap())
         }
     }
@@ -1801,10 +1811,19 @@ mod tests {
         fn deliver(
             &self,
             _request: fl_core::vendor_adapter::TurnRequest<'_>,
-            _body: &str,
+            body: &str,
             _timeout: std::time::Duration,
         ) -> fl_core::vendor_adapter::TurnDeliveryOutcome {
+            self.delivered_prompts.lock().unwrap().push(body.to_owned());
             if let Some(rx) = self.approval_rx.lock().unwrap().take() {
+                if self
+                    .fenced_on_unknown_permission
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    *self.active_turn.lock().unwrap() = Some("turn-live-1".into());
+                    *self.readiness.lock().unwrap() =
+                        fl_core::vendor_adapter::AdapterReadiness::Busy;
+                }
                 self.permissions.lock().unwrap().push(
                     fl_core::vendor_adapter::InteractivePendingPermission {
                         request: fl_core::vendor_adapter::PermissionRequest {
@@ -1877,13 +1896,16 @@ mod tests {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let req_id = response.request().request_id.clone();
             let override_outcome = self.respond_outcome_override.lock().unwrap().clone();
-            let remove_pending = !matches!(
-                override_outcome,
-                Some(
-                    fl_core::vendor_adapter::TurnDeliveryOutcome::OutcomeUnknown { .. }
-                        | fl_core::vendor_adapter::TurnDeliveryOutcome::Rejected { .. }
-                )
-            );
+            let remove_pending = self
+                .fenced_on_unknown_permission
+                .load(std::sync::atomic::Ordering::SeqCst)
+                || !matches!(
+                    override_outcome,
+                    Some(
+                        fl_core::vendor_adapter::TurnDeliveryOutcome::OutcomeUnknown { .. }
+                            | fl_core::vendor_adapter::TurnDeliveryOutcome::Rejected { .. }
+                    )
+                );
             let present = if remove_pending {
                 let mut perms = self.permissions.lock().unwrap();
                 let before = perms.len();
@@ -1908,6 +1930,18 @@ mod tests {
                 let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
             }
             if let Some(outcome) = override_outcome {
+                if outcome.is_outcome_unknown()
+                    && self
+                        .fenced_on_unknown_permission
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    *self.active_turn.lock().unwrap() = None;
+                    *self.readiness.lock().unwrap() =
+                        fl_core::vendor_adapter::AdapterReadiness::Busy;
+                    if let Some(tx) = self.approval_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                }
                 return outcome;
             }
             if response.decision() == fl_core::vendor_adapter::PermissionDecision::AllowOnce
@@ -2051,6 +2085,8 @@ mod tests {
             &self,
             _: std::time::Duration,
         ) -> Result<(), fl_core::vendor_adapter::VendorAdapterError> {
+            self.close_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
     }
@@ -2061,6 +2097,7 @@ mod tests {
         initial_permission: bool,
         block_for_approval: bool,
         allow_resume: std::sync::Mutex<bool>,
+        resumes: std::sync::Mutex<Vec<fl_core::vendor_adapter::InteractiveResumeRequest>>,
         drivers: std::sync::Mutex<Vec<Arc<InteractiveControlDriver>>>,
     }
 
@@ -2071,6 +2108,7 @@ mod tests {
                 initial_permission,
                 block_for_approval,
                 allow_resume: std::sync::Mutex::new(false),
+                resumes: std::sync::Mutex::new(Vec::new()),
                 drivers: std::sync::Mutex::new(Vec::new()),
             })
         }
@@ -2116,6 +2154,7 @@ mod tests {
             Arc<dyn fl_core::vendor_adapter::InteractiveSessionDriver>,
             fl_core::vendor_adapter::VendorAdapterError,
         > {
+            self.resumes.lock().unwrap().push(request.clone());
             if !*self.allow_resume.lock().unwrap() {
                 return Err(fl_core::vendor_adapter::VendorAdapterError::Transport {
                     vendor: self.vendor.into(),
@@ -6396,5 +6435,490 @@ mod tests {
             ws.try_recv().is_err(),
             "subsequent GET /permissions must not emit duplicate REQ(A)"
         );
+    }
+
+    async fn wait_for_queue_claim_idle(
+        state: &HubState,
+        driver: &InteractiveControlDriver,
+        hosted_id: &str,
+        min_observe_calls: usize,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let observed = driver
+                .observe_calls
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let active = state
+                .prompt_queues
+                .lock()
+                .unwrap()
+                .active_queue_sends
+                .contains(hosted_id);
+            if observed >= min_observe_calls && !active {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!(
+            "timed out waiting for ACP queue claim idle on {hosted_id} (observe_calls={}, min={min_observe_calls})",
+            driver
+                .observe_calls
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn outcome_unknown_permission_fence_holds_fifo_and_recovers_via_restart() {
+        use crate::ws::{
+            ACP_EVENT_PERMISSION_REQUESTED as REQ, ACP_EVENT_PERMISSION_RESOLVED as RES,
+            ACP_WS_CHANNEL,
+        };
+        use fl_core::vendor_adapter::InteractiveResumeMode;
+
+        const S5_UNCERTAIN_MSG: &str = "permission decision was written, but turn completion arrived before local post-write publication could prove causality; inspect tool side effects and recover explicitly via session restart or teardown (do not blindly retry)";
+
+        for decision in ["allow_once", "deny"] {
+            let (home, state, factory) = interactive_fixture(false, true);
+            *factory.allow_resume.lock().unwrap() = true;
+            let _ingress = WireIngress::start(&state).unwrap();
+            check(
+                request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+                200,
+            );
+            assert!(matches!(
+                spin_up(&state, &home, factory.vendor_id()).status,
+                200 | 201
+            ));
+            let hosted_id = format!("{}:acp-test", factory.vendor_id());
+            let driver1 = factory.latest_driver();
+            let native_id = driver1.vendor_session_id();
+            driver1
+                .fenced_on_unknown_permission
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            *driver1.respond_outcome_override.lock().unwrap() = Some(
+                fl_core::vendor_adapter::TurnDeliveryOutcome::OutcomeUnknown {
+                    stage: "session/request_permission".into(),
+                    message: S5_UNCERTAIN_MSG.into(),
+                },
+            );
+
+            let mut ws_rx = state.subscribe();
+
+            // Enqueue Turn 1 (blocks on perm-live-1).
+            check(
+                request(
+                    &state,
+                    "POST",
+                    &format!("{SESSIONS}/{hosted_id}/prompt"),
+                    Some(json!({"prompt": "Turn 1 gated tool"})),
+                ),
+                200,
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let frame = ws_rx.recv().await.unwrap();
+                    if frame.channel == ACP_WS_CHANNEL
+                        && frame.event == REQ
+                        && frame.data["permission"]["request"]["request_id"] == "perm-live-1"
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("real-time acp.permission_requested");
+
+            // Queue Turn 2 (to cancel) and Turn 3 (to retain across restart) while Turn 1 is active.
+            let q2 = check(
+                request(
+                    &state,
+                    "POST",
+                    &format!("{SESSIONS}/{hosted_id}/prompt"),
+                    Some(json!({"prompt": "Turn 2 unwanted follow-up"})),
+                ),
+                200,
+            );
+            let turn2_id = q2["prompt_id"].as_str().unwrap().to_owned();
+            let q3 = check(
+                request(
+                    &state,
+                    "POST",
+                    &format!("{SESSIONS}/{hosted_id}/prompt"),
+                    Some(json!({"prompt": "Turn 3 retained follow-up"})),
+                ),
+                200,
+            );
+            let turn3_id = q3["prompt_id"].as_str().unwrap().to_owned();
+
+            // Respond to perm-live-1 -> OutcomeUnknown while Turn 1 completes and driver stays fenced Busy.
+            let respond = check(
+                request(
+                    &state,
+                    "POST",
+                    &format!("{SESSIONS}/{hosted_id}/permissions/perm-live-1/respond"),
+                    Some(json!({"decision": decision})),
+                ),
+                200,
+            );
+            assert_eq!(respond["outcome"], "outcome_unknown");
+            let detail = respond["detail"].as_str().unwrap();
+            assert!(
+                detail.contains("written")
+                    && detail.contains("restart")
+                    && detail.contains("teardown")
+                    && !detail.contains("before permission decision was transmitted"),
+                "decision={decision}: unexpected outcome_unknown detail: {detail}"
+            );
+
+            // Wait for BOTH acp.permission_resolved(outcome_unknown) AND Turn 1's prompt_sent.
+            let mut resolved_unknown_count = 0usize;
+            let mut saw_turn1_sent = false;
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while resolved_unknown_count == 0 || !saw_turn1_sent {
+                    let frame = ws_rx.recv().await.unwrap();
+                    if frame.channel == ACP_WS_CHANNEL
+                        && frame.event == RES
+                        && frame.data["permission_id"] == "perm-live-1"
+                    {
+                        assert_eq!(frame.data["outcome"], "outcome_unknown");
+                        resolved_unknown_count += 1;
+                    } else if frame.channel == "session"
+                        && frame.event == "prompt_sent"
+                        && frame.data["prompt"] == "Turn 1 gated tool"
+                    {
+                        saw_turn1_sent = true;
+                    }
+                }
+            })
+            .await
+            .expect("permission_resolved(outcome_unknown) and Turn 1 prompt_sent");
+            assert_eq!(resolved_unknown_count, 1);
+            // Turn 1's prepare called observe() once, and Turn 1's AcpDrainClaim::drop rescheduled
+            // a Turn 2 check (2nd observe() -> Busy) before releasing active_queue_sends.
+            wait_for_queue_claim_idle(&state, &driver1, &hosted_id, 2).await;
+
+            // Drive multiple drain_ready_session_queues ticks: queued follow-ups MUST stay pending
+            // (`is_busy: true`) with ZERO extra deliver() calls.
+            for _ in 0..3 {
+                let before_obs = driver1
+                    .observe_calls
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                crate::drain_ready_session_queues(&state);
+                wait_for_queue_claim_idle(&state, &driver1, &hosted_id, before_obs + 1).await;
+            }
+
+            // GET /queue calls observe() synchronously AND schedules a drain check (+2 observe calls).
+            let before_obs = driver1
+                .observe_calls
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let queue_body = check(
+                request(
+                    &state,
+                    "GET",
+                    &format!("{SESSIONS}/{hosted_id}/queue"),
+                    None,
+                ),
+                200,
+            );
+            wait_for_queue_claim_idle(&state, &driver1, &hosted_id, before_obs + 2).await;
+            assert_eq!(queue_body["is_busy"], true);
+            assert_eq!(queue_body["in_flight_unconfirmed"], false);
+            let items = queue_body["queue"].as_array().unwrap();
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0]["id"], turn2_id);
+            assert_eq!(items[0]["delivery_state"], "pending");
+            assert_eq!(items[1]["id"], turn3_id);
+            assert_eq!(items[1]["delivery_state"], "pending");
+            assert_eq!(
+                &*driver1.delivered_prompts.lock().unwrap(),
+                &["Turn 1 gated tool"],
+                "decision={decision}: fenced driver must never dispatch queued follow-ups"
+            );
+
+            // GET /permissions returns [] (no blind retry) and emits no duplicate WS resolved event.
+            let perms = check(
+                request(
+                    &state,
+                    "GET",
+                    &format!("{SESSIONS}/{hosted_id}/permissions"),
+                    None,
+                ),
+                200,
+            );
+            assert!(perms["permissions"].as_array().unwrap().is_empty());
+            while let Ok(frame) = ws_rx.try_recv() {
+                assert_ne!(
+                    frame.event, RES,
+                    "must not broadcast duplicate acp.permission_resolved: {frame:?}"
+                );
+            }
+
+            // POST /interrupt returns 409 because Turn 1 already ended (no active turn to cancel).
+            let interrupt = check(
+                request(
+                    &state,
+                    "POST",
+                    &format!("{SESSIONS}/{hosted_id}/interrupt"),
+                    None,
+                ),
+                409,
+            );
+            assert_eq!(interrupt["code"], "no_active_turn");
+
+            // DELETE /queue/:turn2_id cleanly cancels the unwanted queued prompt (200), calling
+            // observe() synchronously AND scheduling a drain check for Turn 3 (+2 observe calls).
+            let before_obs = driver1
+                .observe_calls
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let cancelled = check(
+                request(
+                    &state,
+                    "DELETE",
+                    &format!("{SESSIONS}/{hosted_id}/queue/{turn2_id}"),
+                    None,
+                ),
+                200,
+            );
+            wait_for_queue_claim_idle(&state, &driver1, &hosted_id, before_obs + 2).await;
+            assert_eq!(cancelled["status"], "cancelled");
+            assert_eq!(cancelled["prompt_id"], turn2_id);
+            assert_eq!(cancelled["is_busy"], true);
+            assert_eq!(cancelled["queue"].as_array().unwrap().len(), 1);
+            assert_eq!(cancelled["queue"][0]["id"], turn3_id);
+
+            // Explicit safe recovery Path A: POST /api/v1/hosted-sessions/:id/restart succeeds
+            // with 200 (NOT 409 acp_queue_busy), closes the fenced driver, resumes the exact
+            // acp_session_id via Resume, clears the fence, and drains retained Turn 3 cleanly.
+            let restarted = check(
+                request(
+                    &state,
+                    "POST",
+                    &format!("/api/v1/hosted-sessions/{hosted_id}/restart"),
+                    None,
+                ),
+                200,
+            );
+            assert_eq!(restarted["runtime_live"], true);
+            assert_eq!(
+                driver1
+                    .close_calls
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "restart must close the fenced driver"
+            );
+            {
+                let resumes = factory.resumes.lock().unwrap();
+                assert_eq!(resumes.len(), 1);
+                assert_eq!(resumes[0].mode, InteractiveResumeMode::Resume);
+                assert_eq!(resumes[0].request.vendor_session_id, native_id);
+                assert_eq!(
+                    resumes[0].request.binding.vendor_session_id.as_deref(),
+                    Some(native_id.as_str())
+                );
+            }
+            let driver2 = factory.latest_driver();
+            assert!(!Arc::ptr_eq(&driver1, &driver2));
+
+            crate::drain_ready_session_queues(&state);
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let frame = ws_rx.recv().await.unwrap();
+                    if frame.channel == "session"
+                        && frame.event == "prompt_sent"
+                        && frame.data["prompt_id"] == turn3_id
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("retained Turn 3 should drain cleanly after restart");
+            wait_for_queue_claim_idle(&state, &driver2, &hosted_id, 1).await;
+
+            let post_queue = check(
+                request(
+                    &state,
+                    "GET",
+                    &format!("{SESSIONS}/{hosted_id}/queue"),
+                    None,
+                ),
+                200,
+            );
+            assert!(post_queue["queue"].as_array().unwrap().is_empty());
+            assert_eq!(post_queue["is_busy"], false);
+            assert_eq!(post_queue["in_flight_unconfirmed"], false);
+            assert_eq!(
+                &*driver1.delivered_prompts.lock().unwrap(),
+                &["Turn 1 gated tool"]
+            );
+            assert_eq!(
+                &*driver2.delivered_prompts.lock().unwrap(),
+                &["Turn 3 retained follow-up"]
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn outcome_unknown_permission_fence_recovers_directly_via_teardown() {
+        use crate::ws::{
+            ACP_EVENT_PERMISSION_REQUESTED as REQ, ACP_EVENT_PERMISSION_RESOLVED as RES,
+            ACP_WS_CHANNEL,
+        };
+
+        let (home, state, factory) = interactive_fixture(false, true);
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, factory.vendor_id()).status,
+            200 | 201
+        ));
+        let hosted_id = format!("{}:acp-test", factory.vendor_id());
+        let driver1 = factory.latest_driver();
+        driver1
+            .fenced_on_unknown_permission
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        *driver1.respond_outcome_override.lock().unwrap() = Some(
+            fl_core::vendor_adapter::TurnDeliveryOutcome::OutcomeUnknown {
+                stage: "session/request_permission".into(),
+                message: "permission decision was written, but turn completion arrived before local post-write publication could prove causality; inspect tool side effects and recover explicitly via session restart or teardown (do not blindly retry)".into(),
+            },
+        );
+
+        let mut ws_rx = state.subscribe();
+
+        check(
+            request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/{hosted_id}/prompt"),
+                Some(json!({"prompt": "Turn 1 gated tool"})),
+            ),
+            200,
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let frame = ws_rx.recv().await.unwrap();
+                if frame.channel == ACP_WS_CHANNEL
+                    && frame.event == REQ
+                    && frame.data["permission"]["request"]["request_id"] == "perm-live-1"
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("real-time acp.permission_requested");
+
+        let q2 = check(
+            request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/{hosted_id}/prompt"),
+                Some(json!({"prompt": "Turn 2 held while fenced"})),
+            ),
+            200,
+        );
+        let turn2_id = q2["prompt_id"].as_str().unwrap().to_owned();
+
+        let respond = check(
+            request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/{hosted_id}/permissions/perm-live-1/respond"),
+                Some(json!({"decision": "allow_once"})),
+            ),
+            200,
+        );
+        assert_eq!(respond["outcome"], "outcome_unknown");
+
+        let mut saw_resolved = false;
+        let mut saw_turn1_sent = false;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !saw_resolved || !saw_turn1_sent {
+                let frame = ws_rx.recv().await.unwrap();
+                if frame.channel == ACP_WS_CHANNEL
+                    && frame.event == RES
+                    && frame.data["permission_id"] == "perm-live-1"
+                    && frame.data["outcome"] == "outcome_unknown"
+                {
+                    saw_resolved = true;
+                } else if frame.channel == "session"
+                    && frame.event == "prompt_sent"
+                    && frame.data["prompt"] == "Turn 1 gated tool"
+                {
+                    saw_turn1_sent = true;
+                }
+            }
+        })
+        .await
+        .expect("permission_resolved(outcome_unknown) and Turn 1 prompt_sent");
+        wait_for_queue_claim_idle(&state, &driver1, &hosted_id, 2).await;
+
+        let before_obs = driver1
+            .observe_calls
+            .load(std::sync::atomic::Ordering::SeqCst);
+        crate::drain_ready_session_queues(&state);
+        wait_for_queue_claim_idle(&state, &driver1, &hosted_id, before_obs + 1).await;
+
+        assert_eq!(
+            &*driver1.delivered_prompts.lock().unwrap(),
+            &["Turn 1 gated tool"]
+        );
+        assert!(
+            check(
+                request(
+                    &state,
+                    "GET",
+                    &format!("{SESSIONS}/{hosted_id}/permissions"),
+                    None,
+                ),
+                200,
+            )["permissions"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Explicit safe recovery Path B: POST /decommission {"mode": "teardown"} directly from
+        // the fenced state succeeds with 200 (NOT 409 acp_queue_busy), closes the fenced driver,
+        // and archives the held follow-up prompt.
+        let teardown = check(
+            request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/{hosted_id}/decommission"),
+                Some(json!({"mode": "teardown"})),
+            ),
+            200,
+        );
+        assert_eq!(teardown["status"], "decommissioned");
+        assert_eq!(teardown["runtime_stopped"], true);
+        assert_eq!(teardown["unregistered"], true);
+        assert_eq!(
+            driver1
+                .close_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            &*driver1.delivered_prompts.lock().unwrap(),
+            &["Turn 1 gated tool"]
+        );
+        let retired_queue = check(
+            request(
+                &state,
+                "GET",
+                &format!("{SESSIONS}/{hosted_id}/queue"),
+                None,
+            ),
+            200,
+        );
+        let retired_items = retired_queue["queue"].as_array().unwrap();
+        assert_eq!(retired_items.len(), 1);
+        assert_eq!(retired_items[0]["id"], turn2_id);
+        assert_eq!(retired_items[0]["retired_acp"], true);
     }
 }

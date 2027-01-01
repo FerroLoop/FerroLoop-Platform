@@ -379,9 +379,59 @@ automatic draining of all queued follow-up prompts:
   `POST "$TARGET_HUB/api/v1/sessions/:id/permissions/:permission_id/respond"` with
   `{"decision": "allow_once"}` or `{"decision": "deny"}` only. Any persistent-grant decision
   (`allow_always`, `reject_always`) is refused with `400 permission_decision_refused`.
-- If the response returns `"outcome": "outcome_unknown"`, the permission frame may have been
-  written before stdout closed or timed out: do **not** assume the tool was blocked—inspect tool
-  side effects and session status before issuing follow-up work.
+- **Uncertain-decision handling (`"outcome": "outcome_unknown"`):** Inspect the specific
+  `permission_id`, the response `detail`, `GET "$TARGET_HUB/api/v1/sessions/:id/permissions"`, and
+  `GET "$TARGET_HUB/api/v1/sessions/:id/queue"` before acting. An empty `GET /permissions` list or
+  a timeout alone **cannot prove how many bytes were sent on stdin**; distinguish the exact state
+  below rather than assuming a single recovery action fits every case:
+  - **Permission-only S5 fence (`in_flight_unconfirmed: false`, active turn already completed with
+    `end_turn` or unrequested `cancelled` before post-write publication could prove causality, for
+    `allow_once` or `deny`):** The permission decision **was written on the wire**. Do **not**
+    assume the tool was blocked and do **not** blindly retry. The specific `permission_id` is no
+    longer listed in `GET "$TARGET_HUB/api/v1/sessions/:id/permissions"`, the session stays fenced
+    (`is_busy: true`), and queued `pending` follow-ups stay held without auto-draining.
+    - **Explicit recovery (Owner only):**
+      1. Inspect tool side effects and `GET "$TARGET_HUB/api/v1/sessions/:id/queue"`.
+      2. Optionally cancel unwanted queued `pending` items via
+         `DELETE "$TARGET_HUB/api/v1/sessions/:id/queue/:prompt_id"`.
+      3. Either call `POST "$TARGET_HUB/api/v1/hosted-sessions/:id/restart"` (Owner only — cleanly
+         closes the fenced driver and resumes the exact `acp_session_id` via `session/resume`,
+         clearing the in-memory permission fence so retained or new prompts proceed) or tear down
+         the seat via `POST "$TARGET_HUB/api/v1/sessions/:id/decommission"` with
+         `{"mode": "teardown"}`.
+  - **Post-write EOF / lost turn reply (`in_flight_unconfirmed: true`, queue head is
+    `unconfirmed`):** See **§4.1**. Calling `POST "$TARGET_HUB/api/v1/hosted-sessions/:id/restart"`
+    reattaches the process via `session/resume`, **but a fresh driver does not hold the prior
+    delivery fence**—the queue remains safely fenced as `[unconfirmed, pending]` with zero blind
+    retries and zero unsafe unblocking. Do **not** force-unblock; when reconciliation is
+    inconclusive, recover explicitly via `POST "$TARGET_HUB/api/v1/sessions/:id/decommission"`
+    (`{"mode": "teardown"}`) and replace the seat or roll back to Direct PTY per §5.
+  - **Partial stdin writes and ambiguous/colliding permission requests:** A partial write (`>= 1`
+    byte written before a write error or flush failure) immediately tears down stdin and shuts down
+    the ACP process (`Exited`), while colliding or corrupt permission IDs latch
+    `protocol_integrity_fence` (`observe() == Unknown`), blocking all follow-up prompts until
+    explicit teardown and replacement.
+  - **Proved zero-byte stdin write failures:** Only when the write error proves `0` bytes hit stdin
+    before transmission: if the prompt is still active, that specific `permission_id` remains
+    pending and actionable in `GET "$TARGET_HUB/api/v1/sessions/:id/permissions"`; if the prompt
+    already ended or cancelled, the deferred fence clears cleanly.
+  - **Transient `409 acp_queue_busy` on restart or teardown:** When
+    `POST "$TARGET_HUB/api/v1/hosted-sessions/:id/restart"` or
+    `POST "$TARGET_HUB/api/v1/sessions/:id/decommission"` returns `409 acp_queue_busy` while a
+    transient queue drain or reconciliation claim finishes, perform bounded retries against that
+    same endpoint. Do **not** issue an impossible
+    `POST "$TARGET_HUB/api/v1/sessions/:id/interrupt"` when no turn is active (it returns
+    `409 no_active_turn`, or `409 interrupt_rejected` if racing turn completion), and do **not**
+    require the `pending` queue to be empty before retrying restart or teardown.
+  - **Current in-memory boundary & Hub-reboot precaution (`project:ferroloop/acp-s5-hub-recovery`):**
+    Unlike durable `unconfirmed` queue heads, the permission-only S5 fence currently lives **only
+    in driver memory**. An automatic Hub process restart / boot reconciliation (`session/load`)
+    attaches a fresh driver without the in-memory S5 fence and will resume draining queued
+    `pending` follow-up prompts automatically. Until durable cross-reboot retention
+    (`project:ferroloop/acp-s5-hub-recovery`, a separate pre-live prerequisite) lands, operators
+    **MUST** inspect `GET "$TARGET_HUB/api/v1/sessions/:id/queue"` and cancel unwanted queued
+    `pending` prompts (`DELETE "$TARGET_HUB/api/v1/sessions/:id/queue/:prompt_id"`) or tear down
+    the seat before restarting the Hub while an `outcome_unknown` permission is under triage.
 
 ### 4.3 Expected `409 unsupported_operation` Refusals
 
@@ -451,29 +501,43 @@ ACP_ID="antigravity:<persona>"
        after `acp_resume_failed`, when no live ACP driver remained).
      Teardown removes only the exact `VendorRoute::HubManaged` entry, archives any unresolved queue
      items as `retired_acp: true` audit history, and retires the experimental agent assignment.
-   - **`409` with `DECOMM_CODE == "acp_queue_busy"`:** A turn or pending permission approval is
-     still active. Recover cleanly in order:
-     1. **Interrupt the active turn (Owner bearer):**
-        ```bash
-        curl -fsS -X POST "$TARGET_HUB/api/v1/sessions/$ACP_ID/interrupt" \
-          -H "Authorization: Bearer $TARGET_OWNER_TOKEN"
-        ```
-     2. **Wait for settlement:** Query BOTH endpoints and confirm the session is completely idle:
-        ```bash
-        curl -fsS "$TARGET_HUB/api/v1/sessions/$ACP_ID/queue" \
-          -H "Authorization: Bearer $TARGET_OWNER_TOKEN"
-        curl -fsS "$TARGET_HUB/api/v1/sessions/$ACP_ID/permissions" \
-          -H "Authorization: Bearer $TARGET_OWNER_TOKEN"
-        ```
-        Verify `/queue` reports `"queue": []` and `"is_busy": false`, AND `/permissions` returns
-        `{"permissions": []}` (confirming WS `acp.permission_resolved` with
-        `"outcome": "cancelled_or_expired"` for any cancelled approval).
-     3. **Retry teardown (preserving status and JSON body):** Re-run the `DECOMM_STATUS` /
-        `DECOMM_BODY` `curl -sS -o "$DECOMM_BODY" -w '%{http_code}'` request above and confirm
-        `200` (`"status": "decommissioned"`, `"unregistered": true`, and `"runtime_stopped": true`
-        for a live driver or `false` if already stopped).
-     4. **Verify removal before Direct PTY restore:** Confirm `GET "$TARGET_HUB/api/v1/sessions"` no
-        longer lists `"$ACP_ID"` before starting or reattaching the Direct PTY seat.
+   - **`409` with `DECOMM_CODE == "acp_queue_busy"`:** Inspect `/queue` and `/permissions` first
+     to distinguish an **active turn** from a **transient queue drain or reconciliation claim with
+     no active turn** (see **§4.1** and **§4.2**):
+     ```bash
+     curl -fsS "$TARGET_HUB/api/v1/sessions/$ACP_ID/queue" \
+       -H "Authorization: Bearer $TARGET_OWNER_TOKEN"
+     curl -fsS "$TARGET_HUB/api/v1/sessions/$ACP_ID/permissions" \
+       -H "Authorization: Bearer $TARGET_OWNER_TOKEN"
+     ```
+     - **If a turn (or pending permission approval) is actively running:**
+       1. **Interrupt the active turn (Owner bearer):**
+          ```bash
+          curl -fsS -X POST "$TARGET_HUB/api/v1/sessions/$ACP_ID/interrupt" \
+            -H "Authorization: Bearer $TARGET_OWNER_TOKEN"
+          ```
+       2. **Wait for settlement:** Re-query `/queue` and `/permissions` until the active turn has
+          settled and `/permissions` returns `{"permissions": []}` (confirming WS
+          `acp.permission_resolved` with `"outcome": "cancelled_or_expired"` for any cancelled
+          approval; when no fenced or queued items remain, `/queue` reports `"queue": []` and
+          `"is_busy": false`).
+       3. **Retry teardown (preserving status and JSON body):** Re-run the `DECOMM_STATUS` /
+          `DECOMM_BODY` `curl -sS -o "$DECOMM_BODY" -w '%{http_code}'` request above and confirm
+          `200` (`"status": "decommissioned"`, `"unregistered": true`, and `"runtime_stopped": true`
+          for a live driver or `false` if already stopped).
+     - **If no turn is active (transient queue drain or reconciliation claim — e.g., an
+       `unconfirmed` EOF head per §4.1 or a fenced S5 uncertain permission per §4.2):**
+       `POST "$TARGET_HUB/api/v1/sessions/$ACP_ID/interrupt"` intentionally fails with
+       `409 no_active_turn` (or `409 interrupt_rejected` if racing turn completion), and queued
+       `pending` or `unconfirmed` items intentionally keep `"is_busy": true` and `"queue"`
+       non-empty. Do **not** issue `/interrupt` and do **not** wait for `"queue": []` or
+       `"is_busy": false`; instead perform bounded retries of the same `DECOMM_STATUS` /
+       `DECOMM_BODY` `POST "$TARGET_HUB/api/v1/sessions/$ACP_ID/decommission"` (`{"mode": "teardown"}`)
+       request once the transient claim clears until it returns `200` (`"status": "decommissioned"`,
+       `"unregistered": true`, `"runtime_stopped": true` for a live driver or `false` if already
+       stopped; remaining queue items are archived as `retired_acp: true` audit history).
+     - **Verify removal before Direct PTY restore:** Confirm `GET "$TARGET_HUB/api/v1/sessions"` no
+       longer lists `"$ACP_ID"` before starting or reattaching the Direct PTY seat.
    - **Any other HTTP status or `409` `.code`:** Stop and inspect `"$DECOMM_BODY"` rather than
      blindly issuing `/interrupt`. Remove the temporary response file (`rm -f "$DECOMM_BODY"`) once
      inspection finishes.

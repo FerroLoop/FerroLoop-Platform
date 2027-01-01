@@ -2145,8 +2145,8 @@ fn acp_qualification_pending_permissions_allow_once_deny_no_escalation() {
     assert_eq!(perm_responses[2]["id"], "perm-3");
     assert_eq!(perm_responses[2]["optionId"], "opt-allow-once");
 
-    // Wait for the background turn-3 delivery thread to finish settling on EOF before dropping
-    // the fixture.
+    // Wait for the background turn-3 delivery thread to finish settling on EOF before testing
+    // explicit safe recovery.
     wait_until(
         Duration::from_secs(5),
         "turn 3 settles as unconfirmed after EOF",
@@ -2158,6 +2158,197 @@ fn acp_qualification_pending_permissions_allow_once_deny_no_escalation() {
             );
             q["in_flight_unconfirmed"] == true
         },
+    );
+
+    // Explicit safe recovery after post-write EOF `outcome_unknown`:
+    // - GET /permissions is empty (no blind retry)
+    // - POST /interrupt returns 409 no_active_turn (Turn 3 is no longer active)
+    // - Queued follow-up Turn 4 stays pending (prompt_count stays 3) and cancels cleanly via DELETE
+    // - POST /restart reattaches cleanly to the exact persisted session via session/resume (never
+    //   session/new), while keeping the unconfirmed EOF head fenced as `[unconfirmed, pending]`
+    //   with zero blind retries or unsafe unblocking
+    // - Explicit safe recovery for an inconclusive unconfirmed EOF head is POST /decommission
+    //   (`{"mode": "teardown"}`), retrying strictly on transient `409 acp_queue_busy`.
+    fx.update_control(json!({
+        "session_id": session_uuid,
+        "prompt_mode": "normal",
+        "exit_on_permission_reply": false,
+    }));
+    let post_unknown_perms = check(
+        fx.owner_request("GET", &format!("{SESSIONS}/{hosted_id}/permissions"), None),
+        200,
+    );
+    assert!(
+        post_unknown_perms["permissions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let post_unknown_interrupt = check(
+        fx.owner_request("POST", &format!("{SESSIONS}/{hosted_id}/interrupt"), None),
+        409,
+    );
+    assert_eq!(post_unknown_interrupt["code"], "no_active_turn");
+
+    let queued_followup = check(
+        fx.owner_request(
+            "POST",
+            &format!("{SESSIONS}/{hosted_id}/prompt"),
+            Some(json!({"prompt": "Queued after outcome_unknown"})),
+        ),
+        200,
+    );
+    let followup_id = queued_followup["prompt_id"].as_str().unwrap().to_owned();
+    drain_ready_session_queues(fx.state());
+    assert_eq!(fx.mock_state()["prompt_count"], 3);
+
+    let cancelled = check(
+        fx.owner_request(
+            "DELETE",
+            &format!("{SESSIONS}/{hosted_id}/queue/{followup_id}"),
+            None,
+        ),
+        200,
+    );
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(cancelled["prompt_id"], followup_id);
+
+    let mut restarted = None;
+    wait_until(
+        Duration::from_secs(5),
+        "POST /restart succeeds once background queue drain claim releases",
+        || {
+            let resp = fx.owner_request(
+                "POST",
+                &format!("/api/v1/hosted-sessions/{hosted_id}/restart"),
+                None,
+            );
+            let body = resp.json_value().unwrap();
+            if resp.status == 409 && body["code"] == "acp_queue_busy" {
+                return false;
+            }
+            assert_eq!(resp.status, 200, "{body:?}");
+            restarted = Some(body);
+            true
+        },
+    );
+    let restarted = restarted.expect("restart succeeded with 200 response");
+    assert_eq!(restarted["runtime_live"], true);
+    let post_restart_mock = fx.mock_state();
+    assert_eq!(post_restart_mock["session_new_count"], 1);
+    assert_eq!(post_restart_mock["session_resume_count"], 1);
+    assert_eq!(
+        post_restart_mock["session_resume_ids"],
+        json!([session_uuid])
+    );
+    assert_eq!(post_restart_mock["prompt_count"], 3);
+
+    // Enqueue a new follow-up behind the unconfirmed EOF head and drive the queue: the fresh
+    // resumed driver does NOT hold the prior delivery fence, so the queue MUST remain safely
+    // fenced as `["unconfirmed", "pending"]` with zero blind retries and zero `session/load`.
+    let post_restart_prompt = check(
+        fx.owner_request(
+            "POST",
+            &format!("{SESSIONS}/{hosted_id}/prompt"),
+            Some(json!({"prompt": "Post-restart turn behind unconfirmed EOF head"})),
+        ),
+        200,
+    );
+    assert!(post_restart_prompt["prompt_id"].as_str().is_some());
+    drain_ready_session_queues(fx.state());
+    let post_restart_queue = check(
+        fx.owner_request("GET", &format!("{SESSIONS}/{hosted_id}/queue"), None),
+        200,
+    );
+    assert_eq!(post_restart_queue["is_busy"], true);
+    assert_eq!(post_restart_queue["in_flight_unconfirmed"], true);
+    let delivery_states: Vec<&str> = post_restart_queue["queue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["delivery_state"].as_str().unwrap())
+        .collect();
+    assert_eq!(delivery_states, vec!["unconfirmed", "pending"]);
+    let post_drain_mock = fx.mock_state();
+    assert_eq!(post_drain_mock["prompt_count"], 3);
+    assert_eq!(post_drain_mock["session_new_count"], 1);
+    assert_eq!(post_drain_mock["session_resume_count"], 1);
+    assert_eq!(post_drain_mock["session_load_count"], 0);
+    assert_eq!(
+        post_drain_mock["permission_responses"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+
+    // Wait past the real 5s RECONCILE_INTERVAL so the throttle clears and an eligible
+    // reconciliation attempt actually runs against the fresh resumed driver (which does not hold
+    // the prior delivery fence), then verify the unconfirmed head stays protected with zero blind
+    // retries and zero `session/load`.
+    std::thread::sleep(Duration::from_millis(5_250));
+    drain_ready_session_queues(fx.state());
+    std::thread::sleep(Duration::from_millis(200));
+    let post_reconcile_queue = check(
+        fx.owner_request("GET", &format!("{SESSIONS}/{hosted_id}/queue"), None),
+        200,
+    );
+    assert_eq!(post_reconcile_queue["is_busy"], true);
+    assert_eq!(post_reconcile_queue["in_flight_unconfirmed"], true);
+    let post_reconcile_states: Vec<&str> = post_reconcile_queue["queue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["delivery_state"].as_str().unwrap())
+        .collect();
+    assert_eq!(post_reconcile_states, vec!["unconfirmed", "pending"]);
+    let post_reconcile_mock = fx.mock_state();
+    assert_eq!(post_reconcile_mock["prompt_count"], 3);
+    assert_eq!(post_reconcile_mock["session_new_count"], 1);
+    assert_eq!(post_reconcile_mock["session_resume_count"], 1);
+    assert_eq!(post_reconcile_mock["session_load_count"], 0);
+    assert_eq!(
+        post_reconcile_mock["permission_responses"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+
+    // Explicit safe recovery for an inconclusive unconfirmed EOF head: teardown cleanly via
+    // `POST /decommission`, retrying strictly on transient `409 acp_queue_busy`.
+    let mut teardown = None;
+    wait_until(
+        Duration::from_secs(5),
+        "POST /decommission teardown succeeds once background queue drain claim releases",
+        || {
+            let resp = fx.owner_request(
+                "POST",
+                &format!("{SESSIONS}/{hosted_id}/decommission"),
+                Some(json!({"mode": "teardown"})),
+            );
+            let body = resp.json_value().unwrap();
+            if resp.status == 409 && body["code"] == "acp_queue_busy" {
+                return false;
+            }
+            assert_eq!(resp.status, 200, "{body:?}");
+            teardown = Some(body);
+            true
+        },
+    );
+    let teardown = teardown.expect("teardown succeeded with 200 response");
+    assert_eq!(teardown["status"], "decommissioned");
+    assert_eq!(teardown["runtime_stopped"], true);
+    assert_eq!(teardown["unregistered"], true);
+    let final_mock = fx.mock_state();
+    assert_eq!(final_mock["prompt_count"], 3);
+    assert_eq!(final_mock["session_new_count"], 1);
+    assert_eq!(final_mock["session_resume_count"], 1);
+    assert_eq!(final_mock["session_load_count"], 0);
+    assert_eq!(
+        final_mock["permission_responses"].as_array().unwrap().len(),
+        3
     );
 }
 
