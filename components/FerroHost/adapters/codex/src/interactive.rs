@@ -729,7 +729,7 @@ impl CodexInteractiveSession {
                     "interactive transport or observed state is unavailable",
                 ));
             }
-            (state.revision, state.display_revision)
+            (state.revision, state.advance_display_revision())
         };
         let result = self.read_rpc("thread/read", read_params(&self.thread_id), deadline)?;
         let thread = verify_metadata(&result, &self.thread_id, &self.cwd)?;
@@ -802,6 +802,15 @@ impl CodexInteractiveSession {
                 unknown("turn/start", "exact turn preflight remains in progress")
             }),
         }
+    }
+
+    fn inspect_for_control(&self, deadline: Instant) -> Result<Observation, VendorAdapterError> {
+        let observation = self.inspect(deadline);
+        // Control preflights can contradict display evidence even when they refuse
+        // the write. Invalidate after the read so concurrent observations cannot
+        // make evidence from before the preflight completed current again.
+        self.invalidate_display_readiness();
+        observation
     }
 
     fn confirm_turn(&self, key: &str, id: RpcRequestId, deadline: Instant) -> TurnDeliveryOutcome {
@@ -889,7 +898,7 @@ impl CodexInteractiveSession {
             return rejected("interrupt does not name the exact interactive session and turn");
         }
         let deadline = deadline(timeout, CONTROL_LIMIT);
-        let Ok(observation) = self.inspect(deadline) else {
+        let Ok(observation) = self.inspect_for_control(deadline) else {
             return rejected("could not reverify the active native turn");
         };
         let Ok(mut state) = self.lock(deadline) else {
@@ -1210,7 +1219,7 @@ impl PermissionResponder for CodexInteractiveSession {
             }
             refuse(reason)
         };
-        let Ok(observed) = self.inspect(deadline) else {
+        let Ok(observed) = self.inspect_for_control(deadline) else {
             return refuse_after_preflight(
                 "could not reverify the permission's active native turn",
             );

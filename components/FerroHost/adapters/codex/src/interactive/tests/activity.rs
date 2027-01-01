@@ -581,8 +581,19 @@ fn rejected_delivery_discards_idle_observed_during_its_reservation() {
                     session.observe(&binding, TEST_WAIT).unwrap(),
                     AdapterReadiness::Busy,
                 );
-                assert_activity(session, AdapterReadiness::Busy, Some(false));
-                let revision = session.state.lock().unwrap().revision;
+                let revision = {
+                    // The in-flight delivery can briefly own the mutex while
+                    // waiting for its RPC. Inspect the display under one guard.
+                    let state = session.state.lock().unwrap();
+                    assert_eq!(
+                        state.display_activity(),
+                        InteractiveActivitySnapshot {
+                            readiness: AdapterReadiness::Busy,
+                            active_work: Some(false),
+                        }
+                    );
+                    state.revision
+                };
                 finish_delivery.send(()).unwrap();
                 assert!(matches!(
                     delivery.join().unwrap(),
@@ -620,8 +631,19 @@ fn expired_delivery_discards_idle_observed_during_its_reservation() {
                     session.observe(&binding, TEST_WAIT).unwrap(),
                     AdapterReadiness::Busy,
                 );
-                assert_activity(session, AdapterReadiness::Busy, Some(false));
-                let revision = session.state.lock().unwrap().revision;
+                let revision = {
+                    // The in-flight delivery can briefly own the mutex while
+                    // waiting for its RPC. Inspect the display under one guard.
+                    let state = session.state.lock().unwrap();
+                    assert_eq!(
+                        state.display_activity(),
+                        InteractiveActivitySnapshot {
+                            readiness: AdapterReadiness::Busy,
+                            active_work: Some(false),
+                        }
+                    );
+                    state.revision
+                };
                 assert!(matches!(
                     delivery.join().unwrap(),
                     TurnDeliveryOutcome::Rejected { .. }
@@ -632,4 +654,195 @@ fn expired_delivery_discards_idle_observed_during_its_reservation() {
             assert_activity(session, AdapterReadiness::Unknown, None);
         },
     );
+}
+
+#[test]
+fn older_observation_cannot_replace_newer_exited_display() {
+    for (status, data, original_readiness) in [
+        ("idle", json!([]), AdapterReadiness::ReadyIdle),
+        (
+            "active",
+            json!([exact_turn("one", "inProgress")]),
+            AdapterReadiness::Busy,
+        ),
+    ] {
+        let (older_started, await_older) = mpsc::sync_channel(1);
+        let (finish_older, await_finish) = mpsc::sync_channel(1);
+        run_activity_test(
+            move |c, cwd| {
+                read_thread(c, cwd, status);
+                let older = rpc(c, "thread/turns/list");
+                older_started.send(()).unwrap();
+                read_thread(c, cwd, "systemError");
+                turns(c, false, json!([]));
+                await_finish.recv_timeout(TEST_WAIT).unwrap();
+                reply(c, &older, json!({"data":data,"nextCursor":null}));
+            },
+            |session| {
+                let binding = session.binding();
+                std::thread::scope(|scope| {
+                    let older = scope.spawn(|| session.observe(&binding, TEST_WAIT));
+                    await_older.recv_timeout(TEST_WAIT).unwrap();
+                    assert_eq!(
+                        session.observe(&binding, TEST_WAIT).unwrap(),
+                        AdapterReadiness::Exited
+                    );
+                    finish_older.send(()).unwrap();
+                    assert_eq!(older.join().unwrap().unwrap(), original_readiness);
+                });
+                assert_activity(session, AdapterReadiness::Exited, Some(false));
+            },
+        );
+    }
+}
+
+#[test]
+fn activity_reports_uncertainty_while_exact_status_is_still_buffered() {
+    let (publish, await_publish) = mpsc::sync_channel(1);
+    let (published, await_publication) = mpsc::sync_channel(1);
+    run_activity_test(
+        move |c, cwd| {
+            attest_idle(c, cwd);
+            await_publish.recv_timeout(TEST_WAIT).unwrap();
+            let status_event = |thread| {
+                json!({"method":"thread/status/changed","params":{"threadId":thread,
+                    "status":{"type":"active","activeFlags":[]}}})
+                .to_string()
+            };
+            let foreign = status_event(OTHER);
+            let exact = status_event(THREAD);
+            let mut messages = vec![foreign.as_str(); 8];
+            messages.push(exact.as_str());
+            c.send_text_batch(&messages);
+            published.send(()).unwrap();
+        },
+        |session| {
+            assert_eq!(
+                session.observe(&session.binding(), TEST_WAIT).unwrap(),
+                AdapterReadiness::ReadyIdle
+            );
+            publish.send(()).unwrap();
+            await_publication.recv_timeout(TEST_WAIT).unwrap();
+            assert_activity(session, AdapterReadiness::Unknown, None);
+            assert_activity(session, AdapterReadiness::Unknown, None);
+        },
+    );
+}
+
+fn reply_to_control_preflight(
+    c: &mut ServerConn,
+    cwd: &Path,
+    request: &Value,
+    exact_status: Option<&str>,
+) {
+    if let Some(status) = exact_status {
+        reply(c, request, json!({"thread":thread(cwd, THREAD, status)}));
+        turns(c, false, json!([]));
+    } else {
+        reply(c, request, json!({"thread":thread(cwd, OTHER, "idle")}));
+    }
+}
+
+#[test]
+fn contrary_or_failed_interrupt_preflight_invalidates_concurrent_idle_display() {
+    for exact_status in [Some("systemError"), None] {
+        let (interrupt_started, await_interrupt) = mpsc::sync_channel(1);
+        let (finish_interrupt, await_finish) = mpsc::sync_channel(1);
+        run_activity_test(
+            move |c, cwd| {
+                let request = rpc(c, "thread/read");
+                interrupt_started.send(()).unwrap();
+                attest_idle(c, cwd);
+                await_finish.recv_timeout(TEST_WAIT).unwrap();
+                reply_to_control_preflight(c, cwd, &request, exact_status);
+            },
+            |session| {
+                let binding = session.binding();
+                std::thread::scope(|scope| {
+                    let interrupt = scope.spawn(|| session.interrupt(&binding, "one", TEST_WAIT));
+                    await_interrupt.recv_timeout(TEST_WAIT).unwrap();
+                    assert_eq!(
+                        session.observe(&binding, TEST_WAIT).unwrap(),
+                        AdapterReadiness::ReadyIdle
+                    );
+                    finish_interrupt.send(()).unwrap();
+                    assert!(matches!(
+                        interrupt.join().unwrap(),
+                        TurnDeliveryOutcome::Rejected { .. }
+                    ));
+                });
+                assert_activity(session, AdapterReadiness::Unknown, None);
+            },
+        );
+    }
+}
+
+#[test]
+fn contrary_or_failed_permission_preflight_invalidates_hold_only_display() {
+    use ferrohost_contracts::interactive::{PendingPermission, PermissionDecision};
+
+    for exact_status in [Some("notLoaded"), None] {
+        let (approval_requested, await_approval) = mpsc::sync_channel(1);
+        let (complete_turn, await_completion) = mpsc::sync_channel(1);
+        let (turn_completed, await_completed) = mpsc::sync_channel(1);
+        run_activity_test(
+            move |c, cwd| {
+                notice(
+                    c,
+                    "turn/started",
+                    json!({"threadId":THREAD,"turn":exact_turn("one","inProgress")}),
+                );
+                c.send_text(
+                    &json!({"id":7,"method":"item/commandExecution/requestApproval",
+                        "params":{"threadId":THREAD,"turnId":"one","itemId":"tool",
+                            "availableDecisions":["accept","decline"]}})
+                    .to_string(),
+                );
+                approval_requested.send(()).unwrap();
+                await_completion.recv_timeout(TEST_WAIT).unwrap();
+                notice(
+                    c,
+                    "turn/completed",
+                    json!({"threadId":THREAD,"turn":exact_turn("one","completed")}),
+                );
+                turn_completed.send(()).unwrap();
+                read_thread(c, cwd, "idle");
+                turns(c, false, json!([exact_turn("one", "completed")]));
+                let request = rpc(c, "thread/read");
+                reply_to_control_preflight(c, cwd, &request, exact_status);
+            },
+            |session| {
+                await_approval.recv_timeout(TEST_WAIT).unwrap();
+                let pending = session.pending_permissions();
+                let [permission] = pending.as_slice() else {
+                    panic!("expected one pending approval for the active turn");
+                };
+                let request = &permission.request;
+                let response = PendingPermission::new(request.clone())
+                    .unwrap()
+                    .decide(request, PermissionDecision::Deny)
+                    .unwrap();
+
+                complete_turn.send(()).unwrap();
+                await_completed.recv_timeout(TEST_WAIT).unwrap();
+                assert_eq!(session.active_turn_id(), None);
+                assert_eq!(
+                    session.observe(&session.binding(), TEST_WAIT).unwrap(),
+                    AdapterReadiness::Busy,
+                );
+                assert_activity(session, AdapterReadiness::Busy, Some(false));
+
+                let result = session.respond_with_disposition(response, TEST_WAIT);
+                assert!(matches!(
+                    result.outcome,
+                    TurnDeliveryOutcome::Rejected { .. }
+                ));
+                assert_eq!(
+                    result.write_disposition,
+                    PermissionWriteDisposition::ProvedZeroBytesWritten
+                );
+                assert_activity(session, AdapterReadiness::Unknown, None);
+            },
+        );
+    }
 }

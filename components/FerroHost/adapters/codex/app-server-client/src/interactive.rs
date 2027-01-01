@@ -389,7 +389,7 @@ impl InteractiveConnection {
     /// A false result means a partial frame or fragmented message still needs classification.
     pub fn flush_buffered(&mut self, deadline: Instant) -> Result<bool, InteractiveReadError> {
         while self.receive_one(deadline, &mut ReceiveMode::Buffered)? {}
-        Ok(self.fragment.is_none() && self.wire.as_ref().is_some_and(|wire| wire.rbuf.is_empty()))
+        Ok(self.wire.is_some() && !self.has_unclassified_input())
     }
 
     /// Route ready events and replies without waiting for socket data.
@@ -404,6 +404,12 @@ impl InteractiveConnection {
             }
         }
         Ok(())
+    }
+
+    /// Whether input already read from the socket still needs classification.
+    /// This can be true after a bounded poll, even if all routed events were drained.
+    pub fn has_unclassified_input(&self) -> bool {
+        self.fragment.is_some() || self.wire.as_ref().is_some_and(|wire| !wire.rbuf.is_empty())
     }
 
     /// Take an already buffered reply for the exact request without reading from the socket.

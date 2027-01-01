@@ -23,8 +23,8 @@ pub(super) struct SessionState {
     pub fenced: bool,
     pub explicitly_closed: bool,
     pub usage: Option<InteractiveUsageSnapshot>,
-    pub display_revision: Option<u64>,
-    display_readiness: Option<(u64, AdapterReadiness)>,
+    display_revision: Option<u64>,
+    display_readiness: Option<DisplayReadiness>,
     permission_nonce: [u8; 16],
     usage_turn: Option<String>,
     tools: BTreeMap<(String, String), ToolKind>,
@@ -88,6 +88,12 @@ struct PendingPermission {
     allow: bool,
     deny: bool,
     written: bool,
+}
+
+struct DisplayReadiness {
+    execution_revision: u64,
+    observation_revision: u64,
+    readiness: AdapterReadiness,
 }
 
 impl SessionState {
@@ -173,24 +179,31 @@ impl SessionState {
             .any(|(key, record)| Some(key.as_str()) != except && record.attempt.blocks_new_turn())
     }
 
-    pub(super) fn invalidate_display_readiness(&mut self) {
-        self.display_readiness = None;
-        // In-flight reads must not republish a superseded display snapshot.
+    pub(super) fn advance_display_revision(&mut self) -> Option<u64> {
         self.display_revision = self
             .display_revision
             .and_then(|revision| revision.checked_add(1));
+        self.display_revision
+    }
+
+    pub(super) fn invalidate_display_readiness(&mut self) {
+        self.display_readiness = None;
+        // In-flight reads must not republish a superseded display snapshot.
+        self.advance_display_revision();
     }
 
     pub(super) fn apply_session_observation(
         &mut self,
         observation: Observation,
     ) -> AdapterReadiness {
-        let display_current = observation.revision == self.revision
-            && self.display_revision.is_some()
-            && observation.display_revision == self.display_revision;
+        let execution_revision = self.revision;
+        let observation_revision = observation.display_revision;
+        let current_display_revision = observation_revision.filter(|revision| {
+            observation.revision == execution_revision && Some(*revision) == self.display_revision
+        });
         let observed_readiness = observation.readiness;
         let readiness = self.apply_observation(observation, None);
-        if display_current {
+        if let Some(observation_revision) = current_display_revision {
             // Preserve the exact idle observation under any local hold. Activity
             // reads the hold again because a preparing attempt can expire.
             let display_readiness = match (readiness, observed_readiness) {
@@ -199,7 +212,22 @@ impl SessionState {
                 }
                 _ => readiness,
             };
-            self.display_readiness = Some((self.revision, display_readiness));
+            self.display_readiness = Some(DisplayReadiness {
+                execution_revision: self.revision,
+                observation_revision,
+                readiness: display_readiness,
+            });
+        } else if let Some(cached) = &mut self.display_readiness
+            && cached.execution_revision == execution_revision
+            && observation_revision.is_some_and(|older| cached.observation_revision > older)
+            && matches!(
+                cached.readiness,
+                AdapterReadiness::Starting | AdapterReadiness::Exited
+            )
+        {
+            // An older read can still update turn authority. Preserve a newer exact
+            // starting or exited status across that read's own change to the execution revision.
+            cached.execution_revision = self.revision;
         }
         readiness
     }
@@ -213,11 +241,15 @@ impl SessionState {
             (Unknown, None)
         } else if !self.conn.is_open() {
             (Exited, Some(false))
+        } else if self.conn.has_unclassified_input() {
+            // The bounded passive poll can stop before a queued status or turn change.
+            (Unknown, None)
         } else {
             let observed = self
                 .display_readiness
-                .filter(|(revision, _)| *revision == self.revision)
-                .map(|(_, readiness)| readiness);
+                .as_ref()
+                .filter(|cached| cached.execution_revision == self.revision)
+                .map(|cached| cached.readiness);
             match observed {
                 Some(readiness @ (Starting | Exited)) => (readiness, Some(false)),
                 _ if self.active_turn.is_some() || !self.tools.is_empty() => (Busy, Some(true)),
