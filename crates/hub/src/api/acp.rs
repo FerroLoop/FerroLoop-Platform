@@ -544,9 +544,28 @@ pub(super) fn sessions_view(
         item["acp_permission_fenced"] = json!(false);
         sessions.push(item);
     }
+    let acp_start = sessions.len();
+    let mut any_queue_unavailable = false;
     for record in records {
         if let Some(row) = project_acp_session_row(state, record) {
+            if row
+                .get("queue_unavailable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                any_queue_unavailable = true;
+            }
             sessions.push(row);
+        }
+    }
+    if acp_start < sessions.len() && (any_queue_unavailable || !state.queue_available()) {
+        for row in &mut sessions[acp_start..] {
+            if let Some(obj) = row.as_object_mut() {
+                obj.remove("is_busy");
+                obj.remove("is_working");
+                obj.remove("in_flight_unconfirmed");
+                obj.insert("queue_unavailable".to_string(), json!(true));
+            }
         }
     }
     sessions
@@ -14230,6 +14249,127 @@ mod tests {
         assert!(
             old.is_null() || retained.is_null() || old != retained,
             "eviction silently reassigned key: {first} => {next}"
+        );
+    }
+
+    #[tokio::test]
+    async fn jarvis_785r_journal_health_across_sessions() {
+        let (home, state, factory) = antigravity_interactive_fixture();
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        let mut drivers = Vec::new();
+        for name in ["acp-one", "acp-two"] {
+            let resp = request(
+                &state,
+                "POST",
+                SPIN_UP,
+                Some(json!({
+                    "session_protocol": "acp_v1_stdio", "persona": name,
+                    "project": "test-project", "role": "assistant", "vendor": ANTIGRAVITY_VENDOR,
+                    "cwd": home.path().canonicalize().unwrap(), "posture": "auto"
+                })),
+            );
+            assert!(matches!(resp.status, 200 | 201), "{:?}", resp.json_value());
+            drivers.push(factory.latest_driver());
+        }
+        let mut routes = RouteTable::read_writer_file(&state.route_files().primary())
+            .unwrap()
+            .unwrap_or_default();
+        routes.upsert_explicit(
+            "native-peer",
+            VendorRoute::Agy {
+                conversation_id: "native-conv-1".into(),
+                ls_pid: None,
+                ls_address: None,
+                csrf_token: None,
+                agentapi_exe: None,
+            },
+            crate::stamp::now(),
+        );
+        routes.save(Some(&state.route_files().primary())).unwrap();
+
+        let listing = check(request(&state, "GET", SESSIONS, None), 200);
+        let before_rows = listing["sessions"].as_array().unwrap();
+        let native_before = before_rows
+            .iter()
+            .find(|r| r["id"] == "native-conv-1")
+            .expect("native peer row present in baseline listing")
+            .clone();
+        assert_eq!(native_before["session_protocol"], "native");
+        assert!(native_before.get("queue_unavailable").is_none());
+
+        let ids: Vec<String> = before_rows
+            .iter()
+            .filter(|r| r["acp_transcript_epoch"].is_string())
+            .map(|r| r["id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ids.len(), 2);
+        let last = &drivers[usize::from(ids[1].ends_with("acp-two"))];
+        assert!(state.prompt_queues.lock().unwrap().checkpoint());
+        let blocker = home.path().join("store.fls.operator-queue/write.tmp");
+        let state2 = state.clone();
+        last.on_observe.arm(move || {
+            std::fs::create_dir(&blocker).unwrap();
+            assert!(!state2.prompt_queues.lock().unwrap().checkpoint());
+        });
+        let body = check(request(&state, "GET", SESSIONS, None), 200);
+        assert!(!state.queue_available());
+        let rows = body["sessions"].as_array().unwrap();
+        for id in ids.iter().rev() {
+            let before_row = before_rows.iter().find(|r| r["id"] == *id).unwrap();
+            let row = rows.iter().find(|r| r["id"] == *id).unwrap();
+            assert_eq!(
+                row["queue_unavailable"], true,
+                "stale queue for {id}: {row}"
+            );
+            assert!(
+                row.get("is_busy").is_none(),
+                "journal lost, is_busy unknown for {id}: {row}"
+            );
+            assert!(
+                row.get("is_working").is_none(),
+                "journal lost, is_working unknown for {id}: {row}"
+            );
+            assert!(
+                row.get("in_flight_unconfirmed").is_none(),
+                "journal lost, uncertainty unknown for {id}: {row}"
+            );
+            assert!(
+                row["acp_transcript_epoch"].is_string(),
+                "acp_transcript_epoch lost for {id}: {row}"
+            );
+            assert_eq!(
+                row["acp_transcript_epoch"],
+                before_row["acp_transcript_epoch"]
+            );
+            assert_eq!(row["acp_config"], before_row["acp_config"]);
+            assert_eq!(
+                row["acp_operation_support"],
+                before_row["acp_operation_support"]
+            );
+            assert_eq!(
+                row["acp_pending_permissions"],
+                before_row["acp_pending_permissions"]
+            );
+            assert_eq!(
+                row["acp_uncertain_permission_fences"],
+                before_row["acp_uncertain_permission_fences"]
+            );
+        }
+        let native_after = rows
+            .iter()
+            .find(|r| r["id"] == "native-conv-1")
+            .expect("native peer row present after journal loss");
+        assert!(
+            native_after.get("queue_unavailable").is_none(),
+            "native row must not gain queue_unavailable: {native_after}"
+        );
+        assert_eq!(
+            native_after, &native_before,
+            "native row changed across ACP journal loss"
         );
     }
 }
