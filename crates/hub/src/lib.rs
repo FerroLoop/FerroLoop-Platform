@@ -4194,6 +4194,8 @@ mod tests {
             thinking: None,
             tool_calls: vec![],
             created_at: None,
+            entry_key: None,
+            streaming: None,
         };
         state.mark_session_in_flight_from_observation("canonical", None);
         assert!(state.is_session_busy_from_turns("canonical", std::slice::from_ref(&idle)));
@@ -4242,6 +4244,8 @@ mod tests {
             thinking: None,
             tool_calls: vec![],
             created_at: None,
+            entry_key: None,
+            streaming: None,
         }];
         assert!(state.is_session_busy_from_observation("canonical", Some(&turns)));
         assert!(state.prompt_queues.lock().unwrap().in_flight["canonical"].unknown_overridden);
@@ -4336,6 +4340,8 @@ mod tests {
                 thinking: None,
                 tool_calls: vec![],
                 created_at: None,
+                entry_key: None,
+                streaming: None,
             };
             assert!(state.is_session_busy_from_observation("canonical", Some(&[reply])));
             assert!(state.session_in_flight_unconfirmed("canonical"));

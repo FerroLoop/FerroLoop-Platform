@@ -1193,3 +1193,31 @@ fn interactive_session_driver_default_transcript_snapshot_is_unavailable() {
     assert!(!snapshot.truncated);
     assert_eq!(snapshot.revision, 0);
 }
+
+#[test]
+fn interactive_session_driver_default_observe_activity_delegates_to_observe() {
+    let synthetic = Synthetic::default();
+    let driver: &dyn InteractiveSessionDriver = &synthetic;
+    let bound = driver.binding();
+
+    assert_eq!(
+        driver.observe_activity(&bound, Duration::from_millis(50)),
+        Ok(InteractiveActivitySnapshot {
+            readiness: AdapterReadiness::Busy,
+            active_work: None,
+        })
+    );
+
+    assert!(
+        driver
+            .interrupt(&bound, "turn", Duration::from_millis(50))
+            .is_accepted()
+    );
+    assert_eq!(
+        driver.observe_activity(&bound, Duration::from_millis(50)),
+        Ok(InteractiveActivitySnapshot {
+            readiness: AdapterReadiness::ReadyIdle,
+            active_work: None,
+        })
+    );
+}

@@ -23586,3 +23586,393 @@ fn jarvis_783s_pre_b_two_chunks_after_b_timeout() {
             .any(|e| e.content == "help" && e.client_request_id.is_none())
     );
 }
+
+#[test]
+fn observe_activity_distinguishes_s5_permission_hold_from_active_work_in_werp_wepr_and_post_p() {
+    use crate::session::test_hooks::{
+        arm_after_promote_before_wait_gate, arm_before_publish_io_epoch_gate,
+        arm_reader_before_wait_readable_gate,
+    };
+    use ferrohost_contracts::interactive::InteractiveActivitySnapshot;
+
+    #[derive(Clone, Copy, Debug)]
+    enum S5Schedule {
+        ReaderFirstWerp,
+        PublicationFirstWepr,
+        PostPublicationCancel,
+    }
+
+    for schedule in [
+        S5Schedule::ReaderFirstWerp,
+        S5Schedule::PublicationFirstWepr,
+        S5Schedule::PostPublicationCancel,
+    ] {
+        let (e_sent_tx, e_sent_rx) = std::sync::mpsc::channel();
+        let (send_cancel_tx, send_cancel_rx) = std::sync::mpsc::channel();
+        let (handled_tx, handled_rx) = std::sync::mpsc::channel();
+
+        let (mut transport, server) = spawn_fake_server(move |s| {
+            s.disable_permission_publish_sync();
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+            let p = s.expect_method("session/prompt");
+            s.send_permission_request(
+                json!("P"),
+                TEST_SESSION_ID,
+                "T",
+                standard_permission_options(),
+            );
+            let reply = s.read_frame().expect("permission reply P");
+            assert_eq!(reply["id"], json!("P"));
+            if matches!(schedule, S5Schedule::PostPublicationCancel) {
+                send_cancel_rx.recv_timeout(TIMEOUT).unwrap();
+            }
+            s.send_result(&p["id"], json!({ "stopReason": "cancelled" }));
+            e_sent_tx.send(()).unwrap();
+            assert!(s.read_frame().is_none());
+        });
+        assert!(transport.is_nonblocking());
+        // Frames: init (1), session/new (2), perm P (3), PromptResult(cancelled) (4).
+        transport.notify_after_handled_frames(4, handled_tx);
+
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap();
+        let binding = session.binding().clone();
+        let wait_gate = matches!(schedule, S5Schedule::PublicationFirstWepr)
+            .then(|| arm_reader_before_wait_readable_gate(session.conn.conn_id, 3));
+
+        let h = session
+            .start_turn(
+                TurnRequest::new(&binding, "R-s5-activity-1").unwrap(),
+                "s5 activity probe",
+            )
+            .unwrap();
+        let req = session.wait_for_pending_permission(TIMEOUT).unwrap();
+        // While the turn is genuinely active and awaiting permission, active_work is Some(true).
+        assert_eq!(
+            session.observe_activity(&binding, TIMEOUT),
+            Ok(InteractiveActivitySnapshot {
+                readiness: AdapterReadiness::Busy,
+                active_work: Some(true),
+            }),
+            "case {schedule:?}: in-flight turn waiting on permission must report active_work=Some(true)"
+        );
+        if let Some(gate) = &wait_gate {
+            assert!(gate.wait_until_paused(TIMEOUT));
+        }
+
+        let response = PendingPermission::new(req.clone())
+            .unwrap()
+            .decide(&req, PermissionDecision::AllowOnce)
+            .unwrap();
+        let rpc_id = RpcId::String("P".to_owned());
+        let publish_gate = arm_before_publish_io_epoch_gate(session.conn.conn_id);
+        let after_promote_gate = matches!(
+            schedule,
+            S5Schedule::PublicationFirstWepr | S5Schedule::PostPublicationCancel
+        )
+        .then(|| arm_after_promote_before_wait_gate(session.conn.conn_id, rpc_id.clone()));
+
+        let outcome = thread::scope(|scope| {
+            let replied = scope.spawn(|| session.respond(response, TIMEOUT));
+            assert!(publish_gate.wait_until_paused(TIMEOUT));
+            match schedule {
+                S5Schedule::ReaderFirstWerp => {
+                    e_sent_rx.recv_timeout(TIMEOUT).unwrap();
+                    handled_rx.recv_timeout(TIMEOUT).unwrap();
+                    publish_gate.release();
+                }
+                S5Schedule::PublicationFirstWepr => {
+                    e_sent_rx.recv_timeout(TIMEOUT).unwrap();
+                    let after_promote = after_promote_gate.as_ref().unwrap();
+                    publish_gate.release();
+                    assert!(after_promote.wait_until_paused(TIMEOUT));
+                    wait_gate.as_ref().unwrap().release();
+                    handled_rx.recv_timeout(TIMEOUT).unwrap();
+                    after_promote.release();
+                }
+                S5Schedule::PostPublicationCancel => {
+                    let after_promote = after_promote_gate.as_ref().unwrap();
+                    publish_gate.release();
+                    assert!(after_promote.wait_until_paused(TIMEOUT));
+                    // Now publication P has finished BEFORE the server sends Cancelled.
+                    send_cancel_tx.send(()).unwrap();
+                    e_sent_rx.recv_timeout(TIMEOUT).unwrap();
+                    handled_rx.recv_timeout(TIMEOUT).unwrap();
+                    after_promote.release();
+                }
+            }
+            replied.join().unwrap()
+        });
+
+        assert!(
+            outcome.is_outcome_unknown(),
+            "case {schedule:?}: expected OutcomeUnknown, got {outcome:?}"
+        );
+        assert!(session.wait_for_turn(&h, TIMEOUT).is_accepted());
+
+        let expected_readiness = match schedule {
+            S5Schedule::ReaderFirstWerp | S5Schedule::PublicationFirstWepr => {
+                AdapterReadiness::Busy
+            }
+            S5Schedule::PostPublicationCancel => AdapterReadiness::ReadyIdle,
+        };
+        assert_eq!(
+            session.observe(&binding, TIMEOUT),
+            Ok(expected_readiness),
+            "case {schedule:?}: observe() readiness must remain unchanged"
+        );
+        assert_eq!(
+            session.observe_activity(&binding, TIMEOUT),
+            Ok(InteractiveActivitySnapshot {
+                readiness: expected_readiness,
+                active_work: Some(false),
+            }),
+            "case {schedule:?}: settled S5 turn must report active_work=Some(false)"
+        );
+
+        if matches!(
+            schedule,
+            S5Schedule::ReaderFirstWerp | S5Schedule::PublicationFirstWepr
+        ) {
+            {
+                let guard = session.conn.state.0.lock().unwrap();
+                assert!(guard.uncertain_permission_fence_ids.contains(&rpc_id));
+            }
+            assert!(
+                session
+                    .start_turn(
+                        TurnRequest::new(&binding, "R-s5-blocked").unwrap(),
+                        "must stay blocked under S5 fence",
+                    )
+                    .is_err(),
+                "case {schedule:?}: S5 fence must continue blocking prompt admission"
+            );
+        }
+
+        drop(session);
+        server.join();
+    }
+}
+
+#[test]
+fn observe_activity_distinguishes_pre_text_prompt_post_end_turn_tool_and_delivery_fence() {
+    use ferrohost_contracts::interactive::InteractiveActivitySnapshot;
+
+    let (p1_received_tx, p1_received_rx) = std::sync::mpsc::channel();
+    let (p1_emit_tool_tx, p1_emit_tool_rx) = std::sync::mpsc::channel();
+    let (p1_finish_tool_tx, p1_finish_tool_rx) = std::sync::mpsc::channel();
+    let (p2_received_tx, p2_received_rx) = std::sync::mpsc::channel();
+    let (p2_settle_tx, p2_settle_rx) = std::sync::mpsc::channel();
+    let (tool_done_tx, tool_done_rx) = std::sync::mpsc::channel();
+    let (p2_done_tx, p2_done_rx) = std::sync::mpsc::channel();
+
+    let (mut transport, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        // Turn 1: pause before ANY update (genuine pre-text / pre-TTFT prompt), then emit an
+        // in-progress tool + premature `end_turn`, then complete the tool post-`end_turn`.
+        let p1 = s.expect_method("session/prompt");
+        p1_received_tx.send(()).unwrap();
+        p1_emit_tool_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tool-post-end",
+                "title": "Background work",
+                "kind": "execute",
+                "status": "in_progress"
+            }),
+            None,
+        );
+        s.send_result(&p1["id"], json!({ "stopReason": "end_turn" }));
+        p1_finish_tool_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tool-post-end",
+                "status": "completed"
+            }),
+            None,
+        );
+
+        // Turn 2: hold reply so wait_for_turn times out (`timed_out_prompt_rpcs` +
+        // `unconfirmed_fence`), then deliver late reply so only `unconfirmed_fence` remains.
+        let p2 = s.expect_method("session/prompt");
+        p2_received_tx.send(()).unwrap();
+        p2_settle_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_result(&p2["id"], json!({ "stopReason": "end_turn" }));
+
+        if let Some(close_req) = s.read_frame() {
+            assert_eq!(close_req["method"], "session/close");
+            s.send_result(&close_req["id"], json!({}));
+        }
+        assert!(s.read_frame().is_none());
+    });
+    // Frames:
+    // 1: init, 2: session/new, 3: tool_call, 4: p1 end_turn, 5: tool_call_update(completed),
+    // 6: p2 late end_turn.
+    transport.notify_after_handled_frames(5, tool_done_tx);
+    transport.notify_after_handled_frames(6, p2_done_tx);
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let binding = session.binding().clone();
+
+    // Idle & binding mismatch checks.
+    assert_eq!(
+        session.observe_activity(&binding, TIMEOUT),
+        Ok(InteractiveActivitySnapshot {
+            readiness: AdapterReadiness::ReadyIdle,
+            active_work: Some(false),
+        })
+    );
+    let mut wrong_binding = binding.clone();
+    wrong_binding.vendor_session_id = Some("other-session".to_owned());
+    assert_eq!(
+        session.observe_activity(&wrong_binding, TIMEOUT),
+        Ok(InteractiveActivitySnapshot {
+            readiness: AdapterReadiness::Unknown,
+            active_work: Some(false),
+        })
+    );
+
+    // 1. Genuine pre-text (pre-TTFT) prompt -> Busy + active_work: Some(true).
+    let h1 = session
+        .start_turn(
+            TurnRequest::new(&binding, "req-pre-text-1").unwrap(),
+            "pre-text work",
+        )
+        .unwrap();
+    p1_received_rx.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(
+        session.observe(&binding, TIMEOUT),
+        Ok(AdapterReadiness::Busy)
+    );
+    assert_eq!(
+        session.observe_activity(&binding, TIMEOUT),
+        Ok(InteractiveActivitySnapshot {
+            readiness: AdapterReadiness::Busy,
+            active_work: Some(true),
+        })
+    );
+
+    // 2. Post-`end_turn` active tool (`active_prompt == None`, `!active_tools.is_empty()`) ->
+    //    Busy + active_work: Some(true), then ReadyIdle + active_work: Some(false) once terminal.
+    p1_emit_tool_tx.send(()).unwrap();
+    assert!(session.wait_for_turn(&h1, TIMEOUT).is_accepted());
+    {
+        let guard = session.conn.state.0.lock().unwrap();
+        let tracker = guard.tracker.as_ref().unwrap();
+        assert!(tracker.active_prompt().is_none());
+        assert!(tracker.active_tools().contains_key("tool-post-end"));
+    }
+    assert_eq!(
+        session.observe(&binding, TIMEOUT),
+        Ok(AdapterReadiness::Busy)
+    );
+    assert_eq!(
+        session.observe_activity(&binding, TIMEOUT),
+        Ok(InteractiveActivitySnapshot {
+            readiness: AdapterReadiness::Busy,
+            active_work: Some(true),
+        })
+    );
+    p1_finish_tool_tx.send(()).unwrap();
+    tool_done_rx.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(
+        session.observe_activity(&binding, TIMEOUT),
+        Ok(InteractiveActivitySnapshot {
+            readiness: AdapterReadiness::ReadyIdle,
+            active_work: Some(false),
+        })
+    );
+
+    // 3. Unresolved delivery evidence (`timed_out_prompt_rpcs` AND `unconfirmed_fence` only) ->
+    //    Busy + active_work: Some(false), while admission remains blocked.
+    let h2 = session
+        .start_turn(
+            TurnRequest::new(&binding, "req-fence-2").unwrap(),
+            "will time out",
+        )
+        .unwrap();
+    p2_received_rx.recv_timeout(TIMEOUT).unwrap();
+    assert!(
+        session
+            .wait_for_turn(&h2, Duration::from_millis(15))
+            .is_outcome_unknown()
+    );
+    {
+        let guard = session.conn.state.0.lock().unwrap();
+        let tracker = guard.tracker.as_ref().unwrap();
+        assert!(!guard.timed_out_prompt_rpcs.is_empty());
+        assert!(tracker.unconfirmed_fence().is_some());
+        assert!(tracker.active_prompt().is_none());
+        assert!(tracker.active_tools().is_empty());
+    }
+    assert_eq!(
+        session.observe(&binding, TIMEOUT),
+        Ok(AdapterReadiness::Busy)
+    );
+    assert_eq!(
+        session.observe_activity(&binding, TIMEOUT),
+        Ok(InteractiveActivitySnapshot {
+            readiness: AdapterReadiness::Busy,
+            active_work: Some(false),
+        })
+    );
+    assert!(
+        session
+            .start_turn(
+                TurnRequest::new(&binding, "req-blocked-by-timeout").unwrap(),
+                "blocked",
+            )
+            .is_err()
+    );
+
+    // Late server reply clears `timed_out_prompt_rpcs`, leaving only `unconfirmed_fence`.
+    p2_settle_tx.send(()).unwrap();
+    p2_done_rx.recv_timeout(TIMEOUT).unwrap();
+    {
+        let guard = session.conn.state.0.lock().unwrap();
+        let tracker = guard.tracker.as_ref().unwrap();
+        assert!(guard.timed_out_prompt_rpcs.is_empty());
+        assert!(tracker.unconfirmed_fence().is_some());
+        assert!(tracker.active_prompt().is_none());
+        assert!(tracker.active_tools().is_empty());
+    }
+    assert_eq!(
+        session.observe(&binding, TIMEOUT),
+        Ok(AdapterReadiness::Busy)
+    );
+    assert_eq!(
+        session.observe_activity(&binding, TIMEOUT),
+        Ok(InteractiveActivitySnapshot {
+            readiness: AdapterReadiness::Busy,
+            active_work: Some(false),
+        })
+    );
+
+    // 4. Exited session reports Exited + active_work: Some(false).
+    session.close_session(TIMEOUT).unwrap();
+    assert_eq!(
+        session.observe_activity(&binding, TIMEOUT),
+        Ok(InteractiveActivitySnapshot {
+            readiness: AdapterReadiness::Exited,
+            active_work: Some(false),
+        })
+    );
+
+    drop(session);
+    server.join();
+}

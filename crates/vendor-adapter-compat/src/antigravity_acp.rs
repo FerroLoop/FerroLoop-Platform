@@ -11,13 +11,13 @@ use ferrohost_antigravity_acp_protocol::{
 use fl_core::permissions::Posture;
 use fl_core::vendor_adapter::{
     ActiveInterruptTarget, Adapter, AdapterIdentityBinding, AdapterReadiness,
-    InteractiveConfigAxis, InteractiveConfigOption, InteractiveLaunchRequest,
-    InteractiveOperationCapability, InteractiveOperationSupport, InteractivePendingPermission,
-    InteractiveResumeMode, InteractiveResumeRequest, InteractiveSessionConfig,
-    InteractiveSessionDriver, InteractiveSessionFactory, InteractiveTranscriptSnapshot,
-    InteractiveUsageSnapshot, PermissionRespondResult, PermissionResponder, PermissionResponse,
-    SessionObserver, TurnDelivery, TurnDeliveryOutcome, TurnInterrupt, TurnReconciliation,
-    TurnRequest, VendorAdapterError,
+    InteractiveActivitySnapshot, InteractiveConfigAxis, InteractiveConfigOption,
+    InteractiveLaunchRequest, InteractiveOperationCapability, InteractiveOperationSupport,
+    InteractivePendingPermission, InteractiveResumeMode, InteractiveResumeRequest,
+    InteractiveSessionConfig, InteractiveSessionDriver, InteractiveSessionFactory,
+    InteractiveTranscriptSnapshot, InteractiveUsageSnapshot, PermissionRespondResult,
+    PermissionResponder, PermissionResponse, SessionObserver, TurnDelivery, TurnDeliveryOutcome,
+    TurnInterrupt, TurnReconciliation, TurnRequest, VendorAdapterError,
 };
 
 /// Map a FerroLoop permission [`Posture`] to an [`AcpLaunchPosture`] with ZERO silent privilege
@@ -269,6 +269,14 @@ impl InteractiveSessionDriver for AntigravityAcpSessionDriver {
 
     fn operation_support(&self) -> InteractiveOperationSupport {
         map_operation_support(self.session.operation_support())
+    }
+
+    fn observe_activity(
+        &self,
+        binding: &AdapterIdentityBinding,
+        timeout: Duration,
+    ) -> Result<InteractiveActivitySnapshot, VendorAdapterError> {
+        self.session.observe_activity(binding, timeout)
     }
 
     fn close_session(&self, timeout: Duration) -> Result<(), VendorAdapterError> {
@@ -998,6 +1006,15 @@ mod tests {
         assert_eq!(
             driver.observe(&bound, Duration::from_secs(1)).unwrap(),
             AdapterReadiness::ReadyIdle
+        );
+        assert_eq!(
+            driver
+                .observe_activity(&bound, Duration::from_secs(1))
+                .unwrap(),
+            InteractiveActivitySnapshot {
+                readiness: AdapterReadiness::ReadyIdle,
+                active_work: Some(false),
+            }
         );
 
         let support = driver.operation_support();
@@ -1911,6 +1928,15 @@ mod tests {
         assert_eq!(
             driver.observe(&bound, Duration::from_secs(1)).unwrap(),
             AdapterReadiness::ReadyIdle
+        );
+        assert_eq!(
+            driver
+                .observe_activity(&bound, Duration::from_secs(1))
+                .unwrap(),
+            InteractiveActivitySnapshot {
+                readiness: AdapterReadiness::ReadyIdle,
+                active_work: Some(false),
+            }
         );
 
         // Turn 2: post-TTFT active_interrupt_target forwards VendorTurnId with request_id.

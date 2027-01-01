@@ -80,6 +80,7 @@ struct AnnouncedPermission {
 #[derive(Debug)]
 struct LiveDriver {
     driver: Arc<dyn InteractiveSessionDriver>,
+    transcript_epoch: String,
     closing: bool,
     uncertain_permission_fences: Vec<AcpUncertainPermissionFence>,
     announced_permissions: BTreeMap<String, AnnouncedPermission>,
@@ -105,6 +106,7 @@ impl LiveDriver {
     ) -> Self {
         Self {
             driver,
+            transcript_epoch: uuid::Uuid::now_v7().to_string(),
             closing,
             uncertain_permission_fences,
             announced_permissions: BTreeMap::new(),
@@ -672,6 +674,19 @@ impl HubState {
             .map(|entry| Arc::clone(&entry.driver))
     }
 
+    pub(crate) fn acp_driver_with_epoch(
+        &self,
+        session_id: &str,
+    ) -> Option<(Arc<dyn InteractiveSessionDriver>, String)> {
+        self.acp_sessions
+            .drivers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(session_id)
+            .filter(|entry| !entry.closing)
+            .map(|entry| (Arc::clone(&entry.driver), entry.transcript_epoch.clone()))
+    }
+
     pub(crate) fn active_acp_drivers(&self) -> Vec<(String, Arc<dyn InteractiveSessionDriver>)> {
         self.acp_sessions
             .drivers
@@ -789,6 +804,37 @@ impl HubState {
                     .uncertain_permission_fences
                     .iter()
                     .filter(|fence| fence.key.matches_binding(binding))
+                    .cloned()
+                    .collect()
+            })
+    }
+
+    /// Snapshot all uncertain ACP permission fences mirrored for the exact live driver
+    /// incarnation `(driver, expected_epoch)`. Returns `Some(matching)` only when the installed
+    /// non-closing entry matches both `Arc::ptr_eq(&entry.driver, driver)` and
+    /// `entry.transcript_epoch == expected_epoch` (never re-acquiring by binding alone).
+    pub(crate) fn acp_uncertain_permission_fences_for_driver(
+        &self,
+        session_id: &str,
+        driver: &Arc<dyn InteractiveSessionDriver>,
+        expected_epoch: &str,
+        driver_binding: &AdapterIdentityBinding,
+    ) -> Option<Vec<AcpUncertainPermissionFence>> {
+        self.acp_sessions
+            .drivers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(session_id)
+            .filter(|entry| {
+                !entry.closing
+                    && Arc::ptr_eq(&entry.driver, driver)
+                    && entry.transcript_epoch == expected_epoch
+            })
+            .map(|entry| {
+                entry
+                    .uncertain_permission_fences
+                    .iter()
+                    .filter(|fence| fence.key.matches_binding(driver_binding))
                     .cloned()
                     .collect()
             })

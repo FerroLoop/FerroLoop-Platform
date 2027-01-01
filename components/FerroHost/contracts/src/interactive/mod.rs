@@ -18,12 +18,12 @@ pub mod conformance;
 pub mod driver;
 
 pub use driver::{
-    InteractiveConfigAxis, InteractiveConfigOption, InteractiveLaunchRequest,
-    InteractiveOperationCapability, InteractiveOperationSupport, InteractivePendingPermission,
-    InteractiveResumeMode, InteractiveResumeRequest, InteractiveSessionConfig,
-    InteractiveSessionDriver, InteractiveSessionFactory, InteractiveTranscriptAvailability,
-    InteractiveTranscriptEntry, InteractiveTranscriptRole, InteractiveTranscriptSnapshot,
-    InteractiveUsageSnapshot,
+    InteractiveActivitySnapshot, InteractiveConfigAxis, InteractiveConfigOption,
+    InteractiveLaunchRequest, InteractiveOperationCapability, InteractiveOperationSupport,
+    InteractivePendingPermission, InteractiveResumeMode, InteractiveResumeRequest,
+    InteractiveSessionConfig, InteractiveSessionDriver, InteractiveSessionFactory,
+    InteractiveTranscriptAvailability, InteractiveTranscriptEntry, InteractiveTranscriptRole,
+    InteractiveTranscriptSnapshot, InteractiveUsageSnapshot,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

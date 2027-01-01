@@ -10,9 +10,9 @@ use ferrohost_antigravity_acp_protocol::{
     AcpStopReason, encode_permission_cancelled, encode_permission_selected, encode_session_cancel,
 };
 use ferrohost_contracts::interactive::{
-    ActiveInterruptTarget, PermissionDecision, PermissionRespondResult, PermissionResponder,
-    PermissionResponse, PermissionWriteDisposition, SessionObserver, TurnDelivery, TurnInterrupt,
-    TurnReconciliation, TurnRequest,
+    ActiveInterruptTarget, InteractiveActivitySnapshot, PermissionDecision,
+    PermissionRespondResult, PermissionResponder, PermissionResponse, PermissionWriteDisposition,
+    SessionObserver, TurnDelivery, TurnInterrupt, TurnReconciliation, TurnRequest,
 };
 use ferrohost_contracts::{
     Adapter, AdapterIdentityBinding, AdapterReadiness, TurnDeliveryOutcome, VendorAdapterError,
@@ -108,47 +108,91 @@ impl Adapter for AcpSession {
     }
 }
 
-impl SessionObserver for AcpSession {
-    fn observe(
+impl AcpSession {
+    /// Atomically observe both [`AdapterReadiness`] and whether this session currently has
+    /// confirmed active work (`active_prompt.is_some() || !active_tools.is_empty()`) under the
+    /// single `self.conn.state` lock.
+    ///
+    /// Strictly display-only and non-blocking: prompt admission, interrupt eligibility, and all
+    /// safety fences continue to be governed exclusively by [`SessionObserver::observe`] and
+    /// protocol state transitions.
+    pub fn observe_activity(
         &self,
         binding: &AdapterIdentityBinding,
         _timeout: Duration,
-    ) -> Result<AdapterReadiness, VendorAdapterError> {
+    ) -> Result<InteractiveActivitySnapshot, VendorAdapterError> {
         if binding != &self.binding {
-            return Ok(AdapterReadiness::Unknown);
+            return Ok(InteractiveActivitySnapshot {
+                readiness: AdapterReadiness::Unknown,
+                active_work: Some(false),
+            });
         }
-        // Non-blocking atomic fast path during teardown so `observe()` NEVER blocks on shutdown.
+        // Non-blocking atomic fast path during teardown so `observe()` / `observe_activity()`
+        // NEVER blocks on shutdown.
         if self.conn.shutdown_complete.load(Ordering::Acquire) {
-            return Ok(AdapterReadiness::Exited);
+            return Ok(InteractiveActivitySnapshot {
+                readiness: AdapterReadiness::Exited,
+                active_work: Some(false),
+            });
         }
         if self.conn.shutting_down.load(Ordering::Acquire) {
-            return Ok(if self.conn.control.is_exited_nonblocking() {
-                AdapterReadiness::Exited
-            } else {
-                AdapterReadiness::Exiting
+            return Ok(InteractiveActivitySnapshot {
+                readiness: if self.conn.control.is_exited_nonblocking() {
+                    AdapterReadiness::Exited
+                } else {
+                    AdapterReadiness::Exiting
+                },
+                active_work: Some(false),
             });
         }
         let (lock, _) = &*self.conn.state;
         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let alive = self.conn.is_alive(&guard);
         if !alive {
-            return Ok(AdapterReadiness::Exited);
+            return Ok(InteractiveActivitySnapshot {
+                readiness: AdapterReadiness::Exited,
+                active_work: Some(false),
+            });
         }
         if guard.protocol_integrity_fence {
-            return Ok(AdapterReadiness::Unknown);
+            return Ok(InteractiveActivitySnapshot {
+                readiness: AdapterReadiness::Unknown,
+                active_work: Some(false),
+            });
         }
         let Some(tracker) = guard.tracker.as_ref() else {
-            return Ok(AdapterReadiness::Starting);
+            return Ok(InteractiveActivitySnapshot {
+                readiness: AdapterReadiness::Starting,
+                active_work: Some(false),
+            });
         };
-        if !guard.timed_out_prompt_rpcs.is_empty()
+        let active_work = tracker.active_prompt().is_some() || !tracker.active_tools().is_empty();
+        let readiness = if !guard.timed_out_prompt_rpcs.is_empty()
             || guard.cancel_in_progress > 0
             || guard.transmitting_permission.is_some()
             || !guard.in_flight_permissions.is_empty()
             || !guard.uncertain_permission_fence_ids.is_empty()
         {
-            return Ok(AdapterReadiness::Busy);
-        }
-        Ok(tracker.readiness(alive))
+            AdapterReadiness::Busy
+        } else {
+            tracker.readiness(alive)
+        };
+        debug_assert!(!active_work || readiness == AdapterReadiness::Busy);
+        Ok(InteractiveActivitySnapshot {
+            readiness,
+            active_work: Some(active_work),
+        })
+    }
+}
+
+impl SessionObserver for AcpSession {
+    fn observe(
+        &self,
+        binding: &AdapterIdentityBinding,
+        timeout: Duration,
+    ) -> Result<AdapterReadiness, VendorAdapterError> {
+        self.observe_activity(binding, timeout)
+            .map(|snap| snap.readiness)
     }
 }
 
