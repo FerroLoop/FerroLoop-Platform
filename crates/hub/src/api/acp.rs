@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use fl_core::SessionProtocolKind;
 use fl_core::vendor_adapter::{
-    AdapterIdentityBinding, AdapterReadiness, InteractiveSessionDriver,
-    InteractiveTranscriptAvailability, InteractiveTranscriptRole, TurnDeliveryOutcome,
+    AdapterIdentityBinding, AdapterReadiness, InteractiveActivitySnapshot,
+    InteractiveSessionDriver, InteractiveTranscriptAvailability, InteractiveTranscriptRole,
+    TurnDeliveryOutcome, VendorAdapterError,
 };
 use fl_store::registry_authority::RegistryAuthorityGuard;
 use fl_wire::hub_managed::{
@@ -187,7 +188,6 @@ fn scoped_acp_display_key(
     acp_session_id: Option<&str>,
     transcript_epoch: &str,
     raw_entry_key: &str,
-    occurrence: usize,
 ) -> String {
     use std::fmt::Write as _;
 
@@ -203,7 +203,6 @@ fn scoped_acp_display_key(
     update_len_prefixed(&mut hasher, acp_session_id.unwrap_or("").as_bytes());
     update_len_prefixed(&mut hasher, transcript_epoch.as_bytes());
     update_len_prefixed(&mut hasher, raw_entry_key.as_bytes());
-    hasher.update((occurrence as u64).to_be_bytes());
 
     let digest = hasher.finalize();
     let mut out = String::with_capacity("acp-turn-".len() + 32);
@@ -214,6 +213,54 @@ fn scoped_acp_display_key(
     out
 }
 
+fn observe_acp_activity(
+    driver: &Arc<dyn InteractiveSessionDriver>,
+    driver_binding: &AdapterIdentityBinding,
+) -> Result<InteractiveActivitySnapshot, VendorAdapterError> {
+    driver.observe_activity(driver_binding, Duration::from_millis(250))
+}
+
+fn derive_acp_activity(
+    activity: &Result<InteractiveActivitySnapshot, VendorAdapterError>,
+    in_flight_unconfirmed: bool,
+    is_sending: bool,
+    has_uncertain_permission_fences: bool,
+) -> (bool, bool) {
+    let idle = matches!(
+        activity,
+        Ok(snap) if snap.readiness == AdapterReadiness::ReadyIdle
+    );
+    let is_working = match activity {
+        Ok(InteractiveActivitySnapshot {
+            readiness: AdapterReadiness::Busy,
+            active_work: Some(active),
+        }) => *active,
+        Ok(InteractiveActivitySnapshot {
+            readiness: AdapterReadiness::Busy,
+            active_work: None,
+        }) => !has_uncertain_permission_fences && !in_flight_unconfirmed,
+        _ => false,
+    };
+    let is_busy = !idle
+        || is_working
+        || in_flight_unconfirmed
+        || is_sending
+        || has_uncertain_permission_fences;
+    (is_busy, is_working)
+}
+
+fn record_uncertain_permission_fences(
+    record: &HostedSessionRecord,
+) -> Vec<lifecycle::AcpUncertainPermissionFence> {
+    record
+        .acp_uncertain_permission_fences
+        .iter()
+        .filter(|fence| fence.key.matches_record_session(record))
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
 fn matching_uncertain_permission_fences(
     state: &HubState,
     record: &HostedSessionRecord,
@@ -224,12 +271,243 @@ fn matching_uncertain_permission_fences(
     {
         return fences;
     }
-    record
-        .acp_uncertain_permission_fences
-        .iter()
-        .filter(|fence| fence.key.matches_record_session(record))
-        .cloned()
-        .collect()
+    record_uncertain_permission_fences(record)
+}
+
+struct LiveAcpSessionRowData {
+    transcript_epoch: String,
+    operation_support: fl_core::vendor_adapter::InteractiveOperationSupport,
+    acp_config: fl_core::vendor_adapter::InteractiveSessionConfig,
+    acp_usage: Option<fl_core::vendor_adapter::InteractiveUsageSnapshot>,
+    pending_permissions: Vec<fl_core::vendor_adapter::InteractivePendingPermission>,
+}
+
+fn build_acp_session_row(
+    record: &HostedSessionRecord,
+    live: Option<LiveAcpSessionRowData>,
+    uncertain_permission_fences: Vec<lifecycle::AcpUncertainPermissionFence>,
+    queue_state: Option<(bool, bool, bool)>,
+) -> Value {
+    let is_live = live.is_some();
+    let (transcript_epoch, operation_support, acp_config, acp_usage, pending_permissions) =
+        match live {
+            Some(live) => (
+                Some(live.transcript_epoch),
+                Some(live.operation_support),
+                Some(live.acp_config),
+                live.acp_usage,
+                live.pending_permissions,
+            ),
+            None => (None, None, None, None, Vec::new()),
+        };
+    let mut row = json!({
+        "id": record.session_id,
+        "source": if is_live { "route" } else { "hosted" },
+        "adapter": record.vendor,
+        "persona": record.persona,
+        "status": if is_live { "active" } else { &record.status },
+        "cwd": record.cwd,
+        "model": record.model,
+        "thinking_level": record.thinking_level,
+        "stop_reason": record.stop_reason,
+        "session_protocol": record.session_protocol,
+        "acp_session_id": record.acp_session_id,
+        "acp_generation": record.acp_generation,
+        "acp_transcript_epoch": transcript_epoch,
+        "acp_production_admitted": production_admitted(None, None),
+        "operation_support": operation_support,
+        "acp_operation_support": operation_support,
+        "acp_config": acp_config,
+        "acp_usage": acp_usage,
+        "pending_permissions_count": pending_permissions.len(),
+        "acp_pending_permissions": pending_permissions,
+        "acp_permission_fenced": !uncertain_permission_fences.is_empty(),
+        "uncertain_permission_fences_count": uncertain_permission_fences.len(),
+        "acp_uncertain_permission_fences": uncertain_permission_fences,
+    });
+    if let Some((is_busy, is_working, in_flight_unconfirmed)) = queue_state {
+        row["is_busy"] = json!(is_busy);
+        row["is_working"] = json!(is_working);
+        row["in_flight_unconfirmed"] = json!(in_flight_unconfirmed);
+    } else {
+        row["queue_unavailable"] = json!(true);
+    }
+    row
+}
+
+fn load_latest_live_acp_record(state: &HubState, session_id: &str) -> LiveRecordLookup {
+    let Ok(store) = state.open_store() else {
+        return LiveRecordLookup::StoreUnavailable;
+    };
+    let current = match lifecycle::get_hosted_session_by_id(&*store, session_id) {
+        Ok(current) => current,
+        Err(_) => return LiveRecordLookup::StoreUnavailable,
+    };
+    drop(store);
+    match current {
+        Some(current)
+            if current.session_protocol == SessionProtocolKind::AcpV1Stdio
+                && lifecycle::is_live_hosted(&current) =>
+        {
+            LiveRecordLookup::MatchingLive(Box::new(current))
+        }
+        _ => LiveRecordLookup::RetiredOrReplaced,
+    }
+}
+
+const MAX_SESSIONS_VIEW_RETRIES: usize = 3;
+
+fn project_acp_session_row(
+    state: &HubState,
+    initial_record: &HostedSessionRecord,
+) -> Option<Value> {
+    let mut record = initial_record.clone();
+    for _ in 0..MAX_SESSIONS_VIEW_RETRIES {
+        if let Some((driver, transcript_epoch)) = active_driver_with_epoch(state, &record) {
+            let driver_binding = driver.binding();
+            // Snapshot all potentially blocking driver calls up front, strictly outside Hub locks.
+            let (pending_permissions, acp_usage) =
+                state.sync_acp_driver_events(&record.session_id, &driver);
+            let operation_support = driver.operation_support();
+            let acp_config = driver.config();
+            let activity = observe_acp_activity(&driver, &driver_binding);
+
+            let current =
+                match driver_and_epoch_still_owned_live(state, &record, &driver, &transcript_epoch)
+                {
+                    DriverOwnershipLookup::Owned(current) => current,
+                    DriverOwnershipLookup::ChangedOrStopped => {
+                        match load_latest_live_acp_record(state, &record.session_id) {
+                            LiveRecordLookup::MatchingLive(fresh) => {
+                                record = *fresh;
+                                continue;
+                            }
+                            LiveRecordLookup::RetiredOrReplaced
+                            | LiveRecordLookup::StoreUnavailable => return None,
+                        }
+                    }
+                    DriverOwnershipLookup::StoreUnavailable => return None,
+                };
+
+            let Some(uncertain_permission_fences) = state
+                .acp_uncertain_permission_fences_for_driver(
+                    &current.session_id,
+                    &driver,
+                    &transcript_epoch,
+                    &driver_binding,
+                )
+            else {
+                match load_latest_live_acp_record(state, &record.session_id) {
+                    LiveRecordLookup::MatchingLive(fresh) => {
+                        record = *fresh;
+                        continue;
+                    }
+                    LiveRecordLookup::RetiredOrReplaced | LiveRecordLookup::StoreUnavailable => {
+                        return None;
+                    }
+                }
+            };
+            let queue = state.acp_queue_with_history(&current.session_id);
+            let queue_available = state.queue_available();
+
+            let current =
+                match driver_and_epoch_still_owned_live(state, &record, &driver, &transcript_epoch)
+                {
+                    DriverOwnershipLookup::Owned(current) => current,
+                    DriverOwnershipLookup::ChangedOrStopped => {
+                        match load_latest_live_acp_record(state, &record.session_id) {
+                            LiveRecordLookup::MatchingLive(fresh) => {
+                                record = *fresh;
+                                continue;
+                            }
+                            LiveRecordLookup::RetiredOrReplaced
+                            | LiveRecordLookup::StoreUnavailable => return None,
+                        }
+                    }
+                    DriverOwnershipLookup::StoreUnavailable => return None,
+                };
+            let queue_available = queue_available && state.queue_available();
+
+            let mut current_items = queue.iter().filter(|item| {
+                !item.retired_acp
+                    && current.acp_session_id.as_deref().is_some_and(|native_id| {
+                        item.acp_same_conversation(&current.session_id, native_id)
+                    })
+            });
+            let in_flight_unconfirmed = current_items
+                .clone()
+                .any(|item| item.delivery_state == QueuedDeliveryState::Unconfirmed);
+            let is_sending =
+                current_items.any(|item| item.delivery_state == QueuedDeliveryState::Sending);
+            let (is_busy, is_working) = derive_acp_activity(
+                &activity,
+                in_flight_unconfirmed,
+                is_sending,
+                !uncertain_permission_fences.is_empty(),
+            );
+
+            return Some(build_acp_session_row(
+                &current,
+                Some(LiveAcpSessionRowData {
+                    transcript_epoch,
+                    operation_support,
+                    acp_config,
+                    acp_usage,
+                    pending_permissions,
+                }),
+                uncertain_permission_fences,
+                queue_available.then_some((is_busy, is_working, in_flight_unconfirmed)),
+            ));
+        }
+
+        // Stopped (or unpinned) path: no live driver matched `record`.
+        let queue = state.acp_queue_with_history(&record.session_id);
+        let queue_available = state.queue_available();
+        match load_matching_live_acp_record(state, &record) {
+            LiveRecordLookup::MatchingLive(fresh_current) => {
+                if fresh_current.status != record.status
+                    || state
+                        .acp_driver_with_epoch(&fresh_current.session_id)
+                        .is_some()
+                {
+                    record = *fresh_current;
+                    continue;
+                }
+                let queue_available = queue_available && state.queue_available();
+                let uncertain_permission_fences =
+                    record_uncertain_permission_fences(&fresh_current);
+                let in_flight_unconfirmed = queue.iter().any(|item| {
+                    !item.retired_acp
+                        && item.delivery_state == QueuedDeliveryState::Unconfirmed
+                        && fresh_current
+                            .acp_session_id
+                            .as_deref()
+                            .is_some_and(|native_id| {
+                                item.acp_same_conversation(&fresh_current.session_id, native_id)
+                            })
+                });
+                return Some(build_acp_session_row(
+                    &fresh_current,
+                    None,
+                    uncertain_permission_fences,
+                    queue_available.then_some((true, false, in_flight_unconfirmed)),
+                ));
+            }
+            LiveRecordLookup::RetiredOrReplaced => {
+                match load_latest_live_acp_record(state, &record.session_id) {
+                    LiveRecordLookup::MatchingLive(fresh) => {
+                        record = *fresh;
+                        continue;
+                    }
+                    LiveRecordLookup::RetiredOrReplaced | LiveRecordLookup::StoreUnavailable => {
+                        return None;
+                    }
+                }
+            }
+            LiveRecordLookup::StoreUnavailable => return None,
+        }
+    }
+    None
 }
 
 pub(super) fn sessions_view(
@@ -267,62 +545,9 @@ pub(super) fn sessions_view(
         sessions.push(item);
     }
     for record in records {
-        let live_with_epoch = active_driver_with_epoch(state, record);
-        let live = live_with_epoch.as_ref().map(|(driver, _)| driver);
-        let transcript_epoch = live_with_epoch.as_ref().map(|(_, epoch)| epoch.as_str());
-        let (pending_permissions, acp_usage) = live.map_or_else(
-            || (Vec::new(), None),
-            |driver| state.sync_acp_driver_events(&record.session_id, driver),
-        );
-        let operation_support = live.map(|driver| driver.operation_support());
-        let uncertain_permission_fences = matching_uncertain_permission_fences(state, record);
-        let queue = state.acp_queue_with_history(&record.session_id);
-        let mut current_items = queue.iter().filter(|item| {
-            !item.retired_acp
-                && record.acp_session_id.as_deref().is_some_and(|native_id| {
-                    item.acp_same_conversation(&record.session_id, native_id)
-                })
-        });
-        let in_flight_unconfirmed = current_items
-            .clone()
-            .any(|item| item.delivery_state == QueuedDeliveryState::Unconfirmed);
-        let is_sending =
-            current_items.any(|item| item.delivery_state == QueuedDeliveryState::Sending);
-        let readiness =
-            live.map(|driver| driver.observe(&driver.binding(), Duration::from_millis(250)));
-        let is_working = matches!(readiness, Some(Ok(AdapterReadiness::Busy)));
-        let is_busy = !uncertain_permission_fences.is_empty()
-            || in_flight_unconfirmed
-            || is_sending
-            || !matches!(readiness, Some(Ok(AdapterReadiness::ReadyIdle)));
-        sessions.push(json!({
-            "id": record.session_id,
-            "source": if live.is_some() { "route" } else { "hosted" },
-            "adapter": record.vendor,
-            "persona": record.persona,
-            "status": if live.is_some() { "active" } else { &record.status },
-            "cwd": record.cwd,
-            "model": record.model,
-            "thinking_level": record.thinking_level,
-            "stop_reason": record.stop_reason,
-            "session_protocol": record.session_protocol,
-            "acp_session_id": record.acp_session_id,
-            "acp_generation": record.acp_generation,
-            "acp_transcript_epoch": transcript_epoch,
-            "acp_production_admitted": production_admitted(None, None),
-            "operation_support": operation_support,
-            "acp_operation_support": operation_support,
-            "acp_config": live.map(|driver| driver.config()),
-            "acp_usage": acp_usage,
-            "is_busy": is_busy,
-            "is_working": is_working,
-            "in_flight_unconfirmed": in_flight_unconfirmed,
-            "pending_permissions_count": pending_permissions.len(),
-            "acp_pending_permissions": pending_permissions,
-            "acp_permission_fenced": !uncertain_permission_fences.is_empty(),
-            "uncertain_permission_fences_count": uncertain_permission_fences.len(),
-            "acp_uncertain_permission_fences": uncertain_permission_fences,
-        }));
+        if let Some(row) = project_acp_session_row(state, record) {
+            sessions.push(row);
+        }
     }
     sessions
 }
@@ -435,10 +660,11 @@ enum DriverOwnershipLookup {
     StoreUnavailable,
 }
 
-fn driver_still_owned_live(
+fn driver_and_epoch_still_owned_live(
     state: &HubState,
     record: &HostedSessionRecord,
     driver: &Arc<dyn InteractiveSessionDriver>,
+    expected_epoch: &str,
 ) -> DriverOwnershipLookup {
     let current = match load_matching_live_acp_record(state, record) {
         LiveRecordLookup::MatchingLive(current) => current,
@@ -448,10 +674,10 @@ fn driver_still_owned_live(
     if current.status != STATUS_RUNNING {
         return DriverOwnershipLookup::ChangedOrStopped;
     }
-    let Some(installed) = state.acp_driver(&record.session_id) else {
+    let Some((installed, installed_epoch)) = state.acp_driver_with_epoch(&record.session_id) else {
         return DriverOwnershipLookup::ChangedOrStopped;
     };
-    if Arc::ptr_eq(&installed, driver) {
+    if Arc::ptr_eq(&installed, driver) && installed_epoch == expected_epoch {
         DriverOwnershipLookup::Owned(current)
     } else {
         DriverOwnershipLookup::ChangedOrStopped
@@ -543,12 +769,11 @@ fn live_queue_projection(
     state: &HubState,
     record: &HostedSessionRecord,
     driver: &Arc<dyn InteractiveSessionDriver>,
+    transcript_epoch: &str,
     driver_binding: &AdapterIdentityBinding,
 ) -> LiveQueueProjection {
-    let readiness = driver.observe(driver_binding, Duration::from_millis(250));
-    let idle = matches!(readiness, Ok(AdapterReadiness::ReadyIdle));
-    let is_working = matches!(readiness, Ok(AdapterReadiness::Busy));
-    let current = match driver_still_owned_live(state, record, driver) {
+    let activity = observe_acp_activity(driver, driver_binding);
+    let current = match driver_and_epoch_still_owned_live(state, record, driver, transcript_epoch) {
         DriverOwnershipLookup::Owned(current) => current,
         DriverOwnershipLookup::ChangedOrStopped => {
             return LiveQueueProjection::DriverChangedOrStopped;
@@ -556,9 +781,12 @@ fn live_queue_projection(
         DriverOwnershipLookup::StoreUnavailable => return LiveQueueProjection::StoreUnavailable,
     };
     let id = &current.session_id;
-    let Some(uncertain_permission_fences) =
-        state.acp_uncertain_permission_fences_for_binding(id, driver_binding)
-    else {
+    let Some(uncertain_permission_fences) = state.acp_uncertain_permission_fences_for_driver(
+        id,
+        driver,
+        transcript_epoch,
+        driver_binding,
+    ) else {
         return LiveQueueProjection::DriverChangedOrStopped;
     };
     let queue: Vec<_> = state
@@ -572,7 +800,7 @@ fn live_queue_projection(
                     .is_some_and(|native_id| item.acp_same_conversation(id, native_id))
         })
         .collect();
-    match driver_still_owned_live(state, record, driver) {
+    match driver_and_epoch_still_owned_live(state, record, driver, transcript_epoch) {
         DriverOwnershipLookup::Owned(_) => {}
         DriverOwnershipLookup::ChangedOrStopped => {
             return LiveQueueProjection::DriverChangedOrStopped;
@@ -590,13 +818,16 @@ fn live_queue_projection(
         .clone()
         .any(|item| item.delivery_state == QueuedDeliveryState::Unconfirmed);
     let is_sending = current_items.any(|item| item.delivery_state == QueuedDeliveryState::Sending);
+    let (is_busy, is_working) = derive_acp_activity(
+        &activity,
+        in_flight_unconfirmed,
+        is_sending,
+        !uncertain_permission_fences.is_empty(),
+    );
     LiveQueueProjection::Ready(AcpQueueProjection::Live {
         queue,
         queue_epoch: state.queue_epoch,
-        is_busy: !idle
-            || in_flight_unconfirmed
-            || is_sending
-            || !uncertain_permission_fences.is_empty(),
+        is_busy,
         is_working,
         in_flight_unconfirmed,
         uncertain_permission_fences,
@@ -654,9 +885,11 @@ pub(super) fn queue_view(state: &HubState, record: &HostedSessionRecord) -> Http
         LiveRecordLookup::StoreUnavailable => return queue_unavailable(id),
     };
     state.schedule_acp_queue_drain(id);
-    let projection = if let Some(driver) = active_driver(state, &current) {
+    let projection = if let Some((driver, transcript_epoch)) =
+        active_driver_with_epoch(state, &current)
+    {
         let driver_binding = driver.binding();
-        match live_queue_projection(state, record, &driver, &driver_binding) {
+        match live_queue_projection(state, record, &driver, &transcript_epoch, &driver_binding) {
             LiveQueueProjection::Ready(projection) => projection,
             LiveQueueProjection::StoreUnavailable => return queue_unavailable(id),
             LiveQueueProjection::DriverChangedOrStopped => {
@@ -743,7 +976,7 @@ pub(super) fn transcript_view(
     };
     let driver_binding = driver.binding();
     let snapshot = driver.transcript_snapshot();
-    match driver_still_owned_live(state, record, &driver) {
+    match driver_and_epoch_still_owned_live(state, record, &driver, &transcript_epoch) {
         DriverOwnershipLookup::Owned(_) => {}
         DriverOwnershipLookup::ChangedOrStopped => {
             return driver_changed_transcript_unavailable(state);
@@ -755,7 +988,8 @@ pub(super) fn transcript_view(
 
     let attach_live_queue = |body: &mut Value| -> Result<(), HttpResponse> {
         if state.queue_available() {
-            match live_queue_projection(state, record, &driver, &driver_binding) {
+            match live_queue_projection(state, record, &driver, &transcript_epoch, &driver_binding)
+            {
                 LiveQueueProjection::Ready(projection) => {
                     attach_checked_projection(state, body, projection);
                 }
@@ -767,7 +1001,7 @@ pub(super) fn transcript_view(
                 }
             }
         } else {
-            match driver_still_owned_live(state, record, &driver) {
+            match driver_and_epoch_still_owned_live(state, record, &driver, &transcript_epoch) {
                 DriverOwnershipLookup::Owned(_) => {}
                 DriverOwnershipLookup::ChangedOrStopped => {
                     return Err(driver_changed_transcript_unavailable(state));
@@ -825,47 +1059,60 @@ pub(super) fn transcript_view(
         return live_unavailable_response("unstable_or_unreadable", false);
     }
 
-    let mut key_occurrences: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
+    // Count trimmed non-empty raw `entry_key` frequencies across the full snapshot BEFORE `?limit=`
+    // slicing so ambiguous duplicate raw-key groups omit `entry_key` rather than shifting keys on
+    // window eviction.
+    let entry_keys: Vec<Option<String>> = {
+        let mut raw_key_counts: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
+        for entry in &snapshot.entries {
+            if let Some(raw) = entry
+                .entry_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|key| !key.is_empty())
+            {
+                *raw_key_counts.entry(raw).or_insert(0) += 1;
+            }
+        }
+        snapshot
+            .entries
+            .iter()
+            .map(|entry| {
+                entry
+                    .entry_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|key| !key.is_empty())
+                    .filter(|key| raw_key_counts.get(key).copied() == Some(1))
+                    .map(|raw| {
+                        scoped_acp_display_key(
+                            &current.session_id,
+                            current.acp_session_id.as_deref(),
+                            &transcript_epoch,
+                            raw,
+                        )
+                    })
+            })
+            .collect()
+    };
     let all_turns: Vec<TranscriptTurn> = snapshot
         .entries
         .into_iter()
+        .zip(entry_keys)
         .enumerate()
-        .map(|(index, entry)| {
-            let entry_key = entry
-                .entry_key
-                .as_deref()
-                .filter(|raw| !raw.trim().is_empty())
-                .map(|raw| {
-                    let occurrence = if let Some(count) = key_occurrences.get_mut(raw) {
-                        let current = *count;
-                        *count = current.saturating_add(1);
-                        current
-                    } else {
-                        key_occurrences.insert(raw.to_string(), 1);
-                        0
-                    };
-                    scoped_acp_display_key(
-                        &current.session_id,
-                        current.acp_session_id.as_deref(),
-                        &transcript_epoch,
-                        raw,
-                        occurrence,
-                    )
-                });
-            TranscriptTurn {
-                index,
-                role: match entry.role {
-                    InteractiveTranscriptRole::User => "user".to_string(),
-                    InteractiveTranscriptRole::Assistant => "assistant".to_string(),
-                },
-                content: entry.content,
-                thinking: None,
-                tool_calls: Vec::new(),
-                created_at: entry.created_at,
-                entry_key,
-                streaming: Some(entry.streaming),
-            }
+        .map(|(index, (entry, entry_key))| TranscriptTurn {
+            index,
+            role: match entry.role {
+                InteractiveTranscriptRole::User => "user".to_string(),
+                InteractiveTranscriptRole::Assistant => "assistant".to_string(),
+            },
+            content: entry.content,
+            thinking: None,
+            tool_calls: Vec::new(),
+            created_at: entry.created_at,
+            entry_key,
+            streaming: Some(entry.streaming),
         })
         .collect();
     let total_turns = all_turns.len();
@@ -2507,6 +2754,7 @@ mod tests {
         permissions: std::sync::Mutex<Vec<fl_core::vendor_adapter::InteractivePendingPermission>>,
         usage: std::sync::Mutex<Option<fl_core::vendor_adapter::InteractiveUsageSnapshot>>,
         readiness: std::sync::Mutex<fl_core::vendor_adapter::AdapterReadiness>,
+        active_work_override: std::sync::Mutex<Option<bool>>,
         approval_tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
         approval_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
         post_approval_usage:
@@ -2666,6 +2914,7 @@ mod tests {
                 readiness: std::sync::Mutex::new(
                     fl_core::vendor_adapter::AdapterReadiness::ReadyIdle,
                 ),
+                active_work_override: std::sync::Mutex::new(None),
                 approval_tx: std::sync::Mutex::new(approval_tx),
                 approval_rx: std::sync::Mutex::new(approval_rx),
                 post_approval_usage: std::sync::Mutex::new(None),
@@ -3127,6 +3376,23 @@ mod tests {
 
         fn operation_support(&self) -> fl_core::vendor_adapter::InteractiveOperationSupport {
             Self::support()
+        }
+
+        fn observe_activity(
+            &self,
+            binding: &fl_core::vendor_adapter::AdapterIdentityBinding,
+            timeout: std::time::Duration,
+        ) -> Result<
+            fl_core::vendor_adapter::InteractiveActivitySnapshot,
+            fl_core::vendor_adapter::VendorAdapterError,
+        > {
+            use fl_core::vendor_adapter::SessionObserver;
+            let readiness = self.observe(binding, timeout)?;
+            let active_work = *self.active_work_override.lock().unwrap();
+            Ok(fl_core::vendor_adapter::InteractiveActivitySnapshot {
+                readiness,
+                active_work,
+            })
         }
 
         fn close_session(
@@ -12769,15 +13035,15 @@ mod tests {
         };
 
         // Length-prefixed framing prevents boundary collisions across components and sessions.
-        let k_a_bc = super::scoped_acp_display_key("a", Some("bc"), "ep", "raw", 0);
-        let k_ab_c = super::scoped_acp_display_key("ab", Some("c"), "ep", "raw", 0);
-        let k_diff_sid = super::scoped_acp_display_key("a", Some("bd"), "ep", "raw", 0);
-        let k_diff_occ = super::scoped_acp_display_key("a", Some("bc"), "ep", "raw", 1);
+        let k_a_bc = super::scoped_acp_display_key("a", Some("bc"), "ep", "raw");
+        let k_ab_c = super::scoped_acp_display_key("ab", Some("c"), "ep", "raw");
+        let k_diff_sid = super::scoped_acp_display_key("a", Some("bd"), "ep", "raw");
+        let k_diff_ep = super::scoped_acp_display_key("a", Some("bc"), "ep2", "raw");
         assert_valid_opaque_acp_entry_key(&k_a_bc);
         assert_valid_opaque_acp_entry_key(&k_ab_c);
         assert_ne!(k_a_bc, k_ab_c);
         assert_ne!(k_a_bc, k_diff_sid);
-        assert_ne!(k_a_bc, k_diff_occ);
+        assert_ne!(k_a_bc, k_diff_ep);
 
         let (home, state, factory) = antigravity_interactive_fixture();
         let _ingress = WireIngress::start(&state).unwrap();
@@ -12907,13 +13173,15 @@ mod tests {
             "bounded tail eviction shifting index 1 -> 0 must NOT shift entry_key"
         );
 
-        // 4. Degenerate duplicate raw keys get distinct opaque keys via occurrence counter, while
-        //    `None` and whitespace-only raw keys omit `entry_key` cleanly without panicking.
+        // 4. Ambiguous duplicate raw keys (including whitespace-trimmed matches) omit `entry_key`
+        //    BEFORE `?limit=` slicing so eviction can never reassign keys, while unique keys in
+        //    the same snapshot remain stable and `None`/whitespace-only raw keys omit `entry_key`.
         *driver.transcript_snapshot_override.lock().unwrap() = Some(
             InteractiveTranscriptSnapshot::available(
                 vec![
                     make_keyed(Role::User, "dup A", Some("dup-key"), false),
-                    make_keyed(Role::Assistant, "dup B", Some("dup-key"), false),
+                    make_keyed(Role::Assistant, "unique mid", Some(secret_raw_1), false),
+                    make_keyed(Role::Assistant, "dup B", Some(" dup-key "), false),
                     make_keyed(Role::User, "no key", None, false),
                     make_keyed(Role::Assistant, "blank key", Some("   \t\n "), true),
                 ],
@@ -12923,15 +13191,27 @@ mod tests {
             .with_binding(binding),
         );
         let edge = check(request(&state, "GET", &path, None), 200);
-        let dup_a = edge["turns"][0]["entry_key"].as_str().unwrap();
-        let dup_b = edge["turns"][1]["entry_key"].as_str().unwrap();
-        assert_valid_opaque_acp_entry_key(dup_a);
-        assert_valid_opaque_acp_entry_key(dup_b);
-        assert_ne!(dup_a, dup_b);
+        assert!(edge["turns"][0].get("entry_key").is_none(), "{edge}");
+        assert_eq!(edge["turns"][1]["entry_key"], mid_k1);
         assert!(edge["turns"][2].get("entry_key").is_none(), "{edge}");
-        assert_eq!(edge["turns"][2]["streaming"], false);
         assert!(edge["turns"][3].get("entry_key").is_none(), "{edge}");
-        assert_eq!(edge["turns"][3]["streaming"], true);
+        assert_eq!(edge["turns"][3]["streaming"], false);
+        assert!(edge["turns"][4].get("entry_key").is_none(), "{edge}");
+        assert_eq!(edge["turns"][4]["streaming"], true);
+
+        // `?limit=4` keeps only the second `"dup-key"` in the returned window, yet it MUST still
+        // omit `entry_key` because duplicate detection ran on the full snapshot before slicing.
+        let edge_sliced = check(
+            request(&state, "GET", &format!("{path}?limit=4"), None),
+            200,
+        );
+        assert_eq!(edge_sliced["turns"][0]["content"], "unique mid");
+        assert_eq!(edge_sliced["turns"][0]["entry_key"], mid_k1);
+        assert_eq!(edge_sliced["turns"][1]["content"], "dup B");
+        assert!(
+            edge_sliced["turns"][1].get("entry_key").is_none(),
+            "sliced duplicate must still omit entry_key: {edge_sliced}"
+        );
     }
 
     #[tokio::test]
@@ -13281,7 +13561,7 @@ mod tests {
             .iter()
             .find(|s| s["id"] == hosted_id)
             .unwrap();
-        assert!(stopped_row["acp_transcript_epoch"].is_null());
+        assert_eq!(stopped_row.get("acp_transcript_epoch"), Some(&Value::Null));
         assert_eq!(stopped_row["is_busy"], true);
         assert_eq!(stopped_row["is_working"], false);
         assert_eq!(stopped_row["in_flight_unconfirmed"], false);
@@ -13295,10 +13575,29 @@ mod tests {
         assert_eq!(stopped_tx["is_working"], false);
         assert!(stopped_tx.get("transcript_epoch").is_none(), "{stopped_tx}");
 
-        // 6. Stale Hub (`queue_unavailable`) omits `is_working`, `is_busy`, `in_flight_unconfirmed`.
+        // 6. Stale Hub (`queue_unavailable`) omits `is_working`, `is_busy`, `in_flight_unconfirmed`
+        //    on BOTH stopped `/sessions` row and `/transcript`.
         let blocker = home.path().join("store.fls.operator-queue/write.tmp");
         std::fs::create_dir(&blocker).unwrap();
         assert!(!state.prompt_queues.lock().unwrap().checkpoint());
+        let stale_sessions = check(request(&state, "GET", SESSIONS, None), 200);
+        let stale_stopped_row = stale_sessions["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == hosted_id)
+            .unwrap();
+        assert_eq!(stale_stopped_row["queue_unavailable"], true);
+        assert_eq!(
+            stale_stopped_row.get("acp_transcript_epoch"),
+            Some(&Value::Null)
+        );
+        for omitted in ["is_working", "is_busy", "in_flight_unconfirmed"] {
+            assert!(
+                stale_stopped_row.get(omitted).is_none(),
+                "stopped row with queue_unavailable must omit `{omitted}`: {stale_stopped_row}"
+            );
+        }
         let stale_tx = check(request(&state, "GET", &tx_path, None), 503);
         assert_eq!(stale_tx["queue_unavailable"], true);
         for omitted in [
@@ -13649,7 +13948,7 @@ mod tests {
             .find(|s| s["id"] == native_conv_id)
             .expect("native session row");
         assert_eq!(native_row["session_protocol"], "native");
-        assert!(native_row["acp_transcript_epoch"].is_null());
+        assert_eq!(native_row.get("acp_transcript_epoch"), Some(&Value::Null));
         assert!(
             native_row.get("is_working").is_none(),
             "native session row must not gain ACP is_working: {native_row}"
@@ -13657,6 +13956,280 @@ mod tests {
         assert!(
             native_row.get("in_flight_unconfirmed").is_none(),
             "native session row must not gain ACP in_flight_unconfirmed: {native_row}"
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_activity_parity_across_hold_only_busy_active_while_fenced_and_default_fallback() {
+        use std::sync::atomic::Ordering;
+
+        use fl_core::vendor_adapter::{AdapterReadiness, InteractiveTranscriptSnapshot};
+
+        let (home, state, factory) = antigravity_interactive_fixture();
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, ANTIGRAVITY_VENDOR).status,
+            200 | 201
+        ));
+        let hosted_id = format!("{ANTIGRAVITY_VENDOR}:acp-test");
+        let driver = factory.latest_driver();
+        let binding = driver.binding();
+        let tx_path = format!("{SESSIONS}/{hosted_id}/transcript");
+        let q_path = format!("{SESSIONS}/{hosted_id}/queue");
+        *driver.transcript_snapshot_override.lock().unwrap() = Some(
+            InteractiveTranscriptSnapshot::available(Vec::new(), false, 0)
+                .with_binding(binding.clone()),
+        );
+
+        let assert_parity = |label: &str, expected_busy: bool, expected_working: bool| {
+            let obs_before = driver.observe_calls.load(Ordering::SeqCst);
+            let sessions = check(request(&state, "GET", SESSIONS, None), 200);
+            let obs_after_sessions = driver.observe_calls.load(Ordering::SeqCst);
+            assert_eq!(obs_after_sessions - obs_before, 1, "{label}: /sessions");
+            let row = sessions["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["id"] == hosted_id)
+                .unwrap();
+
+            let q = check(request(&state, "GET", &q_path, None), 200);
+            let obs_after_q = driver.observe_calls.load(Ordering::SeqCst);
+            assert_eq!(obs_after_q - obs_after_sessions, 1, "{label}: /queue");
+
+            let tx = check(request(&state, "GET", &tx_path, None), 200);
+            let obs_after_tx = driver.observe_calls.load(Ordering::SeqCst);
+            assert_eq!(obs_after_tx - obs_after_q, 1, "{label}: /transcript");
+
+            for (ep, body) in [("sessions", row), ("queue", &q), ("transcript", &tx)] {
+                assert_eq!(body["is_busy"], expected_busy, "{label} {ep}: {body}");
+                assert_eq!(body["is_working"], expected_working, "{label} {ep}: {body}");
+                assert!(
+                    body.get("queue_unavailable").is_none(),
+                    "{label} {ep} healthy row must omit queue_unavailable: {body}"
+                );
+            }
+        };
+
+        // 1. Hold-only Busy (`readiness: Busy`, `active_work: Some(false)`) with NO Hub fence ->
+        //    is_busy: true, is_working: false across all three projections.
+        *driver.readiness.lock().unwrap() = AdapterReadiness::Busy;
+        *driver.active_work_override.lock().unwrap() = Some(false);
+        assert_parity("hold_only_busy_unfenced", true, false);
+
+        // 2. Default fallback (`active_work: None`) when Busy and unfenced/confirmed ->
+        //    is_busy: true, is_working: true.
+        *driver.active_work_override.lock().unwrap() = None;
+        assert_parity("default_fallback_busy_unfenced", true, true);
+
+        // Latch an S5 uncertain permission fence on the live driver.
+        let fence_key = lifecycle::AcpPermissionFenceKey {
+            hosted_session_id: hosted_id.clone(),
+            vendor_session_id: binding.vendor_session_id.clone().unwrap(),
+            agent_id: binding.agent_id.clone(),
+            generation: binding.generation,
+            turn_id: "turn-act-1".into(),
+            permission_id: "perm-act-1".into(),
+            attempt_id: "att-act-1".into(),
+        };
+        {
+            let store = state.open_store().unwrap();
+            let auth = RegistryAuthorityGuard::acquire(&store, false).unwrap();
+            drop(store);
+            let dyn_driver: Arc<dyn InteractiveSessionDriver> = driver.clone();
+            state
+                .latch_acp_uncertain_permission_fence(
+                    &auth,
+                    &hosted_id,
+                    &dyn_driver,
+                    fence_key,
+                    "allow_once",
+                    "fenced-parity",
+                    "owner",
+                )
+                .unwrap();
+        }
+
+        // 3. Default fallback (`active_work: None`) when Busy AND fenced ->
+        //    is_busy: true, is_working: false.
+        *driver.active_work_override.lock().unwrap() = None;
+        assert_parity("default_fallback_busy_fenced", true, false);
+
+        // 4. Hold-only Busy (`active_work: Some(false)`) AND fenced ->
+        //    is_busy: true, is_working: false.
+        *driver.active_work_override.lock().unwrap() = Some(false);
+        assert_parity("hold_only_busy_fenced", true, false);
+
+        // 5. Confirmed active work while fenced (`active_work: Some(true)`) ->
+        //    is_busy: true, is_working: true.
+        *driver.active_work_override.lock().unwrap() = Some(true);
+        assert_parity("active_work_while_fenced", true, true);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn jarvis_785_list_must_not_mix_a_epoch_with_b_unconfirmed() {
+        let (home, state, factory) = antigravity_interactive_fixture();
+        *factory.allow_resume.lock().unwrap() = true;
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, ANTIGRAVITY_VENDOR).status,
+            200 | 201
+        ));
+        let id = format!("{ANTIGRAVITY_VENDOR}:acp-test");
+        let d1 = factory.latest_driver();
+        let (_, epoch1) = state.acp_driver_with_epoch(&id).unwrap();
+        let (entered, rx) = std::sync::mpsc::channel();
+        let (go, pause) = std::sync::mpsc::channel();
+        *d1.pending_read_gate.lock().unwrap() = Some((entered, pause));
+        let state2 = state.clone();
+        let reader = std::thread::spawn(move || request(&state2, "GET", SESSIONS, None));
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        check(
+            request(
+                &state,
+                "POST",
+                &format!("/api/v1/hosted-sessions/{id}/restart"),
+                None,
+            ),
+            200,
+        );
+        let d2 = factory.latest_driver();
+        let (_, epoch2) = state.acp_driver_with_epoch(&id).unwrap();
+        assert_ne!(epoch1, epoch2);
+        assert!(!Arc::ptr_eq(&d1, &d2));
+        assert_eq!(d1.binding(), d2.binding());
+        *d2.readiness.lock().unwrap() = fl_core::vendor_adapter::AdapterReadiness::Busy;
+        state
+            .enqueue_acp_prompt(
+                &id,
+                &d2.binding(),
+                test_acp_prompt_input(ANTIGRAVITY_VENDOR, "only in d2"),
+                None,
+            )
+            .ok()
+            .flatten()
+            .expect("d2 queued");
+        {
+            let mut qs = state.prompt_queues.lock().unwrap();
+            qs.queues.get_mut(&id).unwrap()[0].mark_unconfirmed();
+            qs.active_queue_sends.insert(id.clone());
+        }
+        go.send(()).unwrap();
+        let resp = check(reader.join().unwrap(), 200);
+        if let Some(row) = resp["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+        {
+            assert!(
+                !(row["acp_transcript_epoch"] == epoch1 && row["in_flight_unconfirmed"] == true),
+                "new uncertainty incorrectly assigned to the prior incarnation: {row}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn jarvis_785_list_lost_queue_during_observe() {
+        let (home, state, factory) = antigravity_interactive_fixture();
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, ANTIGRAVITY_VENDOR).status,
+            200 | 201
+        ));
+        let id = format!("{ANTIGRAVITY_VENDOR}:acp-test");
+        let d = factory.latest_driver();
+        assert!(state.prompt_queues.lock().unwrap().checkpoint());
+        let blocker = home.path().join("store.fls.operator-queue/write.tmp");
+        let state2 = state.clone();
+        d.on_observe.arm(move || {
+            std::fs::create_dir(&blocker).unwrap();
+            assert!(!state2.prompt_queues.lock().unwrap().checkpoint());
+        });
+        let resp = check(request(&state, "GET", SESSIONS, None), 200);
+        assert!(!state.queue_available());
+        let tx = check(
+            request(&state, "GET", &format!("{SESSIONS}/{id}/transcript"), None),
+            503,
+        );
+        assert_eq!(tx["queue_unavailable"], true);
+        assert!(tx.get("in_flight_unconfirmed").is_none());
+        let row = resp["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap();
+        assert_eq!(row["queue_unavailable"], true);
+        assert!(
+            row.get("is_busy").is_none(),
+            "journal lost, is_busy unknown: {row}"
+        );
+        assert!(
+            row.get("is_working").is_none(),
+            "journal lost, is_working unknown: {row}"
+        );
+        assert!(
+            row.get("in_flight_unconfirmed").is_none(),
+            "journal lost, uncertainty unknown: {row}"
+        );
+    }
+
+    #[tokio::test]
+    async fn jarvis_785_duplicate_source_key_eviction_cannot_reassign_a_to_b() {
+        use fl_core::vendor_adapter::{
+            InteractiveTranscriptRole as Role, InteractiveTranscriptSnapshot,
+        };
+        let (home, state, factory) = antigravity_interactive_fixture();
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, ANTIGRAVITY_VENDOR).status,
+            200 | 201
+        ));
+        let id = format!("{ANTIGRAVITY_VENDOR}:acp-test");
+        let d = factory.latest_driver();
+        let read = |texts: &[&str], rev| {
+            let entries = texts
+                .iter()
+                .map(|text| {
+                    let mut t = make_transcript_entry(Role::Assistant, text, None);
+                    t.entry_key = Some("repeated".to_string());
+                    t
+                })
+                .collect();
+            *d.transcript_snapshot_override.lock().unwrap() = Some(
+                InteractiveTranscriptSnapshot::available(entries, rev > 1, rev)
+                    .with_binding(d.binding()),
+            );
+            check(
+                request(&state, "GET", &format!("{SESSIONS}/{id}/transcript"), None),
+                200,
+            )
+        };
+        let first = read(&["old", "retained"], 1);
+        let next = read(&["retained", "new"], 2);
+        assert_eq!(first["transcript_epoch"], next["transcript_epoch"]);
+        let old = &first["turns"][0]["entry_key"];
+        let retained = &next["turns"][0]["entry_key"];
+        assert!(
+            old.is_null() || retained.is_null() || old != retained,
+            "eviction silently reassigned key: {first} => {next}"
         );
     }
 }

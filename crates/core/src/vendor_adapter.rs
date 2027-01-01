@@ -74,12 +74,12 @@ pub use ferrohost_contracts::{
 // for a different tool call within the same turn (and must fence/refuse any same-turn key reuse),
 // while reusing `request_id` on a later turn with a distinct `turn_id` is valid.
 pub use ferrohost_contracts::interactive::driver::{
-    InteractiveConfigAxis, InteractiveConfigOption, InteractiveLaunchRequest,
-    InteractiveOperationCapability, InteractiveOperationSupport, InteractivePendingPermission,
-    InteractiveResumeMode, InteractiveResumeRequest, InteractiveSessionConfig,
-    InteractiveSessionDriver, InteractiveSessionFactory, InteractiveTranscriptAvailability,
-    InteractiveTranscriptEntry, InteractiveTranscriptRole, InteractiveTranscriptSnapshot,
-    InteractiveUsageSnapshot,
+    InteractiveActivitySnapshot, InteractiveConfigAxis, InteractiveConfigOption,
+    InteractiveLaunchRequest, InteractiveOperationCapability, InteractiveOperationSupport,
+    InteractivePendingPermission, InteractiveResumeMode, InteractiveResumeRequest,
+    InteractiveSessionConfig, InteractiveSessionDriver, InteractiveSessionFactory,
+    InteractiveTranscriptAvailability, InteractiveTranscriptEntry, InteractiveTranscriptRole,
+    InteractiveTranscriptSnapshot, InteractiveUsageSnapshot,
 };
 pub use ferrohost_contracts::interactive::{
     ActiveInterruptTarget, PendingPermission, PermissionDecision, PermissionRequest,

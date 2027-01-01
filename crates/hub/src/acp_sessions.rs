@@ -809,6 +809,37 @@ impl HubState {
             })
     }
 
+    /// Snapshot all uncertain ACP permission fences mirrored for the exact live driver
+    /// incarnation `(driver, expected_epoch)`. Returns `Some(matching)` only when the installed
+    /// non-closing entry matches both `Arc::ptr_eq(&entry.driver, driver)` and
+    /// `entry.transcript_epoch == expected_epoch` (never re-acquiring by binding alone).
+    pub(crate) fn acp_uncertain_permission_fences_for_driver(
+        &self,
+        session_id: &str,
+        driver: &Arc<dyn InteractiveSessionDriver>,
+        expected_epoch: &str,
+        driver_binding: &AdapterIdentityBinding,
+    ) -> Option<Vec<AcpUncertainPermissionFence>> {
+        self.acp_sessions
+            .drivers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(session_id)
+            .filter(|entry| {
+                !entry.closing
+                    && Arc::ptr_eq(&entry.driver, driver)
+                    && entry.transcript_epoch == expected_epoch
+            })
+            .map(|entry| {
+                entry
+                    .uncertain_permission_fences
+                    .iter()
+                    .filter(|fence| fence.key.matches_binding(driver_binding))
+                    .cloned()
+                    .collect()
+            })
+    }
+
     /// Serialized latest-record read/modify/write helper for a live ACP `HostedSessionRecord`.
     ///
     /// Enforces lock ordering:

@@ -14,7 +14,10 @@ use crate::interactive::{
     ActiveInterruptTarget, PermissionRequest, PermissionResponder, SessionObserver, TurnDelivery,
     TurnInterrupt, TurnReconciliation,
 };
-use crate::{Adapter, AdapterIdentityBinding, AttachOrResumeRequest, Posture, VendorAdapterError};
+use crate::{
+    Adapter, AdapterIdentityBinding, AdapterReadiness, AttachOrResumeRequest, Posture,
+    VendorAdapterError,
+};
 
 /// Mode used when reattaching to an existing persisted interactive session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -76,6 +79,22 @@ pub struct InteractiveUsageSnapshot {
     pub thought_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_tokens: Option<u64>,
+}
+
+/// Strictly display-only, non-blocking activity snapshot paired with [`AdapterReadiness`].
+///
+/// `active_work` distinguishes confirmed active turn or tool execution (`Some(true)`) from
+/// hold-only [`AdapterReadiness::Busy`] states such as settled permission uncertainty fences or
+/// unresolved delivery evidence (`Some(false)`). When a driver does not distinguish them,
+/// `active_work` is `None`.
+///
+/// This snapshot is for UI/display projection only and MUST NEVER govern prompt admission,
+/// interrupt eligibility, or fence clearance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct InteractiveActivitySnapshot {
+    pub readiness: AdapterReadiness,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_work: Option<bool>,
 }
 
 /// Speaker role for one user-visible interactive transcript entry.
@@ -349,6 +368,24 @@ pub trait InteractiveSessionDriver:
     }
 
     fn operation_support(&self) -> InteractiveOperationSupport;
+
+    /// Strictly display-only, non-blocking observation pairing [`AdapterReadiness`] with whether
+    /// the session currently has confirmed active turn or tool execution (`active_work`).
+    ///
+    /// Drivers that can distinguish confirmed active work from hold-only `Busy` states (such as
+    /// settled permission holds or unresolved delivery fences) should override this method
+    /// atomically alongside [`SessionObserver::observe`].
+    fn observe_activity(
+        &self,
+        binding: &AdapterIdentityBinding,
+        timeout: Duration,
+    ) -> Result<InteractiveActivitySnapshot, VendorAdapterError> {
+        let readiness = self.observe(binding, timeout)?;
+        Ok(InteractiveActivitySnapshot {
+            readiness,
+            active_work: None,
+        })
+    }
 
     fn close_session(&self, timeout: Duration) -> Result<(), VendorAdapterError>;
 }
