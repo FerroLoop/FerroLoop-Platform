@@ -33,7 +33,7 @@ use fl_core::store::{AgentRegistry, MessageStore};
 use fl_core::vendor_adapter::{
     ActiveInterruptTarget, Adapter, InteractiveLaunchRequest, InteractiveOperationSupport,
     InteractiveResumeRequest, InteractiveSessionDriver, InteractiveSessionFactory,
-    InteractiveSessionRegistry, VendorAdapterError,
+    InteractiveSessionProtocol, InteractiveSessionRegistry, VendorAdapterError,
 };
 use fl_core::{At, SessionProtocolKind};
 use fl_hub::lifecycle::{self, Caller, LifecycleEnv, SpinUpRequest};
@@ -168,10 +168,12 @@ fn ensure_global_adapters_installed() {
         let base = fl_vendor_adapters::default_interactive_session_registry();
         let wrapped = InteractiveSessionRegistry::new();
         for vendor in base.vendors() {
-            let inner = base
-                .lookup(&vendor)
-                .expect("registered interactive factory");
-            wrapped.register(Arc::new(BinaryOverrideFactory { inner }));
+            if let Some(inner) = base.lookup(&vendor, InteractiveSessionProtocol::AcpV1Stdio) {
+                wrapped.register(
+                    InteractiveSessionProtocol::AcpV1Stdio,
+                    Arc::new(BinaryOverrideFactory { inner }),
+                );
+            }
         }
         fl_hub::set_global_interactive_session_adapters(wrapped);
     });

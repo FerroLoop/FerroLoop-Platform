@@ -4,9 +4,9 @@ use crate::lifecycle::{Caller, DecommissionMode, SpinUpRequest};
 use fl_core::store::AgentRegistry;
 use fl_core::vendor_adapter::{
     Adapter, InteractiveOperationCapability, InteractiveOperationSupport,
-    InteractivePendingPermission, InteractiveSessionConfig, InteractiveUsageSnapshot,
-    PermissionResponder, PermissionResponse, SessionObserver, TurnDelivery, TurnInterrupt,
-    TurnReconciliation, VendorAdapterError,
+    InteractivePendingPermission, InteractiveSessionConfig, InteractiveSessionProtocol,
+    InteractiveUsageSnapshot, PermissionResponder, PermissionResponse, SessionObserver,
+    TurnDelivery, TurnInterrupt, TurnReconciliation, VendorAdapterError,
 };
 use std::sync::{Barrier, Mutex, mpsc};
 use tempfile::TempDir;
@@ -475,7 +475,9 @@ impl HostedQueueFixture {
         let hub = hub(&dir);
         hub.set_acp_wire_socket(Some(dir.path().join("hub-acp.sock")));
         let factory = Arc::new(FakeFactory::default());
-        hub.acp_sessions.registry.register(factory.clone());
+        hub.acp_sessions
+            .registry
+            .register(InteractiveSessionProtocol::AcpV1Stdio, factory.clone());
         crate::settings::update(
             dir.path(),
             serde_json::from_value(json!({"acp_opt_in": true})).unwrap(),

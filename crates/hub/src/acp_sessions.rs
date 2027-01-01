@@ -8,7 +8,8 @@ use fl_core::permissions::{LaunchPermission, SandboxChoice};
 use fl_core::vendor_adapter::{
     AdapterIdentityBinding, AdapterReadiness, AttachOrResumeRequest, InteractiveLaunchRequest,
     InteractivePendingPermission, InteractiveResumeMode, InteractiveResumeRequest,
-    InteractiveSessionDriver, InteractiveSessionFactory, InteractiveUsageSnapshot,
+    InteractiveSessionDriver, InteractiveSessionFactory, InteractiveSessionProtocol,
+    InteractiveUsageSnapshot,
 };
 use fl_core::{AcpOptInDecision, AcpProfileProofRecord, SessionProtocolKind, evaluate_acp_opt_in};
 
@@ -737,10 +738,15 @@ impl HubState {
 
     pub(crate) fn acp_factory(&self, vendor: &str) -> Option<Arc<dyn InteractiveSessionFactory>> {
         #[cfg(test)]
-        if let Some(factory) = self.acp_sessions.registry.lookup(vendor) {
+        if let Some(factory) = self
+            .acp_sessions
+            .registry
+            .lookup(vendor, InteractiveSessionProtocol::AcpV1Stdio)
+        {
             return Some(factory);
         }
-        crate::global_interactive_session_adapters()?.lookup(vendor)
+        crate::global_interactive_session_adapters()?
+            .lookup(vendor, InteractiveSessionProtocol::AcpV1Stdio)
     }
 
     /// Return the per-session lock that serializes latest-record read/modify/write mutations to
@@ -2322,7 +2328,10 @@ pub(crate) mod tests {
                 config_store: Some(state.config.store_path.clone()),
                 ..FakeFactory::default()
             });
-            state.acp_sessions.registry.register(factory.clone());
+            state
+                .acp_sessions
+                .registry
+                .register(InteractiveSessionProtocol::AcpV1Stdio, factory.clone());
             Self {
                 home,
                 state,
@@ -2423,7 +2432,9 @@ pub(crate) mod tests {
 
         let cold = HubState::new(fx.state.config.clone());
         cold.set_acp_wire_socket(Some(fx.home.path().join("new-hub-acp.sock")));
-        cold.acp_sessions.registry.register(fx.factory.clone());
+        cold.acp_sessions
+            .registry
+            .register(InteractiveSessionProtocol::AcpV1Stdio, fx.factory.clone());
         lifecycle::reconcile_acp_sessions_at_boot(&cold, std::slice::from_ref(&launched));
         let stopped = record(&cold);
         assert_eq!(stopped.status, STATUS_STOPPED);
@@ -2539,7 +2550,9 @@ pub(crate) mod tests {
 
         let cold = HubState::new(fx.state.config.clone());
         cold.set_acp_wire_socket(Some(fx.home.path().join("new-hub-acp.sock")));
-        cold.acp_sessions.registry.register(fx.factory.clone());
+        cold.acp_sessions
+            .registry
+            .register(InteractiveSessionProtocol::AcpV1Stdio, fx.factory.clone());
         lifecycle::reconcile_acp_sessions_at_boot(&cold, std::slice::from_ref(&pending));
 
         let attempts = fx.factory.resumes.lock().unwrap();
@@ -3248,7 +3261,9 @@ pub(crate) mod tests {
         fx.factory.allow_resume.store(true, Ordering::SeqCst);
         let cold = HubState::new(fx.state.config.clone());
         cold.set_acp_wire_socket(Some(fx.home.path().join("reboot-hub-acp.sock")));
-        cold.acp_sessions.registry.register(fx.factory.clone());
+        cold.acp_sessions
+            .registry
+            .register(InteractiveSessionProtocol::AcpV1Stdio, fx.factory.clone());
 
         lifecycle::reconcile_acp_sessions_at_boot(&cold, std::slice::from_ref(&before_reboot));
 

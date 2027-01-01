@@ -26,8 +26,8 @@ use fl_core::session_protocol::{
 use fl_core::vendor_adapter::{
     InteractiveConfigAxis, InteractiveOperationCapability, InteractiveOperationSupport,
     InteractiveSessionConfig, InteractiveSessionDriver, InteractiveSessionFactory,
-    PendingPermission, PermissionDecision, PermissionRespondResult, PermissionWriteDisposition,
-    TurnDeliveryOutcome, VendorAdapterError,
+    InteractiveSessionProtocol, PendingPermission, PermissionDecision, PermissionRespondResult,
+    PermissionWriteDisposition, TurnDeliveryOutcome, VendorAdapterError,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -187,25 +187,28 @@ impl AcpDriverLookup for HubState {
     }
 }
 
-/// Look up an [`InteractiveSessionFactory`] from the Hub's global (or test-scoped)
-/// [`InteractiveSessionRegistry`].
-pub(crate) fn lookup_interactive_session_factory(
+/// Look up the ACP [`InteractiveSessionFactory`] from the Hub's test-scoped or global
+/// interactive registry.
+pub(crate) fn lookup_acp_session_factory(
     vendor: &str,
 ) -> Option<Arc<dyn InteractiveSessionFactory>> {
     #[cfg(test)]
-    if let Some(found) = TEST_INTERACTIVE_SESSION_REGISTRY
-        .with(|slot| slot.borrow().as_ref().map(|r| r.lookup(vendor)))
-    {
+    if let Some(found) = TEST_INTERACTIVE_SESSION_REGISTRY.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|registry| registry.lookup(vendor, InteractiveSessionProtocol::AcpV1Stdio))
+    }) {
         return found;
     }
-    crate::global_interactive_session_adapters().and_then(|registry| registry.lookup(vendor))
+    crate::global_interactive_session_adapters()?
+        .lookup(vendor, InteractiveSessionProtocol::AcpV1Stdio)
 }
 
 /// Query a vendor's advertised [`InteractiveOperationSupport`] from the registered
 /// [`InteractiveSessionFactory`], isolating panics so a misbehaving factory never breaks
 /// `/api/v1/vendors` or `/api/v1/runtimes/matrix`.
 pub(crate) fn interactive_operation_support(vendor: &str) -> Option<InteractiveOperationSupport> {
-    let factory = lookup_interactive_session_factory(vendor)?;
+    let factory = lookup_acp_session_factory(vendor)?;
     match catch_unwind(AssertUnwindSafe(|| factory.operation_support())) {
         Ok(support) => Some(support),
         Err(_) => {
@@ -2837,7 +2840,10 @@ mod tests {
             std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
             let state = hub(&tmp);
             let factory = Arc::new(LiveFenceFactory::default());
-            state.acp_sessions.registry.register(factory.clone());
+            state
+                .acp_sessions
+                .registry
+                .register(InteractiveSessionProtocol::AcpV1Stdio, factory.clone());
             let ingress = crate::api::acp::WireIngress::start(&state).unwrap();
             let (status, _) = send(
                 &state,
