@@ -265,6 +265,16 @@ impl SessionState {
         self.drain_events(binding);
     }
 
+    pub(super) fn flush_buffered_events(
+        &mut self,
+        binding: &AdapterIdentityBinding,
+        deadline: Instant,
+    ) -> bool {
+        let complete = self.conn.flush_buffered(write_deadline(deadline)) == Ok(true);
+        self.drain_events(binding);
+        complete && self.conn.is_open()
+    }
+
     pub(super) fn drain_events(&mut self, binding: &AdapterIdentityBinding) {
         if self.conn.is_open() {
             self.reap_expired_transient_replies();

@@ -646,8 +646,8 @@ impl CodexInteractiveSession {
         let Ok(mut state) = self.lock(deadline) else {
             return rejected("interrupt deadline expired before writing");
         };
-        if state.fenced
-            || !state.conn.is_open()
+        if !state.flush_buffered_events(&self.binding, deadline)
+            || state.fenced
             || state.revision != observation.revision
             || !matches!(observation.readiness, AdapterReadiness::Busy)
             || !observation
@@ -745,7 +745,11 @@ impl SessionObserver for CodexInteractiveSession {
         }
         let deadline = deadline(timeout, OBSERVE_LIMIT);
         let observation = self.inspect(deadline)?;
-        Ok(self.lock(deadline)?.apply_observation(observation, None))
+        let mut state = self.lock(deadline)?;
+        if !state.flush_buffered_events(&self.binding, deadline) {
+            return Ok(AdapterReadiness::Unknown);
+        }
+        Ok(state.apply_observation(observation, None))
     }
 }
 
@@ -799,9 +803,10 @@ impl TurnDelivery for CodexInteractiveSession {
         let Ok(mut state) = self.lock(deadline) else {
             return rejected("turn preflight did not finish before its deadline");
         };
-        let idle = observation.is_ok_and(|observed| {
-            state.apply_observation(observed, Some(key)) == AdapterReadiness::ReadyIdle
-        });
+        let idle = state.flush_buffered_events(&self.binding, deadline)
+            && observation.is_ok_and(|observed| {
+                state.apply_observation(observed, Some(key)) == AdapterReadiness::ReadyIdle
+            });
         if !idle || Instant::now() >= deadline {
             state.turns.get_mut(key).expect("record retained").attempt =
                 TurnAttempt::Rejected("exact interactive thread is not ready");
@@ -927,7 +932,8 @@ impl PermissionResponder for CodexInteractiveSession {
         let Ok(mut state) = self.lock(deadline) else {
             return refuse("permission deadline expired before writing");
         };
-        if state.fenced
+        if !state.flush_buffered_events(&self.binding, deadline)
+            || state.fenced
             || state.revision != observed.revision
             || !observed
                 .turn

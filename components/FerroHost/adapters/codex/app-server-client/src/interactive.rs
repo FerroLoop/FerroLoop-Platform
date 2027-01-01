@@ -288,15 +288,29 @@ impl InteractiveConnection {
             check_read_deadline(deadline)?;
             let slot = self
                 .replies
-                .get_mut(&id.wire)
+                .get(&id.wire)
                 .ok_or(InteractiveReadError::ForeignOrConsumedRequest)?;
-            if let Some(reply) = slot.take() {
-                self.replies.remove(&id.wire);
+            if slot.is_some() {
+                // A coalesced conflicting reply must fence the connection before this slot
+                // can be consumed. Events from the same read are routed in receive order.
+                self.flush_buffered(deadline)?;
+                let reply = self
+                    .replies
+                    .remove(&id.wire)
+                    .flatten()
+                    .ok_or(InteractiveReadError::ForeignOrConsumedRequest)?;
                 self.buffered_bytes -= reply.bytes;
                 return Ok(reply.value);
             }
-            self.receive_one(deadline)?;
+            self.receive_one(deadline, false)?;
         }
+    }
+
+    /// Route complete messages already read into the WebSocket buffer without reading more.
+    /// A false result means a partial frame or fragmented message still needs classification.
+    pub fn flush_buffered(&mut self, deadline: Instant) -> Result<bool, InteractiveReadError> {
+        while self.receive_one(deadline, true)? {}
+        Ok(self.fragment.is_none() && self.wire.as_ref().is_some_and(|wire| wire.rbuf.is_empty()))
     }
 
     /// Take an already buffered reply for the exact request without reading from the socket.
@@ -327,7 +341,7 @@ impl InteractiveConnection {
             if let Some(event) = self.pop_event() {
                 return Ok(event);
             }
-            self.receive_one(deadline)?;
+            self.receive_one(deadline, false)?;
         }
     }
 
@@ -423,10 +437,21 @@ impl InteractiveConnection {
         Ok(())
     }
 
-    fn receive_one(&mut self, deadline: Instant) -> Result<(), InteractiveReadError> {
+    fn receive_one(
+        &mut self,
+        deadline: Instant,
+        buffered_only: bool,
+    ) -> Result<bool, InteractiveReadError> {
         let result = self
-            .read_message(deadline)
-            .and_then(|bytes| self.route(bytes));
+            .read_message(deadline, buffered_only)
+            .and_then(|message| {
+                if let Some(bytes) = message {
+                    self.route(bytes)?;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            });
         if matches!(
             result,
             Err(InteractiveReadError::Closed | InteractiveReadError::Protocol(_))
@@ -436,7 +461,11 @@ impl InteractiveConnection {
         result
     }
 
-    fn read_message(&mut self, deadline: Instant) -> Result<Vec<u8>, InteractiveReadError> {
+    fn read_message(
+        &mut self,
+        deadline: Instant,
+        buffered_only: bool,
+    ) -> Result<Option<Vec<u8>>, InteractiveReadError> {
         use InteractiveReadError::{Closed, Protocol};
         loop {
             check_read_deadline(deadline)?;
@@ -450,7 +479,14 @@ impl InteractiveConnection {
                 return Err(Closed);
             }
             let wire = self.wire.as_mut().ok_or(Closed)?;
-            let frame = read_frame(wire, deadline)?;
+            let frame = if buffered_only {
+                let Some(frame) = take_buffered_frame(wire)? else {
+                    return Ok(None);
+                };
+                frame
+            } else {
+                read_frame(wire, deadline)?
+            };
             match frame.opcode {
                 OP_PING => self.pending_pong = Some(frame.payload),
                 OP_PONG => {}
@@ -459,7 +495,7 @@ impl InteractiveConnection {
                 OP_TEXT if self.fragment.is_some() => {
                     return Err(Protocol("app-server fragmented message was interrupted"));
                 }
-                OP_TEXT if frame.fin => return Ok(frame.payload),
+                OP_TEXT if frame.fin => return Ok(Some(frame.payload)),
                 OP_TEXT => self.fragment = Some(frame.payload),
                 _ => {
                     let partial = self
@@ -473,7 +509,7 @@ impl InteractiveConnection {
                     if frame.fin {
                         let payload = std::mem::take(partial);
                         self.fragment = None;
-                        return Ok(payload);
+                        return Ok(Some(payload));
                     }
                 }
             }
@@ -607,15 +643,22 @@ fn check_read_deadline(deadline: Instant) -> Result<(), InteractiveReadError> {
     Ok(())
 }
 
+fn take_buffered_frame(wire: &mut Conn) -> Result<Option<Frame>, InteractiveReadError> {
+    let Some((frame, used)) = decode_server_frame(&wire.rbuf)
+        .map_err(|_| InteractiveReadError::Protocol("invalid app-server WebSocket frame"))?
+    else {
+        return Ok(None);
+    };
+    wire.rbuf.drain(..used);
+    Ok(Some(frame))
+}
+
 fn read_frame(wire: &mut Conn, deadline: Instant) -> Result<Frame, InteractiveReadError> {
-    use InteractiveReadError::{Closed, Protocol};
+    use InteractiveReadError::Closed;
     wire.deadline = deadline;
     loop {
         check_read_deadline(deadline)?;
-        if let Some((frame, used)) = decode_server_frame(&wire.rbuf)
-            .map_err(|_| Protocol("invalid app-server WebSocket frame"))?
-        {
-            wire.rbuf.drain(..used);
+        if let Some(frame) = take_buffered_frame(wire)? {
             return Ok(frame);
         }
         let mut chunk = [0; 8192];

@@ -1,5 +1,6 @@
 use super::*;
 use ferrohost_codex_app_server_client::fake_server::{ServerConn, serve};
+use ferrohost_codex_app_server_protocol::{OP_CLOSE, OP_TEXT};
 use ferrohost_contracts::{AttachOrResumeRequest, interactive::InteractiveResumeMode};
 use std::os::unix::net::UnixListener;
 use std::sync::mpsc;
@@ -379,6 +380,153 @@ fn known_tool_keeps_idle_thread_blocked_until_exact_item_completion() {
     assert_eq!(
         session.observe(&binding, TEST_WAIT).unwrap(),
         AdapterReadiness::ReadyIdle
+    );
+    session.close_session(TEST_WAIT).unwrap();
+    server.join().unwrap();
+}
+
+fn coalesced_latest_turn(conn: &mut ServerConn, rows: Value, method: &str, params: Value) {
+    let latest = rpc(conn, "thread/turns/list");
+    assert_eq!(latest["params"]["threadId"], THREAD);
+    assert_eq!(latest["params"]["itemsView"], "notLoaded");
+    conn.send_text_batch(&[
+        &json!({"id":latest["id"],"result":{"data":rows,"nextCursor":null}}).to_string(),
+        &json!({"method":method,"params":params}).to_string(),
+    ]);
+}
+
+#[test]
+fn coalesced_running_tool_prevents_start_after_idle_observation() {
+    let (tmp, factory, listener) = fixture();
+    let cwd = tmp.path().to_owned();
+    let server = serve(Box::new(listener), move |conn| {
+        boot(conn, &cwd);
+        read_thread(conn, &cwd, "idle");
+        coalesced_latest_turn(
+            conn,
+            json!([exact_turn("one", "completed")]),
+            "item/started",
+            json!({"threadId":THREAD,"turnId":"one",
+                "item":{"type":"commandExecution","id":"tool","status":"inProgress"}}),
+        );
+        assert_eq!(conn.read_client_frame().unwrap().opcode, OP_CLOSE);
+    });
+    let session = factory.launch(&launch_request(&tmp), TEST_WAIT).unwrap();
+    let binding = session.binding();
+    let outcome = session.deliver(
+        TurnRequest::new(&binding, "req").unwrap(),
+        "start",
+        TEST_WAIT,
+    );
+    assert!(matches!(outcome, TurnDeliveryOutcome::Rejected { .. }));
+    session.close_session(TEST_WAIT).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn coalesced_partial_frame_blocks_start_until_evidence_can_be_classified() {
+    let (tmp, factory, listener) = fixture();
+    let cwd = tmp.path().to_owned();
+    let server = serve(Box::new(listener), move |conn| {
+        boot(conn, &cwd);
+        read_thread(conn, &cwd, "idle");
+        let latest = rpc(conn, "thread/turns/list");
+        let reply = json!({"id":latest["id"],"result":{"data":[],"nextCursor":null}}).to_string();
+        assert!(reply.len() < 126);
+        let mut bytes = vec![0x80 | OP_TEXT, reply.len() as u8];
+        bytes.extend_from_slice(reply.as_bytes());
+        bytes.push(0x80 | OP_TEXT);
+        conn.write_raw(&bytes);
+        assert_eq!(conn.read_client_frame().unwrap().opcode, OP_CLOSE);
+    });
+    let session = factory.launch(&launch_request(&tmp), TEST_WAIT).unwrap();
+    let binding = session.binding();
+    let outcome = session.deliver(
+        TurnRequest::new(&binding, "req").unwrap(),
+        "start",
+        TEST_WAIT,
+    );
+    assert!(matches!(outcome, TurnDeliveryOutcome::Rejected { .. }));
+    session.close_session(TEST_WAIT).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn coalesced_turn_completion_prevents_interrupt_after_active_observation() {
+    let (tmp, factory, listener) = fixture();
+    let cwd = tmp.path().to_owned();
+    let server = serve(Box::new(listener), move |conn| {
+        boot(conn, &cwd);
+        read_thread(conn, &cwd, "active");
+        coalesced_latest_turn(
+            conn,
+            json!([exact_turn("one", "inProgress")]),
+            "turn/completed",
+            json!({"threadId":THREAD,"turn":exact_turn("one","completed")}),
+        );
+        assert_eq!(conn.read_client_frame().unwrap().opcode, OP_CLOSE);
+    });
+    let session = factory.launch(&launch_request(&tmp), TEST_WAIT).unwrap();
+    let outcome = session.interrupt(&session.binding(), "one", TEST_WAIT);
+    assert!(matches!(outcome, TurnDeliveryOutcome::Rejected { .. }));
+    session.close_session(TEST_WAIT).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn coalesced_withdrawal_prevents_permission_response() {
+    use ferrohost_contracts::interactive::{PendingPermission, PermissionDecision};
+
+    let (tmp, factory, listener) = fixture();
+    let cwd = tmp.path().to_owned();
+    let server = serve(Box::new(listener), move |conn| {
+        boot(conn, &cwd);
+        read_thread(conn, &cwd, "idle");
+        turns(conn, false, json!([]));
+        let start = rpc(conn, "turn/start");
+        notice(
+            conn,
+            "turn/started",
+            json!({"threadId":THREAD,"turn":exact_turn("one","inProgress")}),
+        );
+        conn.send_text(
+            &json!({"id":7,"method":"item/commandExecution/requestApproval",
+                "params":{"threadId":THREAD,"turnId":"one","itemId":"tool",
+                    "availableDecisions":["accept","decline"]}})
+            .to_string(),
+        );
+        reply(conn, &start, json!({"turn":exact_turn("one","inProgress")}));
+        read_thread(conn, &cwd, "active");
+        coalesced_latest_turn(
+            conn,
+            json!([exact_turn("one", "inProgress")]),
+            "serverRequest/resolved",
+            json!({"threadId":THREAD,"requestId":7}),
+        );
+        assert_eq!(conn.read_client_frame().unwrap().opcode, OP_CLOSE);
+    });
+    let session = factory.launch(&launch_request(&tmp), TEST_WAIT).unwrap();
+    let binding = session.binding();
+    let outcome = session.deliver(
+        TurnRequest::new(&binding, "req").unwrap(),
+        "start",
+        TEST_WAIT,
+    );
+    assert!(matches!(outcome, TurnDeliveryOutcome::Accepted { .. }));
+    let pending = session.pending_permissions();
+    let request = &pending.first().unwrap().request;
+    let response = PendingPermission::new(request.clone())
+        .unwrap()
+        .decide(request, PermissionDecision::AllowOnce)
+        .unwrap();
+    let result = session.respond_with_disposition(response, TEST_WAIT);
+    assert!(matches!(
+        result.outcome,
+        TurnDeliveryOutcome::Rejected { .. }
+    ));
+    assert_eq!(
+        result.write_disposition,
+        PermissionWriteDisposition::ProvedZeroBytesWritten
     );
     session.close_session(TEST_WAIT).unwrap();
     server.join().unwrap();

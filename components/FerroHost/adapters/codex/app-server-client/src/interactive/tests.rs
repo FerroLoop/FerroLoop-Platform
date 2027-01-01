@@ -222,6 +222,29 @@ fn conflicting_reply_discards_all_buffered_connection_evidence() {
 }
 
 #[test]
+fn coalesced_conflicting_reply_fences_before_returning_the_exact_reply() {
+    let (_home, endpoint, listener) = fixture();
+    let server = serve(Box::new(listener), |conn| {
+        ready(conn);
+        let request = conn.expect_json();
+        conn.send_text_batch(&[
+            &json!({"id":request["id"],"result":{"turn":"original"}}).to_string(),
+            &json!({"id":request["id"],"result":{"turn":"conflicting"}}).to_string(),
+        ]);
+    });
+    let mut conn = InteractiveConnection::connect(&endpoint, deadline()).unwrap();
+    let id = conn.begin_request("read", json!({}), deadline()).unwrap();
+    assert!(matches!(
+        conn.wait_reply(id, deadline()),
+        Err(InteractiveReadError::Protocol(
+            "unmatched or repeated app-server reply id"
+        ))
+    ));
+    assert!(!conn.is_open());
+    server.join().unwrap();
+}
+
+#[test]
 fn full_event_queue_fences_connection_instead_of_dropping_requests() {
     let (_home, endpoint, listener) = fixture();
     let server = serve(Box::new(listener), |conn| {
