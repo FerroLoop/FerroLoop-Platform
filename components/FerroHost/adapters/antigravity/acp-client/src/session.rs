@@ -50,6 +50,7 @@ pub const ACP_CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_COMPLETED_PROMPTS: usize = 64;
 const MAX_PENDING_CONFIG_RPCS: usize = 64;
 const MAX_PRE_BIND_UPDATES: usize = 1024;
+const MAX_USED_PROMPT_REQUEST_IDS: usize = 16_384;
 pub(crate) const MAX_RETAINED_COMPLETED_PERMISSION_TURNS: usize = 64;
 const MAX_PERMISSIONS_PER_TURN: usize = 4096;
 pub(crate) const MAX_SEEN_PUBLIC_PERMISSION_KEYS: usize = 4096;
@@ -399,6 +400,28 @@ impl WriterLease<'_> {
         self.write_frame_until_with_after_write(frame, control, stage, deadline, None, || {})
     }
 
+    pub(crate) fn write_frame_until_with_first_byte(
+        &mut self,
+        frame: &str,
+        control: &dyn AcpProcessControl,
+        stage: &'static str,
+        deadline: Option<Instant>,
+        first_byte_written: Option<&AtomicBool>,
+    ) -> Result<(), WriteFrameError> {
+        let mut payload = Vec::with_capacity(frame.len().saturating_add(1));
+        payload.extend_from_slice(frame.as_bytes());
+        payload.push(b'\n');
+        self.write_payload_until_with_after_write(
+            &payload,
+            control,
+            stage,
+            deadline,
+            None,
+            first_byte_written,
+            || {},
+        )
+    }
+
     pub(crate) fn write_frame_until_with_after_write<F>(
         &mut self,
         frame: &str,
@@ -426,6 +449,7 @@ impl WriterLease<'_> {
             stage,
             deadline,
             permission_publish,
+            None,
             after_write,
         )
     }
@@ -443,7 +467,15 @@ impl WriterLease<'_> {
             payload.extend_from_slice(frame.as_bytes());
             payload.push(b'\n');
         }
-        self.write_payload_until_with_after_write(&payload, control, stage, deadline, None, || {})
+        self.write_payload_until_with_after_write(
+            &payload,
+            control,
+            stage,
+            deadline,
+            None,
+            None,
+            || {},
+        )
     }
 
     fn retire_stream(&mut self) {
@@ -458,6 +490,7 @@ impl WriterLease<'_> {
         stage: &'static str,
         started: Instant,
         permission_publish: Option<&PermissionPublishTarget<'_>>,
+        first_byte_written: Option<&AtomicBool>,
     ) -> Result<bool, WriteFrameError> {
         let mut written = 0usize;
         while written < bytes.len() {
@@ -471,6 +504,11 @@ impl WriterLease<'_> {
                     });
                 }
                 Ok(n) => {
+                    if written == 0
+                        && let Some(flag) = first_byte_written
+                    {
+                        flag.store(true, Ordering::Release);
+                    }
                     written += n;
                     if written >= bytes.len()
                         && let Some(target) = permission_publish
@@ -525,6 +563,7 @@ impl WriterLease<'_> {
         Ok(written > 0)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_payload_until_with_after_write<F>(
         &mut self,
         payload: &[u8],
@@ -532,6 +571,7 @@ impl WriterLease<'_> {
         stage: &'static str,
         deadline: Option<Instant>,
         permission_publish: Option<PermissionPublishTarget<'_>>,
+        first_byte_written: Option<&AtomicBool>,
         after_write: F,
     ) -> Result<(), WriteFrameError>
     where
@@ -569,6 +609,7 @@ impl WriterLease<'_> {
             stage,
             started,
             permission_publish.as_ref(),
+            first_byte_written,
         ) {
             Ok(any_written) => any_written,
             Err(err) => {
@@ -814,6 +855,8 @@ pub(crate) struct SessionState {
     server_settled_prompt_order: VecDeque<RpcId>,
     pub(crate) timed_out_prompt_rpcs: HashSet<RpcId>,
     pub(crate) confirmed_prompt_rpc: Option<RpcId>,
+    pub(crate) prompt_first_byte_written: Option<(RpcId, Arc<AtomicBool>)>,
+    pub(crate) used_prompt_request_ids: HashSet<String>,
     last_prompt_request_id: Option<String>,
     pub(crate) tracked_permissions: Vec<TrackedPermission>,
     pub(crate) transmitting_permission: Option<TransmittingPermission>,
@@ -875,6 +918,8 @@ impl SessionState {
             server_settled_prompt_order: VecDeque::new(),
             timed_out_prompt_rpcs: HashSet::new(),
             confirmed_prompt_rpc: None,
+            prompt_first_byte_written: None,
+            used_prompt_request_ids: HashSet::new(),
             last_prompt_request_id: None,
             tracked_permissions: Vec::new(),
             transmitting_permission: None,
@@ -2091,6 +2136,7 @@ impl RawConnection {
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             guard.reader_closed = true;
             guard.confirmed_prompt_rpc = None;
+            guard.prompt_first_byte_written = None;
             cvar.notify_all();
         }
         self.shutdown_complete.store(true, Ordering::Release);
@@ -3056,6 +3102,7 @@ fn reader_loop_blocking(
             if guard.reader_closed || shutting_down.load(Ordering::Acquire) {
                 guard.reader_closed = true;
                 guard.confirmed_prompt_rpc = None;
+                guard.prompt_first_byte_written = None;
                 cvar.notify_all();
                 return;
             }
@@ -3075,6 +3122,7 @@ fn mark_reader_closed(lock: &Mutex<SessionState>, cvar: &Condvar, error: Option<
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     guard.reader_closed = true;
     guard.confirmed_prompt_rpc = None;
+    guard.prompt_first_byte_written = None;
     if guard.reader_error.is_none() {
         guard.reader_error = error.clone();
     }
@@ -3499,6 +3547,13 @@ fn handle_incoming_message(
                 if state.confirmed_prompt_rpc.as_ref() == Some(&id) {
                     state.confirmed_prompt_rpc = None;
                 }
+                if state
+                    .prompt_first_byte_written
+                    .as_ref()
+                    .is_some_and(|(rpc, _)| *rpc == id)
+                {
+                    state.prompt_first_byte_written = None;
+                }
                 state.active_prompt_saw_evidence = false;
                 state.record_server_settled_prompt(id.clone(), received_at_publish_seq);
                 match decode_prompt_result(&result) {
@@ -3564,6 +3619,13 @@ fn handle_incoming_message(
                 if state.confirmed_prompt_rpc.as_ref() == Some(&id) {
                     state.confirmed_prompt_rpc = None;
                 }
+                if state
+                    .prompt_first_byte_written
+                    .as_ref()
+                    .is_some_and(|(rpc, _)| *rpc == id)
+                {
+                    state.prompt_first_byte_written = None;
+                }
                 state.record_server_settled_prompt(id.clone(), received_at_publish_seq);
                 match decode_prompt_result(&result) {
                     Ok(prompt_result) => {
@@ -3615,6 +3677,13 @@ fn handle_incoming_message(
                 if state.confirmed_prompt_rpc.as_ref() == Some(&id) {
                     state.confirmed_prompt_rpc = None;
                 }
+                if state
+                    .prompt_first_byte_written
+                    .as_ref()
+                    .is_some_and(|(rpc, _)| *rpc == id)
+                {
+                    state.prompt_first_byte_written = None;
+                }
                 let saw_evidence = state.active_prompt_saw_evidence;
                 state.active_prompt_saw_evidence = false;
                 state.record_server_settled_prompt(id.clone(), received_at_publish_seq);
@@ -3665,6 +3734,13 @@ fn handle_incoming_message(
                 if state.confirmed_prompt_rpc.as_ref() == Some(&id) {
                     state.confirmed_prompt_rpc = None;
                 }
+                if state
+                    .prompt_first_byte_written
+                    .as_ref()
+                    .is_some_and(|(rpc, _)| *rpc == id)
+                {
+                    state.prompt_first_byte_written = None;
+                }
                 state.record_server_settled_prompt(id.clone(), received_at_publish_seq);
                 state.retire_unanswered_permissions_for_prompt(&id);
                 state
@@ -3698,11 +3774,26 @@ fn handle_incoming_message(
                         return;
                     }
 
+                    let pre_first_byte = state
+                        .tracker
+                        .as_ref()
+                        .and_then(|t| t.active_prompt())
+                        .is_some_and(|active| {
+                            state
+                                .prompt_first_byte_written
+                                .as_ref()
+                                .is_some_and(|(rpc, flag)| {
+                                    *rpc == active.rpc_id && !flag.load(Ordering::Acquire)
+                                })
+                        });
+                    let allow_untagged_active_attribution = !pre_first_byte;
+
                     if state
                         .tracker
                         .as_ref()
                         .and_then(|t| t.active_prompt())
                         .is_some()
+                        && !(pre_first_byte && update.client_request_id.is_none())
                         && matches!(
                             update.kind,
                             AcpSessionUpdateKind::UserMessageChunk { .. }
@@ -3716,7 +3807,10 @@ fn handle_incoming_message(
                     }
 
                     if let Some(tracker) = state.tracker.as_mut() {
-                        let _ = tracker.on_session_update(&update);
+                        let _ = tracker.on_session_update_with_attribution(
+                            &update,
+                            allow_untagged_active_attribution,
+                        );
                     }
 
                     match &update.kind {
@@ -4811,6 +4905,7 @@ impl AcpSession {
         let (
             rpc_id,
             frame,
+            first_byte_flag,
             prior_last_prompt_request_id,
             prior_turn_usage,
             prior_streaming_turn_usage,
@@ -4868,6 +4963,14 @@ impl AcpSession {
                     reason: reason.to_owned(),
                 });
             }
+            if guard.used_prompt_request_ids.contains(request.request_id())
+                || guard.used_prompt_request_ids.len() >= MAX_USED_PROMPT_REQUEST_IDS
+            {
+                return Err(TurnDeliveryOutcome::Rejected {
+                    reason: "prompt request_id was already used on this bound ACP session"
+                        .to_owned(),
+                });
+            }
 
             let rpc_id = guard.allocate_rpc_id();
             let meta = prompt_meta_with_request_id(request.request_id());
@@ -4889,29 +4992,47 @@ impl AcpSession {
                     reason: err.to_string(),
                 });
             }
+            let first_byte_flag = Arc::new(AtomicBool::new(false));
             let prior_last_prompt_request_id = guard
                 .last_prompt_request_id
                 .replace(request.request_id().to_owned());
             let (prior_turn_usage, prior_streaming_turn_usage) = guard.begin_turn_usage();
             guard.confirmed_prompt_rpc = None;
+            guard.prompt_first_byte_written = Some((rpc_id.clone(), Arc::clone(&first_byte_flag)));
             guard.active_prompt_saw_evidence = false;
             (
                 rpc_id,
                 frame,
+                first_byte_flag,
                 prior_last_prompt_request_id,
                 prior_turn_usage,
                 prior_streaming_turn_usage,
             )
         };
 
-        let write_result =
-            lease.write_frame_until(&frame, &*self.conn.control, "session/prompt", deadline);
+        let write_result = lease.write_frame_until_with_first_byte(
+            &frame,
+            &*self.conn.control,
+            "session/prompt",
+            deadline,
+            Some(&first_byte_flag),
+        );
 
         match write_result {
             Ok(()) => {
                 {
                     let (lock, cvar) = &*self.conn.state;
                     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard
+                        .prompt_first_byte_written
+                        .as_ref()
+                        .is_some_and(|(rpc, _)| *rpc == rpc_id)
+                    {
+                        guard.prompt_first_byte_written = None;
+                    }
+                    guard
+                        .used_prompt_request_ids
+                        .insert(request.request_id().to_owned());
                     if self.conn.is_alive(&guard)
                         && !guard.protocol_integrity_fence
                         && !guard.completed_prompts.contains_key(&rpc_id)
@@ -4941,6 +5062,13 @@ impl AcpSession {
                     let (lock, cvar) = &*self.conn.state;
                     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                     guard.confirmed_prompt_rpc = None;
+                    if guard
+                        .prompt_first_byte_written
+                        .as_ref()
+                        .is_some_and(|(rpc, _)| *rpc == rpc_id)
+                    {
+                        guard.prompt_first_byte_written = None;
+                    }
                     guard.active_prompt_saw_evidence = false;
                     if let Some(tracker) = guard.tracker.as_mut() {
                         let _ = tracker.on_prompt_error(&rpc_id);
@@ -4959,6 +5087,16 @@ impl AcpSession {
                     let (lock, cvar) = &*self.conn.state;
                     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                     guard.confirmed_prompt_rpc = None;
+                    if guard
+                        .prompt_first_byte_written
+                        .as_ref()
+                        .is_some_and(|(rpc, _)| *rpc == rpc_id)
+                    {
+                        guard.prompt_first_byte_written = None;
+                    }
+                    guard
+                        .used_prompt_request_ids
+                        .insert(request.request_id().to_owned());
                     guard.active_prompt_saw_evidence = false;
                     if let Some(tracker) = guard.tracker.as_mut() {
                         let _ = tracker.on_transport_uncertainty(
@@ -5056,6 +5194,13 @@ impl AcpSession {
                 if guard.confirmed_prompt_rpc.as_ref() == Some(&handle.rpc_id) {
                     guard.confirmed_prompt_rpc = None;
                 }
+                if guard
+                    .prompt_first_byte_written
+                    .as_ref()
+                    .is_some_and(|(rpc, _)| *rpc == handle.rpc_id)
+                {
+                    guard.prompt_first_byte_written = None;
+                }
                 guard.active_prompt_saw_evidence = false;
                 if let Some(tracker) = guard.tracker.as_mut() {
                     let _ = tracker.on_transport_uncertainty(
@@ -5081,6 +5226,13 @@ impl AcpSession {
             if now >= deadline {
                 if guard.confirmed_prompt_rpc.as_ref() == Some(&handle.rpc_id) {
                     guard.confirmed_prompt_rpc = None;
+                }
+                if guard
+                    .prompt_first_byte_written
+                    .as_ref()
+                    .is_some_and(|(rpc, _)| *rpc == handle.rpc_id)
+                {
+                    guard.prompt_first_byte_written = None;
                 }
                 guard.timed_out_prompt_rpcs.insert(handle.rpc_id.clone());
                 guard.active_prompt_saw_evidence = false;

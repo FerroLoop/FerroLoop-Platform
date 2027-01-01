@@ -232,8 +232,10 @@ pub trait TurnInterrupt: Adapter {
 
     /// Interrupt an observed active turn or confirmed in-flight prompt attempt.
     ///
-    /// Drivers that do not support request-only cancellation reject
-    /// [`ActiveInterruptTarget::InFlightRequestId`] without sending any transport input.
+    /// Drivers that do not override this method only support unpinned
+    /// [`ActiveInterruptTarget::VendorTurnId`] (`request_id: None`); request-pinned targets
+    /// (`request_id: Some(_)`) and [`ActiveInterruptTarget::InFlightRequestId`] are rejected
+    /// without sending any transport input.
     fn interrupt_target(
         &self,
         binding: &AdapterIdentityBinding,
@@ -246,9 +248,16 @@ pub trait TurnInterrupt: Adapter {
             };
         }
         match target {
-            ActiveInterruptTarget::VendorTurnId { turn_id, .. } => {
-                self.interrupt(binding, turn_id, timeout)
-            }
+            ActiveInterruptTarget::VendorTurnId {
+                turn_id,
+                request_id: None,
+            } => self.interrupt(binding, turn_id, timeout),
+            ActiveInterruptTarget::VendorTurnId {
+                request_id: Some(_),
+                ..
+            } => TurnDeliveryOutcome::Rejected {
+                reason: "driver does not support request-pinned turn cancellation".to_owned(),
+            },
             ActiveInterruptTarget::InFlightRequestId(_) => TurnDeliveryOutcome::Rejected {
                 reason: "driver requires an observed active native turn_id to interrupt".to_owned(),
             },

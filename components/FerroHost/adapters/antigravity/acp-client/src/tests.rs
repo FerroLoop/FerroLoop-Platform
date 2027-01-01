@@ -18096,9 +18096,19 @@ fn public_permission_key_from_turn_0_remains_rejected_after_65_completed_turns()
             s.send_result(&prompt["id"], json!({"stopReason": "end_turn"}));
         }
 
-        // Turn 66 replays Turn 0's public key ("turn-r-0", "perm-r-0") after
-        // `seen_turn_permission_ids` has already rolled over at 64 turns.
+        // Turn 66 replays Turn 0's public key ("turn-r-0", "perm-r-0") via server-assigned
+        // `messageId: "turn-r-0"` on a fresh prompt `request_id` after `seen_turn_permission_ids`
+        // has already rolled over at 64 turns.
         let replay_prompt = s.expect_method("session/prompt");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "turn-r-0",
+                "content": { "type": "text", "text": "replaying turn-r-0" }
+            }),
+            None,
+        );
         s.send_permission_request(
             json!("perm-r-0"),
             TEST_SESSION_ID,
@@ -18156,9 +18166,13 @@ fn public_permission_key_from_turn_0_remains_rejected_after_65_completed_turns()
         );
     }
 
-    // Reusing Turn 0's public key ("turn-r-0", "perm-r-0") MUST still be rejected.
+    // Reusing Turn 0's public key ("turn-r-0", "perm-r-0") on a fresh prompt `request_id` MUST
+    // still be rejected even after `seen_turn_permission_ids` has rolled over.
     let replay = session
-        .start_turn(TurnRequest::new(&binding, "turn-r-0").unwrap(), "replay")
+        .start_turn(
+            TurnRequest::new(&binding, "turn-r-replay").unwrap(),
+            "replay",
+        )
         .unwrap();
     assert!(session.wait_for_pending_permission(TIMEOUT).is_none());
     assert!(session.wait_for_turn(&replay, TIMEOUT).is_accepted());
@@ -20110,4 +20124,445 @@ fn pre_ttft_interrupt_partial_cancel_write_failure_cleans_permissions_and_drops_
     assert!(control.inner.was_shutdown());
     drop(session);
     server_thread.join().unwrap();
+}
+
+// Standalone cases for PR 782.
+#[test]
+fn jarvis_782_stale_snapshot_when_client_request_id_reused() {
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (transport, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        let a = s.expect_method("session/prompt");
+        release_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_result(&a["id"], json!({"stopReason":"end_turn"}));
+        if let Some(b) = s.read_frame() {
+            assert_eq!(b["method"], "session/prompt");
+            assert_ne!(a["id"], b["id"]);
+            if let Some(c) = s.read_frame() {
+                assert_eq!(c["method"], "session/cancel");
+                s.send_result(&b["id"], json!({"stopReason":"cancelled"}));
+                assert!(s.read_frame().is_none());
+            }
+        }
+    });
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let binding = session.binding().clone();
+    let req = TurnRequest::new(&binding, "shared-request").unwrap();
+    let h1 = session.start_turn(req, "first").unwrap();
+    let stale = session.active_interrupt_target().unwrap();
+    release_tx.send(()).unwrap();
+    assert!(session.wait_for_turn(&h1, TIMEOUT).is_accepted());
+    let got = session
+        .start_turn(req, "second")
+        .ok()
+        .map(|_| session.interrupt_target(&binding, &stale, TIMEOUT));
+    drop(session);
+    let rec = server.recorder.clone();
+    server.join();
+    assert_eq!(
+        rec.cancel_count(),
+        0,
+        "stale snapshot cancelled a different RPC: {got:?}"
+    );
+}
+
+#[test]
+fn jarvis_782_cancel_contradicted_id_is_not_confirmed() {
+    let (transport, server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        let a = s.expect_method("session/prompt");
+        let frame = json!({"sessionUpdate": "agent_message_chunk", "messageId":"M",
+                        "content":{"type":"text","text":"text"}});
+        s.send_update(TEST_SESSION_ID, frame.clone(), None);
+        s.expect_method("session/cancel");
+        s.send_update(
+            TEST_SESSION_ID,
+            frame,
+            Some(json!({"clientRequestId":"foreign"})),
+        );
+        s.send_result(&a["id"], json!({"stopReason":"cancelled"}));
+        assert!(s.read_frame().is_none());
+    });
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let binding = session.binding().clone();
+    let h = session
+        .start_turn(TurnRequest::new(&binding, "r1").unwrap(), "one")
+        .unwrap();
+    assert_eq!(
+        session.wait_for_active_turn_id(TIMEOUT).as_deref(),
+        Some("M")
+    );
+    let target = session.active_interrupt_target().unwrap();
+    let got = session.interrupt_target(&binding, &target, TIMEOUT);
+    let actual = session.wait_for_turn(&h, TIMEOUT);
+    drop(session);
+    server.join();
+    assert_eq!(actual, TurnDeliveryOutcome::Accepted { turn_id: None });
+    assert_eq!(got, actual, "cancel resurrected contradicted ID");
+}
+
+#[test]
+fn jarvis_782_unrelated_frame_before_prompt_write() {
+    struct PauseFirstWrite {
+        inner: Box<dyn std::io::Write + Send>,
+        send: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+    impl std::io::Write for PauseFirstWrite {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if String::from_utf8_lossy(buf).contains("\"session/prompt\"") {
+                self.send.send(()).unwrap();
+                self.release.recv_timeout(TIMEOUT).unwrap();
+            }
+            self.inner.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+    let (send, recv) = std::sync::mpsc::channel();
+    let (sent, ready) = std::sync::mpsc::channel();
+    let (allow, release) = std::sync::mpsc::channel();
+    let (mut transport, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        recv.recv_timeout(TIMEOUT).unwrap();
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({"sessionUpdate": "agent_message_chunk",
+                    "messageId":"OLD", "content":{"type":"text","text":"straggler"}}),
+            None,
+        );
+        sent.send(()).unwrap();
+        let a = s.expect_method("session/prompt");
+        if let Some(c) = s.read_frame() {
+            assert_eq!(c["method"], "session/cancel");
+            s.send_result(&a["id"], json!({"stopReason":"cancelled"}));
+            assert!(s.read_frame().is_none());
+        }
+    });
+    transport.writer = Box::new(PauseFirstWrite {
+        inner: transport.writer,
+        send,
+        release,
+    });
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let binding = session.binding().clone();
+    let _h = thread::scope(|s| {
+        let t = s.spawn(|| session.start_turn(TurnRequest::new(&binding, "new").unwrap(), "new"));
+        ready.recv_timeout(TIMEOUT).unwrap();
+        let _ = session.wait_for_active_turn_id(Duration::from_millis(300));
+        allow.send(()).unwrap();
+        t.join().unwrap().unwrap()
+    });
+    let snapshot = session.active_interrupt_target();
+    let legacy = session.interrupt(&binding, "OLD", TIMEOUT);
+    drop(session);
+    let rec = server.recorder.clone();
+    server.join();
+    assert_eq!(
+        rec.cancel_count(),
+        0,
+        "legacy interrupt accepted pre-byte ID: {legacy:?}, snapshot={snapshot:?}"
+    );
+    assert_ne!(
+        snapshot.as_ref().and_then(|t| t.vendor_turn_id()),
+        Some("OLD")
+    );
+}
+
+#[test]
+fn prompt_request_id_zero_byte_write_failure_allows_exact_retry_then_forbids_reuse() {
+    let (mut transport, server) = spawn_fake_server(|s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        let p1 = s.expect_method("session/prompt");
+        assert_eq!(p1["params"]["_meta"]["clientRequestId"], "req-zb-retry");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "msg-zb-retry",
+                "content": { "type": "text", "text": "ok" },
+            }),
+            None,
+        );
+        s.send_result(&p1["id"], json!({ "stopReason": "end_turn" }));
+        // Subsequent reuse of the same request_id must be rejected locally with ZERO frames.
+        assert!(s.read_frame().is_none());
+    });
+    transport.writer = Box::new(ZeroByteFailOnceWrite {
+        inner: transport.writer,
+        needle: "session/prompt",
+        failed_once: false,
+    });
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let binding = session.binding().clone();
+    let req = TurnRequest::new(&binding, "req-zb-retry").unwrap();
+
+    // Proved zero-byte write failure must return Rejected and MUST NOT burn `req-zb-retry`.
+    let first_attempt = session.start_turn(req, "retryable");
+    assert!(
+        matches!(first_attempt, Err(TurnDeliveryOutcome::Rejected { .. })),
+        "zero-byte prompt failure must reject cleanly: {first_attempt:?}"
+    );
+
+    // Retrying with the exact same TurnRequest must succeed cleanly.
+    let retry_handle = session.start_turn(req, "retryable").unwrap();
+    assert_eq!(
+        session.wait_for_turn(&retry_handle, TIMEOUT),
+        TurnDeliveryOutcome::Accepted {
+            turn_id: Some("msg-zb-retry".to_owned()),
+        }
+    );
+
+    // After a non-zero-byte submission, reusing the exact same request_id MUST be rejected locally.
+    let reuse = session.start_turn(req, "duplicate");
+    assert!(
+        matches!(reuse, Err(TurnDeliveryOutcome::Rejected { .. })),
+        "reusing request_id after non-zero-byte write must reject locally: {reuse:?}"
+    );
+
+    let rec = server.recorder.clone();
+    drop(session);
+    server.join();
+    assert_eq!(rec.prompt_count(), 1);
+}
+
+#[test]
+fn immediate_untagged_reply_after_first_byte_before_flush_latches_turn_id_while_target_waits_for_flush()
+ {
+    struct PausePromptFlush {
+        inner: Box<dyn std::io::Write + Send>,
+        saw_prompt: bool,
+        entered_tx: Option<std::sync::mpsc::Sender<()>>,
+        release_rx: Option<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl std::io::Write for PausePromptFlush {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if String::from_utf8_lossy(buf).contains("\"session/prompt\"") {
+                self.saw_prompt = true;
+            }
+            self.inner.write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.saw_prompt {
+                self.saw_prompt = false;
+                if let Some(tx) = self.entered_tx.take() {
+                    tx.send(()).unwrap();
+                }
+                if let Some(rx) = self.release_rx.take() {
+                    rx.recv_timeout(TIMEOUT).unwrap();
+                }
+            }
+            self.inner.flush()
+        }
+    }
+
+    let (flush_entered_tx, flush_entered_rx) = std::sync::mpsc::channel();
+    let (flush_release_tx, flush_release_rx) = std::sync::mpsc::channel();
+    let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+
+    let (mut transport, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        let p1 = s.expect_method("session/prompt");
+        // Emit an immediate UNTAGGED chunk right after receiving the written bytes, while the
+        // client's flush() is still paused.
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "M-immediate",
+                "content": { "type": "text", "text": "fast reply" },
+            }),
+            None,
+        );
+        finish_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_result(&p1["id"], json!({ "stopReason": "end_turn" }));
+        assert!(s.read_frame().is_none());
+    });
+    transport.writer = Box::new(PausePromptFlush {
+        inner: transport.writer,
+        saw_prompt: false,
+        entered_tx: Some(flush_entered_tx),
+        release_rx: Some(flush_release_rx),
+    });
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let binding = session.binding().clone();
+
+    let handle = thread::scope(|scope| {
+        let starting = scope.spawn(|| {
+            session.start_turn(
+                TurnRequest::new(&binding, "req-immediate").unwrap(),
+                "hello fast",
+            )
+        });
+        flush_entered_rx.recv_timeout(TIMEOUT).unwrap();
+
+        // After first byte was written (before flush completes), real immediate untagged replies
+        // MUST latch observed_turn_id cleanly.
+        assert_eq!(
+            session.wait_for_active_turn_id(TIMEOUT).as_deref(),
+            Some("M-immediate")
+        );
+        // Meanwhile, post-flush `confirmed_prompt_rpc` eligibility MUST remain false until flush
+        // returns Ok(()).
+        assert_eq!(session.active_interrupt_target(), None);
+
+        flush_release_tx.send(()).unwrap();
+        starting.join().unwrap().unwrap()
+    });
+
+    assert_eq!(
+        session.active_interrupt_target(),
+        Some(ActiveInterruptTarget::VendorTurnId {
+            turn_id: "M-immediate".to_owned(),
+            request_id: Some("req-immediate".to_owned()),
+        })
+    );
+    finish_tx.send(()).unwrap();
+    assert_eq!(
+        session.wait_for_turn(&handle, TIMEOUT),
+        TurnDeliveryOutcome::Accepted {
+            turn_id: Some("M-immediate".to_owned()),
+        }
+    );
+
+    drop(session);
+    server.join();
+}
+
+#[test]
+fn interrupt_target_rejects_wrong_binding_zero_timeout_and_invalid_vendor_id_on_live_turn() {
+    let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+    let (transport, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+
+        let p1 = s.expect_method("session/prompt");
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "msg-live",
+                "content": { "type": "text", "text": "live turn" },
+            }),
+            None,
+        );
+        finish_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_result(&p1["id"], json!({ "stopReason": "end_turn" }));
+        assert!(s.read_frame().is_none());
+    });
+
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let binding = session.binding().clone();
+    let h = session
+        .start_turn(TurnRequest::new(&binding, "req-neg-live").unwrap(), "work")
+        .unwrap();
+    assert_eq!(
+        session.wait_for_active_turn_id(TIMEOUT).as_deref(),
+        Some("msg-live")
+    );
+    let live_vendor_target = session.active_interrupt_target().unwrap();
+    assert_eq!(
+        live_vendor_target,
+        ActiveInterruptTarget::VendorTurnId {
+            turn_id: "msg-live".to_owned(),
+            request_id: Some("req-neg-live".to_owned()),
+        }
+    );
+    let live_req_target = ActiveInterruptTarget::InFlightRequestId("req-neg-live".to_owned());
+
+    // (a) Wrong binding on an otherwise matching live confirmed target.
+    let mut wrong_gen = binding.clone();
+    wrong_gen.generation = binding.generation.saturating_add(1);
+    let mut wrong_sid = binding.clone();
+    wrong_sid.vendor_session_id = Some("other-session-id".to_owned());
+    for wrong in [&wrong_gen, &wrong_sid] {
+        for target in [&live_vendor_target, &live_req_target] {
+            assert!(
+                session
+                    .interrupt_target(wrong, target, TIMEOUT)
+                    .is_rejected(),
+                "wrong binding {wrong:?} with {target:?} must reject"
+            );
+            assert_eq!(server.recorder.cancel_count(), 0);
+        }
+    }
+
+    // (b) Duration::ZERO on an otherwise matching live confirmed target.
+    for target in [&live_vendor_target, &live_req_target] {
+        assert!(
+            session
+                .interrupt_target(&binding, target, Duration::ZERO)
+                .is_rejected(),
+            "Duration::ZERO with {target:?} must reject"
+        );
+        assert_eq!(server.recorder.cancel_count(), 0);
+    }
+
+    // (c) Invalid vendor ID / target identity syntax on an otherwise matching live session.
+    for invalid_target in [
+        ActiveInterruptTarget::VendorTurnId {
+            turn_id: "".to_owned(),
+            request_id: Some("req-neg-live".to_owned()),
+        },
+        ActiveInterruptTarget::VendorTurnId {
+            turn_id: " msg ".to_owned(),
+            request_id: Some("req-neg-live".to_owned()),
+        },
+        ActiveInterruptTarget::VendorTurnId {
+            turn_id: "msg\n".to_owned(),
+            request_id: Some("req-neg-live".to_owned()),
+        },
+        ActiveInterruptTarget::VendorTurnId {
+            turn_id: "msg-live".to_owned(),
+            request_id: Some(" req-neg-live ".to_owned()),
+        },
+        ActiveInterruptTarget::InFlightRequestId(" req-neg-live ".to_owned()),
+        ActiveInterruptTarget::InFlightRequestId("req\n".to_owned()),
+    ] {
+        assert!(
+            session
+                .interrupt_target(&binding, &invalid_target, TIMEOUT)
+                .is_rejected(),
+            "invalid target {invalid_target:?} must reject"
+        );
+        assert_eq!(server.recorder.cancel_count(), 0);
+    }
+
+    // Live turn was completely undisturbed and finishes cleanly with zero cancels sent.
+    finish_tx.send(()).unwrap();
+    assert_eq!(
+        session.wait_for_turn(&h, TIMEOUT),
+        TurnDeliveryOutcome::Accepted {
+            turn_id: Some("msg-live".to_owned()),
+        }
+    );
+
+    let rec = server.recorder.clone();
+    drop(session);
+    server.join();
+    assert_eq!(rec.cancel_count(), 0);
 }

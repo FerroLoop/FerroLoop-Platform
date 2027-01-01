@@ -379,15 +379,10 @@ pub(super) fn interrupt(
         },
         NoActiveTurn,
         AlreadyInProgress,
+        Superseded,
     }
 
     let id = &record.session_id;
-    let Some(driver) = active_driver(state, record) else {
-        return unavailable(id);
-    };
-    if !driver.operation_support().interrupt.is_supported() {
-        return legacy_control_refused("interrupt");
-    }
     let already_in_progress = || {
         HttpResponse::json(
             409,
@@ -397,8 +392,46 @@ pub(super) fn interrupt(
             }),
         )
     };
-    if state.acp_interrupt_in_progress(id, &driver) {
-        return already_in_progress();
+    let superseded = || {
+        HttpResponse::json(
+            409,
+            json!({
+                "error": "ACP interrupt request was superseded by another interrupt or turn transition",
+                "code": "interrupt_rejected",
+            }),
+        )
+    };
+
+    if record.status != STATUS_RUNNING {
+        return unavailable(id);
+    }
+
+    // Snapshot the live driver entry, monotonic interrupt admission epoch, and initial Sending
+    // queue head BEFORE ANY `driver.*` call (`record_matches_driver`, `operation_support`,
+    // `driver.binding()`, `driver.active_interrupt_target()`), with ZERO driver calls inside
+    // any lock.
+    let (driver, interrupt_admission_epoch) = match state.acp_interrupt_entry_snapshot(id) {
+        crate::acp_sessions::AcpInterruptEntrySnapshot::Ready {
+            driver,
+            interrupt_admission_epoch,
+        } => (driver, interrupt_admission_epoch),
+        crate::acp_sessions::AcpInterruptEntrySnapshot::AlreadyInProgress => {
+            return already_in_progress();
+        }
+        crate::acp_sessions::AcpInterruptEntrySnapshot::Unavailable => {
+            return unavailable(id);
+        }
+    };
+    let initial_sending_head = record
+        .acp_session_id
+        .as_deref()
+        .and_then(|native| state.acp_current_sending_head_request_id(id, native));
+
+    if !record_matches_driver(record, driver.as_ref()) {
+        return unavailable(id);
+    }
+    if !driver.operation_support().interrupt.is_supported() {
+        return legacy_control_refused("interrupt");
     }
     let binding = driver.binding();
     let Some(target) = driver.active_interrupt_target() else {
@@ -416,6 +449,30 @@ pub(super) fn interrupt(
             json!({"error": "No active ACP turn", "code": "no_active_turn"}),
         );
     }
+    // Pin against the initial Sending head captured BEFORE any driver call so an overlapping
+    // Stop delayed at `driver.binding()` cannot observe and cancel a queued successor B.
+    if let Some(req_id) = target.request_id() {
+        let initial_matches = initial_sending_head
+            .as_ref()
+            .is_some_and(|(init_gen, init_req)| {
+                *init_gen == binding.generation && init_req == req_id
+            });
+        if !initial_matches {
+            if state.acp_interrupt_in_progress(id, &driver) {
+                return already_in_progress();
+            }
+            if initial_sending_head.is_some()
+                && (state.acp_interrupt_epoch_changed(id, &driver, interrupt_admission_epoch)
+                    || state.acp_sending_head_matches(id, &binding, req_id))
+            {
+                return superseded();
+            }
+            return HttpResponse::json(
+                409,
+                json!({"error": "No active ACP turn", "code": "no_active_turn"}),
+            );
+        }
+    }
     let Some(attempt) = with_owned_live_driver(state, id, &driver, |owned_record, active, _| {
         if *active != binding || owned_record.acp_generation != Some(binding.generation) {
             return None;
@@ -425,13 +482,17 @@ pub(super) fn interrupt(
         {
             return Some(InterruptAttempt::NoActiveTurn);
         }
-        let interrupt_guard = match state.begin_acp_interrupt(id, &driver) {
-            crate::acp_sessions::BeginAcpInterrupt::Acquired(guard) => guard,
-            crate::acp_sessions::BeginAcpInterrupt::AlreadyInProgress => {
-                return Some(InterruptAttempt::AlreadyInProgress);
-            }
-            crate::acp_sessions::BeginAcpInterrupt::Unavailable => return None,
-        };
+        let interrupt_guard =
+            match state.begin_acp_interrupt(id, &driver, interrupt_admission_epoch) {
+                crate::acp_sessions::BeginAcpInterrupt::Acquired(guard) => guard,
+                crate::acp_sessions::BeginAcpInterrupt::AlreadyInProgress => {
+                    return Some(InterruptAttempt::AlreadyInProgress);
+                }
+                crate::acp_sessions::BeginAcpInterrupt::Superseded => {
+                    return Some(InterruptAttempt::Superseded);
+                }
+                crate::acp_sessions::BeginAcpInterrupt::Unavailable => return None,
+            };
         if let Some(req_id) = target.request_id()
             && !state.acp_sending_head_matches(id, &binding, req_id)
         {
@@ -456,6 +517,9 @@ pub(super) fn interrupt(
         }
         InterruptAttempt::AlreadyInProgress => {
             return already_in_progress();
+        }
+        InterruptAttempt::Superseded => {
+            return superseded();
         }
     };
     match outcome {
@@ -9326,9 +9390,10 @@ mod tests {
         assert_eq!(body["session_id"], id);
         assert_eq!(body["interrupted"], true);
         assert_eq!(body["method"], "acp");
-        assert!(
-            body["turn_id"].is_null(),
-            "pre-TTFT interrupt must return turn_id: null (never invent a vendor turn_id): {body:?}"
+        assert_eq!(
+            body.get("turn_id"),
+            Some(&Value::Null),
+            "pre-TTFT interrupt must return explicit turn_id: null (never invent a vendor turn_id): {body:?}"
         );
         assert_eq!(
             driver
@@ -9343,9 +9408,10 @@ mod tests {
             .collect();
         assert_eq!(interrupted_frames.len(), 1, "{interrupted_frames:?}");
         assert_eq!(interrupted_frames[0].data["interrupted"], true);
-        assert!(
-            interrupted_frames[0].data["turn_id"].is_null(),
-            "WS session.interrupted must carry turn_id: null for pre-TTFT cancel: {:?}",
+        assert_eq!(
+            interrupted_frames[0].data.get("turn_id"),
+            Some(&Value::Null),
+            "WS session.interrupted must carry explicit turn_id: null for pre-TTFT cancel: {:?}",
             interrupted_frames[0].data
         );
     }
@@ -9546,6 +9612,107 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn jarvis_782_overlapping_stop_cannot_cancel_successor() {
+        use fl_core::vendor_adapter::ActiveInterruptTarget;
+        let (home, state, factory) = interactive_fixture(false, false);
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, factory.vendor_id()).status,
+            200 | 201
+        ));
+        let id = format!("{}:acp-test", factory.vendor_id());
+        let driver = factory.latest_driver();
+        let binding = driver.binding();
+        let path = format!("{SESSIONS}/{id}/interrupt");
+        let admit = |text: &str| {
+            state
+                .enqueue_acp_prompt(
+                    &id,
+                    &binding,
+                    test_acp_prompt_input(factory.vendor_id(), text),
+                    None,
+                )
+                .ok()
+                .flatten()
+                .unwrap()
+                .0
+                .acp_request_id
+                .unwrap()
+        };
+        let a = admit("first");
+        let b = admit("second");
+        assert_ne!(a, b);
+        {
+            let mut queues = state.prompt_queues.lock().unwrap();
+            queues.queues.get_mut(&id).unwrap()[0].delivery_state = QueuedDeliveryState::Sending;
+        }
+        *driver.active_interrupt_target_override.lock().unwrap() =
+            Some(ActiveInterruptTarget::InFlightRequestId(a.clone()));
+        let mut ws = state.subscribe();
+        // Same pause as hub_interrupt_enforces_single_flight_exclusion_while_in_progress.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        driver.on_binding.arm(1, move || {
+            entered_tx.send(()).unwrap();
+            release_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+        });
+        let state2 = state.clone();
+        let path2 = path.clone();
+        let slow = std::thread::spawn(move || request(&state2, "POST", &path2, None));
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let first = check(request(&state, "POST", &path, None), 200);
+        assert_eq!(first["interrupted"], true);
+        assert_eq!(first.get("turn_id"), Some(&Value::Null));
+        assert_eq!(
+            *driver.last_interrupt_target.lock().unwrap(),
+            Some(ActiveInterruptTarget::InFlightRequestId(a))
+        );
+        // Model settle(A), then prepare(B) and successful write/flush(B), same binding.
+        {
+            let mut queues = state.prompt_queues.lock().unwrap();
+            let items = queues.queues.get_mut(&id).unwrap();
+            items.remove(0);
+            items[0].delivery_state = QueuedDeliveryState::Sending;
+        }
+        *driver.active_interrupt_target_override.lock().unwrap() =
+            Some(ActiveInterruptTarget::InFlightRequestId(b.clone()));
+        release_tx.send(()).unwrap();
+        let response = slow.join().unwrap();
+        assert_eq!(
+            driver
+                .interrupt_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "duplicate Stop received HTTP {} and hit {:?}, successor request={b}",
+            response.status,
+            driver.last_interrupt_target.lock().unwrap()
+        );
+        let rejected = check(response, 409);
+        assert_eq!(rejected["code"], "interrupt_rejected");
+
+        let interrupted_frames: Vec<_> = std::iter::from_fn(|| ws.try_recv().ok())
+            .filter(|f| f.channel == "sessions" && f.event == "session.interrupted")
+            .collect();
+        assert_eq!(
+            interrupted_frames.len(),
+            1,
+            "superseded overlapping Stop must emit ZERO second session.interrupted event: {interrupted_frames:?}"
+        );
+        assert_eq!(
+            interrupted_frames[0].data.get("turn_id"),
+            Some(&Value::Null)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn hub_interrupt_enforces_single_flight_exclusion_while_in_progress() {
         use fl_core::vendor_adapter::ActiveInterruptTarget;
 
@@ -9623,7 +9790,7 @@ mod tests {
         );
         assert!(
             matches!(
-                state.begin_acp_interrupt(&id, &dyn_driver),
+                state.begin_acp_interrupt(&id, &dyn_driver, 0),
                 crate::acp_sessions::BeginAcpInterrupt::AlreadyInProgress
             ),
             "atomic begin_acp_interrupt gate must also return AlreadyInProgress while active"
@@ -9666,7 +9833,7 @@ mod tests {
         release_tx.send(()).unwrap();
         let first_body = check(first_thread.join().unwrap(), 200);
         assert_eq!(first_body["interrupted"], true);
-        assert!(first_body["turn_id"].is_null());
+        assert_eq!(first_body.get("turn_id"), Some(&Value::Null));
         assert_eq!(
             driver
                 .interrupt_calls
@@ -9680,7 +9847,10 @@ mod tests {
             .filter(|f| f.channel == "sessions" && f.event == "session.interrupted")
             .collect();
         assert_eq!(interrupted_frames.len(), 1, "{interrupted_frames:?}");
-        assert!(interrupted_frames[0].data["turn_id"].is_null());
+        assert_eq!(
+            interrupted_frames[0].data.get("turn_id"),
+            Some(&Value::Null)
+        );
     }
 
     #[tokio::test]
@@ -9832,7 +10002,7 @@ mod tests {
             200,
         );
         assert_eq!(accepted["interrupted"], true);
-        assert!(accepted["turn_id"].is_null());
+        assert_eq!(accepted.get("turn_id"), Some(&Value::Null));
         {
             let store = state.open_store().unwrap();
             let saved = lifecycle::get_hosted_session_by_id(&*store, &id)

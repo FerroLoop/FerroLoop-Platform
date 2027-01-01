@@ -497,14 +497,8 @@ impl AcpSession {
                     PromptCompletion::Accepted { result, turn_id }
                         if result.stop_reason == AcpStopReason::Cancelled =>
                     {
-                        let accepted_turn_id = match target {
-                            ActiveInterruptTarget::VendorTurnId {
-                                turn_id: expected, ..
-                            } => turn_id.clone().or_else(|| Some(expected.clone())),
-                            ActiveInterruptTarget::InFlightRequestId(_) => turn_id.clone(),
-                        };
                         TurnDeliveryOutcome::Accepted {
-                            turn_id: accepted_turn_id,
+                            turn_id: turn_id.clone(),
                         }
                     }
                     PromptCompletion::Accepted { result, .. } => {

@@ -820,19 +820,21 @@ fn turn_interrupt_default_interrupt_target_delegates_valid_vendor_turn_and_rejec
         assert!(!*synthetic.interrupted.lock().unwrap());
     }
 
-    // Valid VendorTurnId with request_id delegates to `interrupt()`.
+    // Valid VendorTurnId with an explicit request_id pin MUST NOT silently discard the pin on
+    // legacy default implementations; it must reject without calling `interrupt()`.
     let pinned = ActiveInterruptTarget::VendorTurnId {
         turn_id: "turn".into(),
         request_id: Some("req-1".into()),
     };
-    assert_eq!(
-        control.interrupt_target(&target_binding, &pinned, Duration::from_secs(1)),
-        accepted()
+    assert!(
+        control
+            .interrupt_target(&target_binding, &pinned, Duration::from_secs(1))
+            .is_rejected()
     );
-    assert_eq!(*synthetic.interrupt_calls.lock().unwrap(), 1);
-    assert!(*synthetic.interrupted.lock().unwrap());
+    assert_eq!(*synthetic.interrupt_calls.lock().unwrap(), 0);
+    assert!(!*synthetic.interrupted.lock().unwrap());
 
-    // Valid VendorTurnId without request_id delegates to `interrupt()` as well.
+    // Valid VendorTurnId without request_id delegates to `interrupt()`.
     let synthetic_unpinned = Synthetic::default();
     let control_unpinned: &dyn TurnInterrupt = &synthetic_unpinned;
     let unpinned = ActiveInterruptTarget::VendorTurnId {
@@ -880,4 +882,20 @@ fn interactive_session_driver_default_active_interrupt_target_maps_active_turn_i
     );
     assert_eq!(driver.active_turn_id(), None);
     assert_eq!(driver.active_interrupt_target(), None);
+}
+
+#[test]
+fn jarvis_782_legacy_default_must_not_silently_discard_a_request_pin() {
+    let synthetic = Synthetic::default();
+    let target = ActiveInterruptTarget::VendorTurnId {
+        turn_id: "turn".into(),
+        request_id: Some("other-attempt".into()),
+    };
+    let got = synthetic.interrupt_target(&binding(), &target, Duration::from_secs(1));
+    assert_eq!(
+        *synthetic.interrupt_calls.lock().unwrap(),
+        0,
+        "pin ignored: {got:?}"
+    );
+    assert!(got.is_rejected());
 }

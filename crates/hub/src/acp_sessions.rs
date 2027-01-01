@@ -89,6 +89,7 @@ struct LiveDriver {
     evicted_resolved_through_epoch: u64,
     permission_state_epoch: u64,
     interrupt_in_progress: usize,
+    interrupt_admission_epoch: u64,
     interrupt_invalidated_through_epoch: u64,
     needs_permission_resync: bool,
     last_broadcast_usage: Option<InteractiveUsageSnapshot>,
@@ -112,6 +113,7 @@ impl LiveDriver {
             evicted_resolved_through_epoch: 0,
             permission_state_epoch: 0,
             interrupt_in_progress: 0,
+            interrupt_admission_epoch: 0,
             interrupt_invalidated_through_epoch: 0,
             needs_permission_resync: false,
             last_broadcast_usage: None,
@@ -198,9 +200,19 @@ pub(crate) enum EnsureAnnounced {
     DriverUnavailable,
 }
 
+pub(crate) enum AcpInterruptEntrySnapshot {
+    Ready {
+        driver: Arc<dyn InteractiveSessionDriver>,
+        interrupt_admission_epoch: u64,
+    },
+    AlreadyInProgress,
+    Unavailable,
+}
+
 pub(crate) enum BeginAcpInterrupt {
     Acquired(Box<AcpInterruptGuard>),
     AlreadyInProgress,
+    Superseded,
     Unavailable,
 }
 
@@ -1052,6 +1064,34 @@ impl HubState {
         false
     }
 
+    /// Short-locked snapshot of the live ACP driver entry and its monotonic
+    /// `interrupt_admission_epoch` taken BEFORE any driver trait calls.
+    ///
+    /// Performs ZERO driver calls while holding `acp_sessions.drivers`.
+    pub(crate) fn acp_interrupt_entry_snapshot(
+        &self,
+        session_id: &str,
+    ) -> AcpInterruptEntrySnapshot {
+        let drivers = self
+            .acp_sessions
+            .drivers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(entry) = drivers.get(session_id) else {
+            return AcpInterruptEntrySnapshot::Unavailable;
+        };
+        if entry.closing {
+            return AcpInterruptEntrySnapshot::Unavailable;
+        }
+        if entry.interrupt_in_progress > 0 {
+            return AcpInterruptEntrySnapshot::AlreadyInProgress;
+        }
+        AcpInterruptEntrySnapshot::Ready {
+            driver: Arc::clone(&entry.driver),
+            interrupt_admission_epoch: entry.interrupt_admission_epoch,
+        }
+    }
+
     /// Return whether an interrupt is currently in progress for the exact live, non-closing
     /// driver. Acquires `acp_sessions.drivers` only for the lookup (never across driver I/O).
     pub(crate) fn acp_interrupt_in_progress(
@@ -1071,13 +1111,36 @@ impl HubState {
             })
     }
 
+    /// Return whether the driver's monotonic `interrupt_admission_epoch` has advanced past
+    /// `expected_admission_epoch` (indicating an overlapping interrupt already entered the
+    /// critical section). Never performs driver I/O under the lock.
+    pub(crate) fn acp_interrupt_epoch_changed(
+        &self,
+        session_id: &str,
+        driver: &Arc<dyn InteractiveSessionDriver>,
+        expected_admission_epoch: u64,
+    ) -> bool {
+        self.acp_sessions
+            .drivers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(session_id)
+            .is_some_and(|entry| {
+                !entry.closing
+                    && Arc::ptr_eq(&entry.driver, driver)
+                    && entry.interrupt_admission_epoch != expected_admission_epoch
+            })
+    }
+
     /// Begin a single-flight interrupt boundary for the exact live, non-closing driver
     /// without holding `acp_sessions.drivers` across the blocking `driver.interrupt_target(...)`
-    /// call.
+    /// call. Fails closed with [`BeginAcpInterrupt::Superseded`] if another interrupt already
+    /// advanced `interrupt_admission_epoch` after this caller's initial entry snapshot.
     pub(crate) fn begin_acp_interrupt(
         &self,
         session_id: &str,
         driver: &Arc<dyn InteractiveSessionDriver>,
+        expected_admission_epoch: u64,
     ) -> BeginAcpInterrupt {
         let mut drivers = self
             .acp_sessions
@@ -1093,6 +1156,10 @@ impl HubState {
         if entry.interrupt_in_progress > 0 {
             return BeginAcpInterrupt::AlreadyInProgress;
         }
+        if entry.interrupt_admission_epoch != expected_admission_epoch {
+            return BeginAcpInterrupt::Superseded;
+        }
+        entry.interrupt_admission_epoch = entry.interrupt_admission_epoch.wrapping_add(1);
         entry.interrupt_in_progress += 1;
         BeginAcpInterrupt::Acquired(Box::new(AcpInterruptGuard {
             state: self.clone(),

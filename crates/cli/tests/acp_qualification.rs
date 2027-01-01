@@ -402,8 +402,16 @@ def main():
                     prompt_rpc_id = pending_perm["prompt_rpc_id"]
                     turn_num = pending_perm["turn_num"]
                     marker_path = pending_perm.get("marker_path")
-                    pending_perm = None
+                    cancel_received = pending_perm.get("cancel_received", False)
                     if outcome.get("outcome") == "cancelled":
+                        if not cancel_received:
+                            mutate_state(
+                                lambda st: st.setdefault("protocol_violations", []).append(
+                                    f"permission_cancelled_without_session_cancel:{resp_id}"
+                                )
+                            )
+                            continue
+                        pending_perm = None
                         finish_active_prompt_counter()
                         mutate_state(
                             lambda st: st.setdefault("turn_stop_reasons", []).append(
@@ -412,6 +420,7 @@ def main():
                         )
                         send_result(prompt_rpc_id, {"stopReason": "cancelled"})
                     else:
+                        pending_perm = None
                         if option_id in ("opt-allow-once", "opt-allow-always") and marker_path:
                             with open(marker_path, "w", encoding="utf-8") as mfh:
                                 mfh.write(f"approved:{resp_id}\n")
@@ -4616,9 +4625,10 @@ fn acp_pre_ttft_interrupt_cancels_before_first_chunk_and_drains_successor_once()
     assert_eq!(interrupted["session_id"], hosted_id);
     assert_eq!(interrupted["interrupted"], true);
     assert_eq!(interrupted["method"], "acp");
-    assert!(
-        interrupted["turn_id"].is_null(),
-        "pre-TTFT interrupt must not invent a turn_id: {interrupted:?}"
+    assert_eq!(
+        interrupted.get("turn_id"),
+        Some(&Value::Null),
+        "pre-TTFT interrupt must explicitly carry turn_id: null: {interrupted:?}"
     );
 
     drain_ws_events(&mut ws_rx, &mut ws_events);
@@ -4637,9 +4647,10 @@ fn acp_pre_ttft_interrupt_cancels_before_first_chunk_and_drains_successor_once()
     );
     assert_eq!(interrupted_ws[0].data["interrupted"], true);
     assert_eq!(interrupted_ws[0].data["method"], "acp");
-    assert!(
-        interrupted_ws[0].data["turn_id"].is_null(),
-        "WS session.interrupted must carry turn_id: null (never invent turn_id): {:?}",
+    assert_eq!(
+        interrupted_ws[0].data.get("turn_id"),
+        Some(&Value::Null),
+        "WS session.interrupted must explicitly carry turn_id: null (never invent turn_id): {:?}",
         interrupted_ws[0].data
     );
 
@@ -4781,9 +4792,10 @@ fn acp_tool_first_pending_permission_interrupt_and_busy_teardown_recovery() {
     assert_eq!(int_a["session_id"], hosted_id);
     assert_eq!(int_a["interrupted"], true);
     assert_eq!(int_a["method"], "acp");
-    assert!(
-        int_a["turn_id"].is_null(),
-        "Part A tool-first interrupt must return turn_id: null: {int_a:?}"
+    assert_eq!(
+        int_a.get("turn_id"),
+        Some(&Value::Null),
+        "Part A tool-first interrupt must explicitly carry turn_id: null: {int_a:?}"
     );
 
     wait_until(
@@ -4835,7 +4847,7 @@ fn acp_tool_first_pending_permission_interrupt_and_busy_teardown_recovery() {
         })
         .collect();
     assert_eq!(int_a_ws.len(), 1, "{int_a_ws:?}");
-    assert!(int_a_ws[0].data["turn_id"].is_null());
+    assert_eq!(int_a_ws[0].data.get("turn_id"), Some(&Value::Null));
 
     let resolved_tf_1: Vec<_> = ws_events
         .iter()
@@ -4929,9 +4941,10 @@ fn acp_tool_first_pending_permission_interrupt_and_busy_teardown_recovery() {
     assert_eq!(int_b["session_id"], hosted_id);
     assert_eq!(int_b["interrupted"], true);
     assert_eq!(int_b["method"], "acp");
-    assert!(
-        int_b["turn_id"].is_null(),
-        "Part B tool-first interrupt must return turn_id: null: {int_b:?}"
+    assert_eq!(
+        int_b.get("turn_id"),
+        Some(&Value::Null),
+        "Part B tool-first interrupt must explicitly carry turn_id: null: {int_b:?}"
     );
 
     wait_until(
@@ -4978,7 +4991,11 @@ fn acp_tool_first_pending_permission_interrupt_and_busy_teardown_recovery() {
         })
         .collect();
     assert_eq!(int_all_ws.len(), 2, "{int_all_ws:?}");
-    assert!(int_all_ws.iter().all(|f| f.data["turn_id"].is_null()));
+    assert!(
+        int_all_ws
+            .iter()
+            .all(|f| f.data.get("turn_id") == Some(&Value::Null))
+    );
 
     let resolved_tf_3: Vec<_> = ws_events
         .iter()
@@ -5003,6 +5020,13 @@ fn acp_tool_first_pending_permission_interrupt_and_busy_teardown_recovery() {
     let mock_before_teardown = fx.mock_state();
     assert_eq!(mock_before_teardown["cancel_count"], 2);
     assert_eq!(mock_before_teardown["prompt_count"], 3);
+    assert!(
+        mock_before_teardown
+            .get("protocol_violations")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty),
+        "unexpected mock protocol violations: {mock_before_teardown:?}"
+    );
     let perm_resps_b = mock_before_teardown["permission_responses"]
         .as_array()
         .unwrap();

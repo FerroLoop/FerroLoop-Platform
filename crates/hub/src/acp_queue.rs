@@ -431,6 +431,32 @@ impl HubState {
         }
     }
 
+    /// Short-locked snapshot of the current conversation's actual first queue item
+    /// `(generation, acp_request_id)` ONLY when the queue is available and that head is
+    /// non-retired, has a valid `acp_binding`, and is currently `Sending`.
+    /// Never holds `prompt_queues` across blocking driver I/O.
+    pub(crate) fn acp_current_sending_head_request_id(
+        &self,
+        session_id: &str,
+        native_session_id: &str,
+    ) -> Option<(u64, String)> {
+        let queues = self.prompt_queues.lock().ok()?;
+        if !queues.queue_available() {
+            return None;
+        }
+        let head = queues
+            .queues
+            .get(session_id)?
+            .iter()
+            .find(|item| item.acp_same_conversation(session_id, native_session_id))?;
+        if head.retired_acp || head.delivery_state != QueuedDeliveryState::Sending {
+            return None;
+        }
+        let pin = head.acp_binding.as_ref().filter(|pin| pin.is_valid())?;
+        let req_id = head.acp_request_id.as_ref()?;
+        Some((pin.generation, req_id.clone()))
+    }
+
     /// Short-locked check that the current conversation's active queue head is currently
     /// `Sending` for the exact `binding` and `expected_request_id`.
     /// Never hold `prompt_queues` across blocking driver I/O.
