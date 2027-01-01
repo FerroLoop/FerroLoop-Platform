@@ -194,13 +194,21 @@ impl Sampler {
         }
         let local_node = crate::node_id_from_hostname(&crate::local_hostname());
         let records: Vec<_> = match state.try_open_lifecycle_store() {
-            Ok(store) => match super::list_hosted_sessions(&*store) {
-                Ok(records) => records
+            Ok(store) => {
+                let Ok(blocked) = super::unknown_protocol_personas(&*store) else {
+                    return;
+                };
+                let Ok(records) = super::list_hosted_sessions(&*store) else {
+                    return;
+                };
+                records
                     .into_iter()
-                    .filter(|record| candidate(record, &local_node))
-                    .collect(),
-                Err(_) => return,
-            },
+                    .filter(|record| {
+                        candidate(record, &local_node)
+                            && !blocked.contains(&record.persona.trim().to_ascii_lowercase())
+                    })
+                    .collect()
+            }
             Err(_) => return,
         };
         // Store contention can defer this pass without consuming the IPC sampling interval.
@@ -243,6 +251,11 @@ impl Sampler {
             }
             super::with_background_lifecycle_fence(env, record, ACTOR, |env| {
                 let store = state.try_open_lifecycle_store()?;
+                super::ensure_known_hosted_protocol(
+                    &*store,
+                    &[&record.session_id],
+                    &record.persona,
+                )?;
                 let Some(mut fresh) =
                     super::reload_background_session(&*store, env, &record.session_id)?
                 else {
@@ -488,6 +501,42 @@ mod tests {
             "created_at_ms": 1000, "updated_at_ms": 1000,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn round_one_protocol_reserved_blocker_targets_do_not_open_host_endpoint() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state = crate::HubState::new(crate::HubServerConfig {
+            store_path: dir.path().join("fixture.fls"),
+            home_override: Some(dir.path().into()),
+            repo_root: dir.path().into(),
+            ..Default::default()
+        });
+        let mut record = record(0);
+        record.tmux_target = Some("Seat-00:codex".into());
+        {
+            let store = state.open_store().unwrap();
+            super::super::persist_hosted_session(&*store, &record, "fixture").unwrap();
+        }
+        let mut env = crate::api::lifecycle_env(&state);
+        env.spawn_runtime = true;
+        let opened = std::cell::Cell::new(false);
+        Sampler::default().reconcile(&state, &env, || {
+            opened.set(true);
+            None
+        });
+        assert!(opened.get(), "healthy control must reach Host selection");
+        {
+            let store = state.open_store().unwrap();
+            super::super::save_unknown_protocol_test_row(
+                &*store,
+                "hosted-session-muse-seat-00",
+                serde_json::json!({"persona":"Seat-00", "status":"stopped"}),
+            );
+        }
+        Sampler::default().reconcile(&state, &env, || {
+            panic!("reserved session opened Host endpoint")
+        });
     }
 
     pub(super) fn summary(record: &HostedSessionRecord) -> SessionSummary {

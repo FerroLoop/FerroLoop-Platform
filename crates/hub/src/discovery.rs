@@ -935,12 +935,12 @@ pub(crate) fn snapshot_discovery_names_with_records(
     hosted: &[crate::lifecycle::HostedSessionRecord],
 ) -> DiscoveryStoreSnapshot {
     let (registered_names, retired_names) = snapshot_agent_name_sets(store);
+    let unknown_protocol_personas =
+        crate::lifecycle::unknown_protocol_personas(store).unwrap_or_default();
     DiscoveryStoreSnapshot {
         registered_names,
         retired_names,
         attempts: Vec::new(),
-        unknown_protocol_personas: crate::lifecycle::unknown_protocol_personas(store)
-            .unwrap_or_default(),
         decommissioned_session_ids: hosted
             .iter()
             .flat_map(crate::lifecycle::record_native_ids)
@@ -950,9 +950,12 @@ pub(crate) fn snapshot_discovery_names_with_records(
             .filter(|record| {
                 record.session_protocol == fl_core::SessionProtocolKind::AcpV1Stdio
                     && crate::lifecycle::is_live_hosted(record)
+                    && !unknown_protocol_personas
+                        .contains(&record.persona.trim().to_ascii_lowercase())
             })
             .cloned()
             .collect(),
+        unknown_protocol_personas,
         retired_acp_ids: hosted
             .iter()
             .filter(|record| crate::lifecycle::is_retired_acp(record))
@@ -1358,9 +1361,9 @@ pub(crate) fn lookup_one_saved_persona_route(
     persona: &str,
 ) -> Option<(DiscoveredSessionSummary, RouteTable)> {
     let primary = files.primary();
-    let routes = match RouteTable::read_writer_file(&primary).ok()? {
+    let routes = match RouteTable::read_dispatch_file(&primary).ok()? {
         Some(table) => table,
-        None => RouteTable::read_writer_file(&files.durable_fallback(&primary)?).ok()??,
+        None => RouteTable::read_dispatch_file(&files.durable_fallback(&primary)?).ok()??,
     };
     let session =
         discover_sessions_from_routes(snap, files.home_override, false, &routes, Some(persona))
@@ -10604,6 +10607,67 @@ not json
             let session = muse_session_with_transcript(lines.as_deref());
             assert_eq!(session.model.as_deref(), Some("muse-wonder-full-1.0"));
         }
+    }
+
+    #[test]
+    fn round_one_protocol_saved_route_lookup_keeps_healthy_sibling() {
+        let home = TempDir::new().unwrap();
+        let files = RouteFiles::for_home(Some(home.path()));
+        let primary = files.primary();
+        let mut routes = RouteTable::default();
+        for name in ["ada", "bea"] {
+            routes.upsert_explicit(
+                name,
+                VendorRoute::codex(format!("fixture-thread-{name}"), None),
+                stamp::now(),
+            );
+        }
+        routes.save(Some(&primary)).unwrap();
+        let mut value = serde_json::to_value(routes).unwrap();
+        value["entries"]["ada"]["route"]["session_protocol"] = serde_json::json!("future_v2");
+        let bytes = serde_json::to_vec(&value).unwrap();
+        fs::write(&primary, &bytes).unwrap();
+
+        let snap = DiscoveryStoreSnapshot::default();
+        assert!(lookup_one_saved_persona_route(&snap, files, "ada").is_none());
+        let (session, table) = lookup_one_saved_persona_route(&snap, files, "bea").unwrap();
+        assert_eq!(session.persona.as_deref(), Some("bea"));
+        assert!(table.is_protocol_blocked("ada"));
+        assert_eq!(fs::read(&primary).unwrap(), bytes);
+    }
+
+    #[test]
+    fn round_one_protocol_discovery_filters_acp_aliases_for_reserved_personas() {
+        let home = TempDir::new().unwrap();
+        let store = fl_store::open_store(&home.path().join("fixture.fls")).unwrap();
+        crate::lifecycle::save_unknown_protocol_test_row(
+            &store,
+            "hosted-session-codex-ada",
+            serde_json::json!({"session_id":"codex:ada", "status":"stopped"}),
+        );
+        let records: Vec<crate::lifecycle::HostedSessionRecord> = ["ada", "bea"]
+            .into_iter()
+            .map(|persona| {
+                serde_json::from_value(serde_json::json!({
+                    "session_id":format!("antigravity:{persona}"), "persona":persona,
+                    "vendor":"antigravity", "project":"test-project", "role":"assistant",
+                    "node_id":"fixture", "hosted":true, "status":"running",
+                    "restart_policy":"never", "restart_count":0, "created_at_ms":1,
+                    "updated_at_ms":1, "hydration_dispatched":false,
+                    "session_protocol":"acp_v1_stdio",
+                }))
+                .unwrap()
+            })
+            .collect();
+        let snapshot = snapshot_discovery_names_with_records(&store, &records);
+        assert_eq!(
+            snapshot
+                .acp_records
+                .iter()
+                .map(|record| record.persona.as_str())
+                .collect::<Vec<_>>(),
+            ["bea"]
+        );
     }
 
     #[test]

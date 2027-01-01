@@ -40,6 +40,12 @@ pub(crate) fn init_error_response(e: &InitError) -> HttpResponse {
         InitError::Topology(error) => return crate::director_api::edit_error(error),
         InitError::Invalid(_) => 400,
         InitError::Conflict(_) => 409,
+        InitError::ProtocolConflict { code, detail } => {
+            return HttpResponse::json(
+                409,
+                json!({"error": detail, "code": code, "detail": detail}),
+            );
+        }
         InitError::NotFound(_) => 404,
         InitError::Failed(_) | InitError::ConfigInvalid(_) => 500,
     };

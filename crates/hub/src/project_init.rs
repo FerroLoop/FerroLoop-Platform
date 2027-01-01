@@ -107,6 +107,9 @@ pub enum InitError {
     /// tracker, another store. Nothing was changed for it.
     #[error("{0}")]
     Conflict(String),
+    /// A hosted-session protocol prevents changing affected project membership.
+    #[error("{detail}")]
+    ProtocolConflict { code: &'static str, detail: String },
     /// The request names a project that does not exist.
     #[error("{0}")]
     NotFound(String),

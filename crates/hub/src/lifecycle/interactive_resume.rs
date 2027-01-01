@@ -95,13 +95,12 @@ pub(super) fn saved_identity(
     let mut selected = record.vendor_session_id.clone();
     let mut registered = false;
     for path in paths {
-        match path.symlink_metadata() {
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(route_file_error("read", &path, error)),
-        }
-        let routes =
-            RouteTable::load_for_write(Some(&path)).map_err(|_| hold("unreadable saved route"))?;
+        let Some(routes) =
+            RouteTable::read_dispatch_file(&path).map_err(|_| hold("unreadable saved route"))?
+        else {
+            continue;
+        };
+        session_protocol_compat::ensure_known_saved_route_protocol(&routes, &record.persona)?;
         let Some(entry) = routes.get(&record.persona) else {
             continue;
         };

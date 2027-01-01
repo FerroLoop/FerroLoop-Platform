@@ -68,6 +68,8 @@ mod native_teardown;
 mod session_protocol_compat;
 use native_teardown::NativeTeardown;
 pub(crate) use native_teardown::ensure_teardown_selection;
+#[cfg(test)]
+pub(crate) use session_protocol_compat::save_unknown_protocol_test_row;
 pub(crate) use session_protocol_compat::{
     ensure_known_hosted_protocol, ensure_known_hosted_selector, unknown_protocol_personas,
 };
@@ -6080,6 +6082,7 @@ pub fn fence_hydration_register<S: StateStore>(
         return Ok(());
     }
     let persona_lower = persona.trim().to_ascii_lowercase();
+    ensure_known_hosted_protocol(store, &[], &persona_lower).map_err(|error| error.to_string())?;
     if external_rebind::handback_for_persona(store, &persona_lower)
         .map_err(|error| error.to_string())?
         .is_some_and(|handback| handback.fences_generation(g_caller))
@@ -6228,14 +6231,18 @@ fn record_hydration_ack_inner<S: StateStore>(
         return Ok(false);
     }
     let persona_lower = persona.trim().to_ascii_lowercase();
-    if let Some(hid) = hosted_id.map(str::trim).filter(|s| !s.is_empty()) {
-        let Ok((_vendor, hid_persona)) = fl_wire::identity::parse_hosted_identity(hid) else {
+    let hosted_id = if let Some(hid) = hosted_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let Ok((vendor, hid_persona)) = fl_wire::identity::parse_hosted_identity(hid) else {
             return Ok(false);
         };
         if !hid_persona.eq_ignore_ascii_case(&persona_lower) {
             return Ok(false);
         }
-    }
+        Some(format!("{vendor}:{hid_persona}"))
+    } else {
+        None
+    };
+    ensure_known_hosted_protocol(store, &[hosted_id.as_deref().unwrap_or("")], &persona_lower)?;
     let slug = hydration_ack_slug(g_caller);
     let mut receipt_already_existed = false;
     if let Some(existing) =
@@ -6252,10 +6259,8 @@ fn record_hydration_ack_inner<S: StateStore>(
         }
         receipt_already_existed = true;
     }
-    let session_id = if let Some(hid) = hosted_id.map(str::trim).filter(|s| !s.is_empty()) {
-        fl_wire::identity::parse_hosted_identity(hid)
-            .map(|(v, p)| format!("{v}:{p}"))
-            .unwrap_or_else(|_| hid.to_ascii_lowercase())
+    let session_id = if let Some(id) = hosted_id {
+        id
     } else {
         list_hosted_sessions(store)?
             .into_iter()
@@ -6602,6 +6607,23 @@ pub fn find_hosted_session<S: StateStore>(
     Ok(exact.or_else(by_persona).cloned())
 }
 
+fn find_mutable_native_hosted_session<S: StateStore>(
+    store: &S,
+    keys: &[&str],
+) -> Result<Option<HostedSessionRecord>, LifecycleError> {
+    for key in keys {
+        ensure_known_hosted_selector(store, key)?;
+    }
+    let Some(record) = find_hosted_session(store, keys)? else {
+        return Ok(None);
+    };
+    ensure_known_hosted_protocol(store, &[&record.session_id], &record.persona)?;
+    if record.session_protocol != SessionProtocolKind::Native {
+        return Err(acp_native_lifecycle_refusal());
+    }
+    Ok(Some(record))
+}
+
 /// Record `model` on the hosted-session record that `keys` name (same lookup as
 /// [`find_hosted_session`]), so the record and a later restart agree with an operator's model
 /// switch. Returns the updated record, or `None` when no record matches.
@@ -6612,12 +6634,9 @@ pub fn set_hosted_session_model<S: StateStore>(
     thinking_level: Option<&str>,
     by: &str,
 ) -> Result<Option<HostedSessionRecord>, LifecycleError> {
-    let Some(mut record) = find_hosted_session(store, keys)? else {
+    let Some(mut record) = find_mutable_native_hosted_session(store, keys)? else {
         return Ok(None);
     };
-    if record.session_protocol != SessionProtocolKind::Native {
-        return Err(acp_native_lifecycle_refusal());
-    }
     record.model = Some(model.to_string());
     // The API always sends the full model/level pair, so `None` means "no level": a stale one
     // (Claude `--effort high`, then a switch to `sonnet`) must not be relaunched on restart.
@@ -6636,12 +6655,9 @@ pub fn set_hosted_session_context_window<S: StateStore>(
     context_window: Option<u64>,
     by: &str,
 ) -> Result<Option<HostedSessionRecord>, LifecycleError> {
-    let Some(mut record) = find_hosted_session(store, keys)? else {
+    let Some(mut record) = find_mutable_native_hosted_session(store, keys)? else {
         return Ok(None);
     };
-    if record.session_protocol != SessionProtocolKind::Native {
-        return Err(acp_native_lifecycle_refusal());
-    }
     record.context_window = context_window;
     record.updated_at_ms = now_ms();
     persist_hosted_session(store, &record, by)?;
@@ -6656,12 +6672,9 @@ pub fn set_hosted_session_posture<S: StateStore>(
     posture: fl_core::permissions::Posture,
     by: &str,
 ) -> Result<Option<HostedSessionRecord>, LifecycleError> {
-    let Some(mut record) = find_hosted_session(store, keys)? else {
+    let Some(mut record) = find_mutable_native_hosted_session(store, keys)? else {
         return Ok(None);
     };
-    if record.session_protocol != SessionProtocolKind::Native {
-        return Err(acp_native_lifecycle_refusal());
-    }
     record.set_posture(posture);
     record.updated_at_ms = now_ms();
     persist_hosted_session(store, &record, by)?;
@@ -8022,8 +8035,7 @@ pub(crate) fn dispatch_with_route_scan<T>(
     .unwrap_or_else(|error| match error {})
 }
 
-/// Check admission before inspecting the selected saved route or scanning the host.
-/// The caller still validates any route again at the point of delivery.
+/// Check admission before inspecting the saved route, scanning the host, and each delivery.
 pub(crate) fn dispatch_with_route_scan_checked<T, E>(
     files: RouteFiles<'_>,
     query: RouteQuery<'_>,
@@ -8032,24 +8044,30 @@ pub(crate) fn dispatch_with_route_scan_checked<T, E>(
     mut send: impl FnMut(&VendorRoute) -> Result<T, PushError>,
 ) -> Result<Option<Result<T, PushError>>, E> {
     let saved = lookup_saved_route_checked(files, query, |route| preflight(Some(route)))?;
-    let mut rescan = |saved: Option<&VendorRoute>| -> Result<_, E> {
-        preflight(saved)?;
-        Ok(scan.rescan(files, query))
-    };
+    let rescan = || scan.rescan(files, query);
     let (route, from_saved) = match saved {
         Some(saved) if undeliverable(&saved).is_some() => {
-            (rescan(Some(&saved))?.unwrap_or(saved), false)
+            preflight(Some(&saved))?;
+            (rescan().unwrap_or(saved), false)
         }
         Some(saved) => (saved, true),
-        None => match rescan(None)? {
-            Some(scanned) => (scanned, false),
-            None => return Ok(None),
-        },
+        None => {
+            preflight(None)?;
+            match rescan() {
+                Some(scanned) => (scanned, false),
+                None => return Ok(None),
+            }
+        }
     };
+    preflight(Some(&route))?;
     Ok(Some(match send(&route) {
         Err(PushError::NotConnected(refused)) if from_saved => {
-            match rescan(Some(&route))?.filter(|fresh| *fresh != route) {
-                Some(fresh) => send(&fresh),
+            preflight(Some(&route))?;
+            match rescan().filter(|fresh| *fresh != route) {
+                Some(fresh) => {
+                    preflight(Some(&fresh))?;
+                    send(&fresh)
+                }
                 None => Err(PushError::NotConnected(refused)),
             }
         }
@@ -8292,12 +8310,12 @@ fn route_file_error(action: &str, path: &Path, error: std::io::Error) -> Lifecyc
     ))
 }
 
-/// Validate every file and capture ownership before publishing any route removals.
-fn edit_saved_routes<T>(
+/// Hold all relevant sidecars in path order, including the legacy file.
+fn with_locked_saved_route_paths<T>(
     route_files: RouteFiles<'_>,
-    edit: impl FnOnce(&mut [LockedRouteFile]) -> Result<T, LifecycleError>,
+    run: impl FnOnce(&[PathBuf]) -> Result<T, LifecycleError>,
 ) -> Result<T, LifecycleError> {
-    let (result, changed) = crate::discovery::with_route_file_lock(|| {
+    crate::discovery::with_route_file_lock(|| {
         let mut seen = BTreeSet::new();
         let paths: Vec<_> = route_files
             .cleanup_paths()
@@ -8312,43 +8330,59 @@ fn edit_saved_routes<T>(
                     .map_err(|err| route_file_error("lock", path, err))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let mut files = Vec::new();
-        for path in paths {
-            let table = match std::fs::symlink_metadata(&path) {
-                Ok(_) => RouteTable::load_for_write(Some(&path))
-                    .map_err(|err| route_file_error("read", &path, err))?,
-                // The paths are checked individually. The legacy file has its own lock
-                // and must not be loaded or rewritten as a missing primary.
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => RouteTable::default(),
-                Err(err) => return Err(route_file_error("read", &path, err)),
-            };
-            files.push(LockedRouteFile {
-                path,
-                table,
-                changed: false,
-            });
-        }
-        let originals: Vec<_> = files.iter().map(|file| file.table.clone()).collect();
-        let result = edit(&mut files)?;
-        let mut published: Vec<(&Path, RouteTable)> = Vec::new();
-        for (file, original) in files.iter().zip(originals).filter(|(file, _)| file.changed) {
-            if let Err(mut error) = file.save() {
-                // Teardown still needs the original route IDs on retry. Keep all
-                // registration locks held while restoring the snapshots we published.
-                for (path, original) in published.into_iter().rev() {
-                    if let Err(restore) = original.save(Some(path)) {
-                        error = std::io::Error::other(format!(
-                            "{error}; could not restore snapshot at {}: {restore}",
-                            path.display()
-                        ));
-                    }
+        run(&paths)
+    })
+}
+
+/// Validate every file before publishing any route changes.
+fn edit_locked_saved_routes<T>(
+    paths: &[PathBuf],
+    edit: impl FnOnce(&mut [LockedRouteFile]) -> Result<T, LifecycleError>,
+) -> Result<(T, bool), LifecycleError> {
+    let mut files = Vec::new();
+    for path in paths {
+        let table = match std::fs::symlink_metadata(path) {
+            Ok(_) => RouteTable::load_for_write(Some(path))
+                .map_err(|err| route_file_error("read", path, err))?,
+            // The paths are checked individually. The legacy file has its own lock
+            // and must not be loaded or rewritten as a missing primary.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => RouteTable::default(),
+            Err(err) => return Err(route_file_error("read", path, err)),
+        };
+        files.push(LockedRouteFile {
+            path: path.clone(),
+            table,
+            changed: false,
+        });
+    }
+    let originals: Vec<_> = files.iter().map(|file| file.table.clone()).collect();
+    let result = edit(&mut files)?;
+    let mut published: Vec<(&Path, RouteTable)> = Vec::new();
+    for (file, original) in files.iter().zip(originals).filter(|(file, _)| file.changed) {
+        if let Err(mut error) = file.save() {
+            // Teardown still needs the original route IDs on retry. Keep all
+            // registration locks held while restoring the snapshots we published.
+            for (path, original) in published.into_iter().rev() {
+                if let Err(restore) = original.save(Some(path)) {
+                    error = std::io::Error::other(format!(
+                        "{error}; could not restore snapshot at {}: {restore}",
+                        path.display()
+                    ));
                 }
-                return Err(route_file_error("save", &file.path, error));
             }
-            published.push((&file.path, original));
+            return Err(route_file_error("save", &file.path, error));
         }
-        Ok::<_, LifecycleError>((result, !published.is_empty()))
-    })?;
+        published.push((&file.path, original));
+    }
+    Ok((result, !published.is_empty()))
+}
+
+fn edit_saved_routes<T>(
+    route_files: RouteFiles<'_>,
+    edit: impl FnOnce(&mut [LockedRouteFile]) -> Result<T, LifecycleError>,
+) -> Result<T, LifecycleError> {
+    let (result, changed) =
+        with_locked_saved_route_paths(route_files, |paths| edit_locked_saved_routes(paths, edit))?;
     if changed {
         refresh_saved_routes_in_daemon(route_files);
     }
