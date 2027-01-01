@@ -40,7 +40,6 @@ pub(crate) struct AcpSessions {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // Variants consumed by Task 3 ACP permission-fence wiring.
 pub(crate) enum AcpFenceMutationError {
     DriverUnavailable,
     BindingMismatch,
@@ -705,7 +704,6 @@ impl HubState {
 
     /// Fast mirror check for whether the exact live `binding` has any uncertain ACP permission
     /// fences latched.
-    #[allow(dead_code)] // Consumed by Task 3 ACP queue claim & pre-dispatch fencing.
     pub(crate) fn has_acp_uncertain_permission_fence(
         &self,
         session_id: &str,
@@ -726,7 +724,6 @@ impl HubState {
     }
 
     /// Snapshot all uncertain ACP permission fences mirrored for the exact live `binding`.
-    #[allow(dead_code)] // Consumed by Task 3 ACP queue/sessions projections.
     pub(crate) fn acp_uncertain_permission_fences_for_binding(
         &self,
         session_id: &str,
@@ -826,7 +823,7 @@ impl HubState {
     /// Durably latch a write-ahead uncertain ACP permission fence for an exact `(session, turn,
     /// permission, attempt)` key before writing to the vendor transport, synchronizing the live
     /// driver mirror only after durable persistence succeeds.
-    #[allow(dead_code, clippy::too_many_arguments)] // Consumed by Task 3 permission respond wiring.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn latch_acp_uncertain_permission_fence(
         &self,
         authority: &fl_store::registry_authority::RegistryAuthorityGuard,
@@ -874,7 +871,6 @@ impl HubState {
 
     /// Clear ONLY the exact matching `fence_key` entry from the durable record and mirror.
     /// Fails closed if persistence fails (neither store nor mirror clears the fence).
-    #[allow(dead_code)] // Consumed by Task 3 permission respond wiring.
     pub(crate) fn clear_acp_uncertain_permission_fence(
         &self,
         authority: &fl_store::registry_authority::RegistryAuthorityGuard,
@@ -902,7 +898,6 @@ impl HubState {
 
     /// Best-effort refinement of the sanitized `detail` text on an already-latched fence key
     /// while preserving the fence itself.
-    #[allow(dead_code)] // Consumed by Task 3 permission respond wiring.
     pub(crate) fn update_acp_uncertain_permission_fence_detail(
         &self,
         authority: &fl_store::registry_authority::RegistryAuthorityGuard,

@@ -76,6 +76,22 @@ pub(crate) fn active_driver(
         .filter(|driver| record_matches_driver(record, driver.as_ref()))
 }
 
+fn matching_uncertain_permission_fences(
+    state: &HubState,
+    record: &HostedSessionRecord,
+) -> Vec<lifecycle::AcpUncertainPermissionFence> {
+    if let Some(driver) = active_driver(state, record) {
+        return state
+            .acp_uncertain_permission_fences_for_binding(&record.session_id, &driver.binding());
+    }
+    record
+        .acp_uncertain_permission_fences
+        .iter()
+        .filter(|fence| fence.key.matches_record_session(record))
+        .cloned()
+        .collect()
+}
+
 pub(super) fn sessions_view(
     state: &HubState,
     discovery: Vec<DiscoveredSessionSummary>,
@@ -104,6 +120,9 @@ pub(super) fn sessions_view(
         item["acp_usage"] = Value::Null;
         item["pending_permissions_count"] = json!(0);
         item["acp_pending_permissions"] = json!([]);
+        item["uncertain_permission_fences_count"] = json!(0);
+        item["acp_uncertain_permission_fences"] = json!([]);
+        item["acp_permission_fenced"] = json!(false);
         sessions.push(item);
     }
     for record in records {
@@ -113,6 +132,28 @@ pub(super) fn sessions_view(
             |driver| state.sync_acp_driver_events(&record.session_id, driver),
         );
         let operation_support = live.as_ref().map(|driver| driver.operation_support());
+        let uncertain_permission_fences = matching_uncertain_permission_fences(state, record);
+        let queue = state.acp_queue_with_history(&record.session_id);
+        let mut current_items = queue.iter().filter(|item| {
+            !item.retired_acp
+                && record.acp_session_id.as_deref().is_some_and(|native_id| {
+                    item.acp_same_conversation(&record.session_id, native_id)
+                })
+        });
+        let in_flight_unconfirmed = current_items
+            .clone()
+            .any(|item| item.delivery_state == QueuedDeliveryState::Unconfirmed);
+        let is_sending =
+            current_items.any(|item| item.delivery_state == QueuedDeliveryState::Sending);
+        let is_busy = !uncertain_permission_fences.is_empty()
+            || in_flight_unconfirmed
+            || is_sending
+            || live.as_ref().is_none_or(|driver| {
+                !matches!(
+                    driver.observe(&driver.binding(), Duration::from_millis(250)),
+                    Ok(AdapterReadiness::ReadyIdle)
+                )
+            });
         sessions.push(json!({
             "id": record.session_id,
             "source": if live.is_some() { "route" } else { "hosted" },
@@ -131,8 +172,12 @@ pub(super) fn sessions_view(
             "acp_operation_support": operation_support,
             "acp_config": live.as_ref().map(|driver| driver.config()),
             "acp_usage": acp_usage,
+            "is_busy": is_busy,
             "pending_permissions_count": pending_permissions.len(),
             "acp_pending_permissions": pending_permissions,
+            "acp_permission_fenced": !uncertain_permission_fences.is_empty(),
+            "uncertain_permission_fences_count": uncertain_permission_fences.len(),
+            "acp_uncertain_permission_fences": uncertain_permission_fences,
         }));
     }
     sessions
@@ -178,6 +223,7 @@ pub(super) fn queue_view(state: &HubState, record: &HostedSessionRecord) -> Http
         .clone()
         .any(|item| item.delivery_state == QueuedDeliveryState::Unconfirmed);
     let is_sending = current_items.any(|item| item.delivery_state == QueuedDeliveryState::Sending);
+    let uncertain_permission_fences = matching_uncertain_permission_fences(state, record);
     let idle = active_driver(state, record).is_some_and(|driver| {
         matches!(
             driver.observe(&driver.binding(), Duration::from_millis(250)),
@@ -190,8 +236,10 @@ pub(super) fn queue_view(state: &HubState, record: &HostedSessionRecord) -> Http
             "session_id": id,
             "queue": queue,
             "queue_epoch": state.queue_epoch,
-            "is_busy": !idle || in_flight_unconfirmed || is_sending,
+            "is_busy": !idle || in_flight_unconfirmed || is_sending || !uncertain_permission_fences.is_empty(),
             "in_flight_unconfirmed": in_flight_unconfirmed,
+            "uncertain_permission_fences": uncertain_permission_fences,
+            "uncertain_permission_fences_count": uncertain_permission_fences.len(),
         }),
     )
 }
@@ -248,6 +296,9 @@ pub(super) fn cancel_pending_prompt(state: &HubState, id: &str, prompt_id: &str)
                     driver.observe(&driver.binding(), Duration::from_millis(250)),
                     Ok(AdapterReadiness::ReadyIdle)
                 )
+            })
+            || state.acp_driver(id).is_some_and(|driver| {
+                state.has_acp_uncertain_permission_fence(id, &driver.binding())
             });
         update["is_busy"] = json!(is_busy);
         update["in_flight_unconfirmed"] = json!(in_flight_unconfirmed);
@@ -1626,13 +1677,21 @@ mod tests {
         interrupt_gate: std::sync::Mutex<Option<SyncGate>>,
         respond_outcome_override:
             std::sync::Mutex<Option<fl_core::vendor_adapter::TurnDeliveryOutcome>>,
+        respond_disposition_override:
+            std::sync::Mutex<Option<fl_core::vendor_adapter::PermissionWriteDisposition>>,
         respond_gate: std::sync::Mutex<Option<SyncGate>>,
         respond_calls: std::sync::atomic::AtomicUsize,
         set_thought_error: std::sync::Mutex<Option<String>>,
         delivered_prompts: std::sync::Mutex<Vec<String>>,
+        deliver_outcome_override:
+            std::sync::Mutex<Option<fl_core::vendor_adapter::TurnDeliveryOutcome>>,
+        reconcile_outcome_override:
+            std::sync::Mutex<Option<fl_core::vendor_adapter::TurnDeliveryOutcome>>,
+        reconcile_calls: std::sync::atomic::AtomicUsize,
         close_calls: std::sync::atomic::AtomicUsize,
         observe_calls: std::sync::atomic::AtomicUsize,
         fenced_on_unknown_permission: std::sync::atomic::AtomicBool,
+        clear_pending_on_unknown: std::sync::atomic::AtomicBool,
     }
 
     impl InteractiveControlDriver {
@@ -1760,13 +1819,18 @@ mod tests {
                 interrupt_outcome_override: std::sync::Mutex::new(None),
                 interrupt_gate: std::sync::Mutex::new(None),
                 respond_outcome_override: std::sync::Mutex::new(None),
+                respond_disposition_override: std::sync::Mutex::new(None),
                 respond_gate: std::sync::Mutex::new(None),
                 respond_calls: std::sync::atomic::AtomicUsize::new(0),
                 set_thought_error: std::sync::Mutex::new(None),
                 delivered_prompts: std::sync::Mutex::new(Vec::new()),
+                deliver_outcome_override: std::sync::Mutex::new(None),
+                reconcile_outcome_override: std::sync::Mutex::new(None),
+                reconcile_calls: std::sync::atomic::AtomicUsize::new(0),
                 close_calls: std::sync::atomic::AtomicUsize::new(0),
                 observe_calls: std::sync::atomic::AtomicUsize::new(0),
                 fenced_on_unknown_permission: std::sync::atomic::AtomicBool::new(false),
+                clear_pending_on_unknown: std::sync::atomic::AtomicBool::new(false),
             })
         }
 
@@ -1843,6 +1907,9 @@ mod tests {
             if let Some(usage) = self.post_approval_usage.lock().unwrap().take() {
                 *self.usage.lock().unwrap() = Some(usage);
             }
+            if let Some(override_outcome) = self.deliver_outcome_override.lock().unwrap().clone() {
+                return override_outcome;
+            }
             fl_core::vendor_adapter::TurnDeliveryOutcome::Accepted {
                 turn_id: Some("turn-live-1".into()),
             }
@@ -1855,6 +1922,12 @@ mod tests {
             _: fl_core::vendor_adapter::TurnRequest<'_>,
             _: std::time::Duration,
         ) -> fl_core::vendor_adapter::TurnDeliveryOutcome {
+            self.reconcile_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(override_outcome) = self.reconcile_outcome_override.lock().unwrap().clone()
+            {
+                return override_outcome;
+            }
             fl_core::vendor_adapter::TurnDeliveryOutcome::Accepted { turn_id: None }
         }
     }
@@ -1899,6 +1972,9 @@ mod tests {
             let remove_pending = self
                 .fenced_on_unknown_permission
                 .load(std::sync::atomic::Ordering::SeqCst)
+                || self
+                    .clear_pending_on_unknown
+                    .load(std::sync::atomic::Ordering::SeqCst)
                 || !matches!(
                     override_outcome,
                     Some(
@@ -1951,6 +2027,28 @@ mod tests {
             }
             fl_core::vendor_adapter::TurnDeliveryOutcome::Accepted {
                 turn_id: Some(response.request().turn_id.clone()),
+            }
+        }
+
+        fn respond_with_disposition(
+            &self,
+            response: fl_core::vendor_adapter::PermissionResponse,
+            timeout: std::time::Duration,
+        ) -> fl_core::vendor_adapter::PermissionRespondResult {
+            let disposition_override = *self.respond_disposition_override.lock().unwrap();
+            let outcome = self.respond(response, timeout);
+            let write_disposition = disposition_override.unwrap_or(match outcome {
+                fl_core::vendor_adapter::TurnDeliveryOutcome::Rejected { .. } => {
+                    fl_core::vendor_adapter::PermissionWriteDisposition::ProvedZeroBytesWritten
+                }
+                fl_core::vendor_adapter::TurnDeliveryOutcome::Accepted { .. }
+                | fl_core::vendor_adapter::TurnDeliveryOutcome::OutcomeUnknown { .. } => {
+                    fl_core::vendor_adapter::PermissionWriteDisposition::WrittenOrUnknown
+                }
+            });
+            fl_core::vendor_adapter::PermissionRespondResult {
+                outcome,
+                write_disposition,
             }
         }
     }
@@ -6593,21 +6691,29 @@ mod tests {
             .await
             .expect("permission_resolved(outcome_unknown) and Turn 1 prompt_sent");
             assert_eq!(resolved_unknown_count, 1);
-            // Turn 1's prepare called observe() once, and Turn 1's AcpDrainClaim::drop rescheduled
-            // a Turn 2 check (2nd observe() -> Busy) before releasing active_queue_sends.
-            wait_for_queue_claim_idle(&state, &driver1, &hosted_id, 2).await;
+            // Turn 1's prepare called observe() once; Turn 1's AcpDrainClaim::drop reschedules,
+            // and the durable permission fence blocks Turn 2 at claim_acp_queue_head with 0 extra
+            // observe() calls.
+            wait_for_queue_claim_idle(&state, &driver1, &hosted_id, 1).await;
 
             // Drive multiple drain_ready_session_queues ticks: queued follow-ups MUST stay pending
-            // (`is_busy: true`) with ZERO extra deliver() calls.
+            // (`is_busy: true`) with ZERO extra claims, observe(), or deliver() calls.
+            let obs_before_ticks = driver1
+                .observe_calls
+                .load(std::sync::atomic::Ordering::SeqCst);
             for _ in 0..3 {
-                let before_obs = driver1
-                    .observe_calls
-                    .load(std::sync::atomic::Ordering::SeqCst);
                 crate::drain_ready_session_queues(&state);
-                wait_for_queue_claim_idle(&state, &driver1, &hosted_id, before_obs + 1).await;
+                wait_for_queue_claim_idle(&state, &driver1, &hosted_id, obs_before_ticks).await;
             }
+            assert_eq!(
+                driver1
+                    .observe_calls
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                obs_before_ticks
+            );
 
-            // GET /queue calls observe() synchronously AND schedules a drain check (+2 observe calls).
+            // GET /queue calls observe() synchronously (+1) while schedule_acp_queue_drain is
+            // blocked at claim by the durable permission fence (+0).
             let before_obs = driver1
                 .observe_calls
                 .load(std::sync::atomic::Ordering::SeqCst);
@@ -6620,9 +6726,17 @@ mod tests {
                 ),
                 200,
             );
-            wait_for_queue_claim_idle(&state, &driver1, &hosted_id, before_obs + 2).await;
+            wait_for_queue_claim_idle(&state, &driver1, &hosted_id, before_obs + 1).await;
             assert_eq!(queue_body["is_busy"], true);
             assert_eq!(queue_body["in_flight_unconfirmed"], false);
+            assert_eq!(queue_body["uncertain_permission_fences_count"], 1);
+            assert_eq!(
+                queue_body["uncertain_permission_fences"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
             let items = queue_body["queue"].as_array().unwrap();
             assert_eq!(items.len(), 2);
             assert_eq!(items[0]["id"], turn2_id);
@@ -6666,7 +6780,7 @@ mod tests {
             assert_eq!(interrupt["code"], "no_active_turn");
 
             // DELETE /queue/:turn2_id cleanly cancels the unwanted queued prompt (200), calling
-            // observe() synchronously AND scheduling a drain check for Turn 3 (+2 observe calls).
+            // observe() synchronously (+1) while schedule_acp_queue_drain is blocked at claim (+0).
             let before_obs = driver1
                 .observe_calls
                 .load(std::sync::atomic::Ordering::SeqCst);
@@ -6679,7 +6793,7 @@ mod tests {
                 ),
                 200,
             );
-            wait_for_queue_claim_idle(&state, &driver1, &hosted_id, before_obs + 2).await;
+            wait_for_queue_claim_idle(&state, &driver1, &hosted_id, before_obs + 1).await;
             assert_eq!(cancelled["status"], "cancelled");
             assert_eq!(cancelled["prompt_id"], turn2_id);
             assert_eq!(cancelled["is_busy"], true);
@@ -6855,13 +6969,13 @@ mod tests {
         })
         .await
         .expect("permission_resolved(outcome_unknown) and Turn 1 prompt_sent");
-        wait_for_queue_claim_idle(&state, &driver1, &hosted_id, 2).await;
+        wait_for_queue_claim_idle(&state, &driver1, &hosted_id, 1).await;
 
         let before_obs = driver1
             .observe_calls
             .load(std::sync::atomic::Ordering::SeqCst);
         crate::drain_ready_session_queues(&state);
-        wait_for_queue_claim_idle(&state, &driver1, &hosted_id, before_obs + 1).await;
+        wait_for_queue_claim_idle(&state, &driver1, &hosted_id, before_obs).await;
 
         assert_eq!(
             &*driver1.delivered_prompts.lock().unwrap(),
@@ -6920,5 +7034,793 @@ mod tests {
         assert_eq!(retired_items.len(), 1);
         assert_eq!(retired_items[0]["id"], turn2_id);
         assert_eq!(retired_items[0]["retired_acp"], true);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn post_publish_cancel_ready_idle_keeps_durable_fence_while_proved_zero_bytes_clears_and_drains()
+     {
+        use fl_core::vendor_adapter::{
+            AdapterReadiness, PermissionWriteDisposition, SessionObserver, TurnDeliveryOutcome,
+        };
+
+        let (home, state, factory) = interactive_fixture(true, false);
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, factory.vendor_id()).status,
+            200 | 201
+        ));
+        let hosted_id = format!("{}:acp-test", factory.vendor_id());
+        let driver = factory.latest_driver();
+        let native_id = driver.vendor_session_id();
+        let binding = driver.binding();
+
+        // Add a sibling native route to verify native sessions emit zeroed fence fields.
+        {
+            let mut routes = RouteTable::read_writer_file(&state.route_files().primary())
+                .unwrap()
+                .unwrap();
+            routes.upsert_explicit(
+                "native-sibling",
+                VendorRoute::Agy {
+                    conversation_id: "native-sib-1".into(),
+                    ls_pid: None,
+                    ls_address: None,
+                    csrf_token: None,
+                    agentapi_exe: None,
+                },
+                crate::stamp::now(),
+            );
+            routes.save(Some(&state.route_files().primary())).unwrap();
+        }
+
+        // Part 1: Post-P cancel + ReadyIdle + empty pending_permissions() with WrittenOrUnknown.
+        // Driver stays ReadyIdle and removes perm-init-1, yet returns OutcomeUnknown + WrittenOrUnknown!
+        *driver.readiness.lock().unwrap() = AdapterReadiness::ReadyIdle;
+        driver
+            .clear_pending_on_unknown
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        *driver.respond_outcome_override.lock().unwrap() =
+            Some(TurnDeliveryOutcome::OutcomeUnknown {
+                stage: "session/request_permission".into(),
+                message: "cancelled after permission write publication".into(),
+            });
+        *driver.respond_disposition_override.lock().unwrap() =
+            Some(PermissionWriteDisposition::WrittenOrUnknown);
+
+        let respond = check(
+            request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/{hosted_id}/permissions/perm-init-1/respond"),
+                Some(json!({"decision": "allow_once"})),
+            ),
+            200,
+        );
+        assert_eq!(respond["outcome"], "outcome_unknown");
+        assert!(driver.pending_permissions().is_empty());
+        assert_eq!(
+            driver
+                .observe(&binding, std::time::Duration::from_millis(50))
+                .unwrap(),
+            AdapterReadiness::ReadyIdle
+        );
+
+        // Durable store & mirror MUST BOTH stay latched despite ReadyIdle + empty permissions!
+        {
+            let store = state.open_store().unwrap();
+            let rec = lifecycle::get_hosted_session_by_id(&*store, &hosted_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(rec.acp_uncertain_permission_fences.len(), 1);
+            assert_eq!(
+                rec.acp_uncertain_permission_fences[0].key.permission_id,
+                "perm-init-1"
+            );
+            assert_eq!(
+                rec.acp_uncertain_permission_fences[0].decision,
+                "allow_once"
+            );
+        }
+        assert!(state.has_acp_uncertain_permission_fence(&hosted_id, &binding));
+
+        // Enqueue BOTH an Operator prompt and a Wire prompt while ReadyIdle + fenced.
+        let op_queued = check(
+            request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/{hosted_id}/prompt"),
+                Some(json!({"prompt": "Operator prompt held by ReadyIdle fence"})),
+            ),
+            200,
+        );
+        let op_id = op_queued["prompt_id"].as_str().unwrap().to_owned();
+        let wire_msg_id = format!("urn:uuid:{}", uuid::Uuid::now_v7());
+        assert!(super::enqueue_wire(
+            &state,
+            fl_wire::hub_managed::HubEnqueueRequest {
+                vendor: factory.vendor_id().into(),
+                hosted_id: hosted_id.clone(),
+                session_protocol: fl_core::SessionProtocolKind::AcpV1Stdio,
+                native_session_id: native_id.clone(),
+                generation: binding.generation,
+                wire_message_id: wire_msg_id,
+                body: "Wire prompt held by ReadyIdle fence".into(),
+            },
+        ));
+
+        crate::drain_ready_session_queues(&state);
+        assert!(
+            driver.delivered_prompts.lock().unwrap().is_empty(),
+            "ReadyIdle + empty permissions must NOT unblock queued Operator/Wire prompts"
+        );
+
+        // GET /queue reports is_busy: true and non-empty uncertain_permission_fences.
+        let queue_body = check(
+            request(
+                &state,
+                "GET",
+                &format!("{SESSIONS}/{hosted_id}/queue"),
+                None,
+            ),
+            200,
+        );
+        assert_eq!(queue_body["is_busy"], true);
+        assert_eq!(queue_body["uncertain_permission_fences_count"], 1);
+        assert_eq!(
+            queue_body["uncertain_permission_fences"][0]["key"]["permission_id"],
+            "perm-init-1"
+        );
+        assert_eq!(queue_body["queue"].as_array().unwrap().len(), 2);
+
+        // GET /sessions reports acp_permission_fenced: true, is_busy: true on ACP row, and 0/false on native row.
+        let sessions = check(request(&state, "GET", SESSIONS, None), 200);
+        let rows = sessions["sessions"].as_array().unwrap();
+        let acp_row = rows.iter().find(|r| r["id"] == hosted_id).unwrap();
+        assert_eq!(acp_row["is_busy"], true);
+        assert_eq!(acp_row["acp_permission_fenced"], true);
+        assert_eq!(acp_row["uncertain_permission_fences_count"], 1);
+        assert_eq!(
+            acp_row["acp_uncertain_permission_fences"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let native_row = rows.iter().find(|r| r["id"] == "native-sib-1").unwrap();
+        assert_eq!(native_row["acp_permission_fenced"], false);
+        assert_eq!(native_row["uncertain_permission_fences_count"], 0);
+        assert_eq!(native_row["acp_uncertain_permission_fences"], json!([]));
+
+        // DELETE /queue/:op_id MUST succeed cleanly even while fenced, and still report is_busy: true!
+        let cancelled = check(
+            request(
+                &state,
+                "DELETE",
+                &format!("{SESSIONS}/{hosted_id}/queue/{op_id}"),
+                None,
+            ),
+            200,
+        );
+        assert_eq!(cancelled["status"], "cancelled");
+        assert_eq!(cancelled["prompt_id"], op_id);
+        assert_eq!(cancelled["is_busy"], true);
+        assert_eq!(cancelled["queue"].as_array().unwrap().len(), 1);
+        assert!(driver.delivered_prompts.lock().unwrap().is_empty());
+
+        // Part 2: Explicit ProvedZeroBytesWritten (OutcomeUnknown AND Rejected) clears exact fence
+        // cleanly on a fresh session and lets queued Operator & Wire prompts drain!
+        for (case_label, outcome) in [
+            (
+                "outcome_unknown_zero_bytes",
+                TurnDeliveryOutcome::OutcomeUnknown {
+                    stage: "session/request_permission".into(),
+                    message: "proved zero-byte pre-write error".into(),
+                },
+            ),
+            (
+                "rejected_zero_bytes",
+                TurnDeliveryOutcome::Rejected {
+                    reason: "permission expired before write".into(),
+                },
+            ),
+        ] {
+            let (home2, state2, factory2) = interactive_fixture(true, false);
+            let _ingress2 = WireIngress::start(&state2).unwrap();
+            check(
+                request(&state2, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+                200,
+            );
+            assert!(matches!(
+                spin_up(&state2, &home2, factory2.vendor_id()).status,
+                200 | 201
+            ));
+            let hosted2 = format!("{}:acp-test", factory2.vendor_id());
+            let driver2 = factory2.latest_driver();
+            let native2 = driver2.vendor_session_id();
+            let binding2 = driver2.binding();
+            // Hold driver Busy while queueing prompts so they sit Pending until permission responds.
+            *driver2.readiness.lock().unwrap() = AdapterReadiness::Busy;
+            driver2
+                .clear_pending_on_unknown
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            *driver2.respond_outcome_override.lock().unwrap() = Some(outcome);
+            *driver2.respond_disposition_override.lock().unwrap() =
+                Some(PermissionWriteDisposition::ProvedZeroBytesWritten);
+
+            check(
+                request(
+                    &state2,
+                    "POST",
+                    &format!("{SESSIONS}/{hosted2}/prompt"),
+                    Some(json!({"prompt": "Operator after zero-byte clear"})),
+                ),
+                200,
+            );
+            assert!(super::enqueue_wire(
+                &state2,
+                fl_wire::hub_managed::HubEnqueueRequest {
+                    vendor: factory2.vendor_id().into(),
+                    hosted_id: hosted2.clone(),
+                    session_protocol: fl_core::SessionProtocolKind::AcpV1Stdio,
+                    native_session_id: native2,
+                    generation: binding2.generation,
+                    wire_message_id: format!("urn:uuid:{}", uuid::Uuid::now_v7()),
+                    body: "Wire after zero-byte clear".into(),
+                },
+            ));
+            wait_for_queue_claim_idle(&state2, &driver2, &hosted2, 1).await;
+            assert!(driver2.delivered_prompts.lock().unwrap().is_empty());
+
+            // Transition to ReadyIdle right as respond_with_disposition clears the exact attempt fence.
+            *driver2.readiness.lock().unwrap() = AdapterReadiness::ReadyIdle;
+            let mut ws2 = state2.subscribe();
+            let resp2 = check(
+                request(
+                    &state2,
+                    "POST",
+                    &format!("{SESSIONS}/{hosted2}/permissions/perm-init-1/respond"),
+                    Some(json!({"decision": "deny"})),
+                ),
+                200,
+            );
+            assert!(
+                matches!(
+                    resp2["outcome"].as_str(),
+                    Some("outcome_unknown" | "cancelled_or_expired")
+                ),
+                "case={case_label}: {resp2:?}"
+            );
+
+            // Wait deterministically for both queued prompts to deliver via prompt_sent WS events.
+            let mut sent_count = 0usize;
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while sent_count < 2 {
+                    let frame = ws2.recv().await.unwrap();
+                    if frame.channel == "session" && frame.event == "prompt_sent" {
+                        sent_count += 1;
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("case={case_label}: queued prompts did not drain"));
+            wait_for_queue_claim_idle(&state2, &driver2, &hosted2, 2).await;
+
+            assert_eq!(
+                &*driver2.delivered_prompts.lock().unwrap(),
+                &[
+                    "Operator after zero-byte clear",
+                    "Wire after zero-byte clear"
+                ],
+                "case={case_label}"
+            );
+            assert!(
+                !state2.has_acp_uncertain_permission_fence(&hosted2, &binding2),
+                "case={case_label}"
+            );
+            let q2 = check(
+                request(&state2, "GET", &format!("{SESSIONS}/{hosted2}/queue"), None),
+                200,
+            );
+            assert_eq!(q2["is_busy"], false, "case={case_label}");
+            assert_eq!(
+                q2["uncertain_permission_fences_count"], 0,
+                "case={case_label}"
+            );
+            assert_eq!(
+                q2["uncertain_permission_fences"],
+                json!([]),
+                "case={case_label}"
+            );
+            let s2 = check(request(&state2, "GET", SESSIONS, None), 200);
+            let row2 = s2["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["id"] == hosted2)
+                .unwrap();
+            assert_eq!(row2["is_busy"], false, "case={case_label}");
+            assert_eq!(row2["acp_permission_fenced"], false, "case={case_label}");
+            assert_eq!(
+                row2["uncertain_permission_fences_count"], 0,
+                "case={case_label}"
+            );
+            assert_eq!(
+                row2["acp_uncertain_permission_fences"],
+                json!([]),
+                "case={case_label}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mid_write_crash_reboot_load_preserves_fence_blocks_operator_and_wire_pending_but_reconciles_unconfirmed()
+     {
+        use fl_core::vendor_adapter::{
+            AdapterReadiness, InteractiveResumeMode, TurnDeliveryOutcome,
+        };
+
+        // Case A: Mid-write crash during respond_with_disposition -> reboot (Load) preserves fence
+        // and blocks BOTH Operator and Wire Pending prompts (0 deliver calls).
+        let (home, state, factory) = interactive_fixture(true, false);
+        *factory.allow_resume.lock().unwrap() = true;
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, factory.vendor_id()).status,
+            200 | 201
+        ));
+        let hosted_id = format!("{}:acp-test", factory.vendor_id());
+        let driver1 = factory.latest_driver();
+        let native_id = driver1.vendor_session_id();
+        let binding1 = driver1.binding();
+
+        // Pause inside driver1.respond_with_disposition AFTER the write-ahead fence is latched!
+        *driver1.respond_outcome_override.lock().unwrap() =
+            Some(TurnDeliveryOutcome::OutcomeUnknown {
+                stage: "session/request_permission".into(),
+                message: "hub crashed mid-write".into(),
+            });
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *driver1.respond_gate.lock().unwrap() = Some((entered_tx, release_rx));
+        let respond_state = state.clone();
+        let respond_path = format!("{SESSIONS}/{hosted_id}/permissions/perm-init-1/respond");
+        let responder = std::thread::spawn(move || {
+            request(
+                &respond_state,
+                "POST",
+                &respond_path,
+                Some(json!({"decision": "allow_once"})),
+            )
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("respond_with_disposition should pause after latching write-ahead fence");
+
+        // Confirm durable write-ahead fence is ALREADY on disk mid-write!
+        let mid_write_record = {
+            let store = state.open_store().unwrap();
+            lifecycle::get_hosted_session_by_id(&*store, &hosted_id)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(mid_write_record.acp_uncertain_permission_fences.len(), 1);
+        assert!(
+            mid_write_record.acp_uncertain_permission_fences[0]
+                .detail
+                .contains("in flight")
+        );
+
+        // Queue BOTH an Operator Pending prompt and a Wire Pending prompt while mid-write fence is latched.
+        check(
+            request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/{hosted_id}/prompt"),
+                Some(json!({"prompt": "Operator queued before crash"})),
+            ),
+            200,
+        );
+        assert!(super::enqueue_wire(
+            &state,
+            fl_wire::hub_managed::HubEnqueueRequest {
+                vendor: factory.vendor_id().into(),
+                hosted_id: hosted_id.clone(),
+                session_protocol: fl_core::SessionProtocolKind::AcpV1Stdio,
+                native_session_id: native_id.clone(),
+                generation: binding1.generation,
+                wire_message_id: format!("urn:uuid:{}", uuid::Uuid::now_v7()),
+                body: "Wire queued before crash".into(),
+            },
+        ));
+        assert!(driver1.delivered_prompts.lock().unwrap().is_empty());
+
+        // Release paused responder (which settles OutcomeUnknown + WrittenOrUnknown, keeping the
+        // durable fence intact) and tear down the old Hub before booting a fresh cold Hub.
+        let _ = release_tx.send(());
+        let crashed_resp = responder.join().unwrap();
+        assert_eq!(crashed_resp.status, 200);
+        let before_reboot = {
+            let store = state.open_store().unwrap();
+            lifecycle::get_hosted_session_by_id(&*store, &hosted_id)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(before_reboot.acp_uncertain_permission_fences.len(), 1);
+        drop(_ingress);
+        let cold_config = state.config.clone();
+        drop(state);
+
+        // Boot a cold Hub and run automatic reconcile_acp_sessions_at_boot (InteractiveResumeMode::Load).
+        let cold = HubState::new(cold_config);
+        cold.acp_sessions.registry.register(factory.clone());
+        let _cold_ingress = WireIngress::start(&cold).unwrap();
+        lifecycle::reconcile_acp_sessions_at_boot(&cold, std::slice::from_ref(&before_reboot));
+
+        {
+            let resumes = factory.resumes.lock().unwrap();
+            assert_eq!(resumes.len(), 1);
+            assert_eq!(resumes[0].mode, InteractiveResumeMode::Load);
+            assert_eq!(resumes[0].request.vendor_session_id, native_id);
+        }
+        let booted_driver = factory.latest_driver();
+        assert!(!Arc::ptr_eq(&driver1, &booted_driver));
+        *booted_driver.readiness.lock().unwrap() = AdapterReadiness::ReadyIdle;
+
+        // Booted Hub MUST preserve fence on disk & mirror and hold Operator + Wire Pending prompts (0 delivers)!
+        assert!(cold.has_acp_uncertain_permission_fence(&hosted_id, &booted_driver.binding()));
+        for _ in 0..3 {
+            crate::drain_ready_session_queues(&cold);
+        }
+        assert!(
+            booted_driver.delivered_prompts.lock().unwrap().is_empty(),
+            "automatic boot Load must keep Operator & Wire Pending prompts held across reboot"
+        );
+        let cold_queue = check(
+            request(&cold, "GET", &format!("{SESSIONS}/{hosted_id}/queue"), None),
+            200,
+        );
+        assert_eq!(cold_queue["is_busy"], true);
+        assert_eq!(cold_queue["uncertain_permission_fences_count"], 1);
+        assert_eq!(cold_queue["queue"].as_array().unwrap().len(), 2);
+
+        let cold_sessions = check(request(&cold, "GET", SESSIONS, None), 200);
+        let cold_row = cold_sessions["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == hosted_id)
+            .unwrap();
+        assert_eq!(cold_row["is_busy"], true);
+        assert_eq!(cold_row["acp_permission_fenced"], true);
+        assert_eq!(cold_row["uncertain_permission_fences_count"], 1);
+
+        // Case B: If the head is Unconfirmed followed by Pending (Operator & Wire), boot Load +
+        // permission fence MUST still allow read-only Unconfirmed reconciliation while continuing
+        // to hold the Pending tail!
+        {
+            let mut queues = cold.prompt_queues.lock().unwrap();
+            let q = queues.queues.get_mut(&hosted_id).unwrap();
+            q[0].mark_unconfirmed();
+            q[0].unconfirmed_since = None;
+            assert!(queues.checkpoint());
+        }
+        *booted_driver.reconcile_outcome_override.lock().unwrap() =
+            Some(TurnDeliveryOutcome::Rejected {
+                reason: "proved pre-execution rejection during boot reconciliation".into(),
+            });
+        let mut cold_ws = cold.subscribe();
+        crate::drain_ready_session_queues(&cold);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let frame = cold_ws.recv().await.unwrap();
+                if frame.channel == "session" && frame.event == "prompt_refused" {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("Unconfirmed head must reconcile even while permission fence is latched");
+        wait_for_queue_claim_idle(&cold, &booted_driver, &hosted_id, 0).await;
+
+        assert_eq!(
+            booted_driver
+                .reconcile_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        // Remaining Wire Pending prompt MUST still stay held (0 delivers)!
+        crate::drain_ready_session_queues(&cold);
+        assert!(booted_driver.delivered_prompts.lock().unwrap().is_empty());
+        let after_reconcile_queue = check(
+            request(&cold, "GET", &format!("{SESSIONS}/{hosted_id}/queue"), None),
+            200,
+        );
+        assert_eq!(after_reconcile_queue["is_busy"], true);
+        assert_eq!(after_reconcile_queue["in_flight_unconfirmed"], false);
+        assert_eq!(
+            after_reconcile_queue["uncertain_permission_fences_count"],
+            1
+        );
+        assert_eq!(after_reconcile_queue["queue"].as_array().unwrap().len(), 1);
+        assert_eq!(after_reconcile_queue["queue"][0]["source"], "wire");
+        assert_eq!(
+            after_reconcile_queue["queue"][0]["delivery_state"],
+            "pending"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clean_s6_accepted_clears_fence_and_drains_and_restart_vs_failed_restart_preserves_eof_unconfirmed()
+     {
+        use crate::ws::{
+            ACP_EVENT_PERMISSION_REQUESTED as REQ, ACP_EVENT_PERMISSION_RESOLVED as RES,
+            ACP_WS_CHANNEL,
+        };
+        use fl_core::vendor_adapter::{
+            AdapterReadiness, InteractiveResumeMode, TurnDeliveryOutcome,
+        };
+
+        // Phase A: Clean S6 Accepted clears exact write-ahead fence and drains queued FIFO.
+        {
+            let (home, state, factory) = interactive_fixture(false, true);
+            let _ingress = WireIngress::start(&state).unwrap();
+            check(
+                request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+                200,
+            );
+            assert!(matches!(
+                spin_up(&state, &home, factory.vendor_id()).status,
+                200 | 201
+            ));
+            let hosted_id = format!("{}:acp-test", factory.vendor_id());
+            let driver = factory.latest_driver();
+            let mut ws = state.subscribe();
+
+            check(
+                request(
+                    &state,
+                    "POST",
+                    &format!("{SESSIONS}/{hosted_id}/prompt"),
+                    Some(json!({"prompt": "Turn 1 clean S6"})),
+                ),
+                200,
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let frame = ws.recv().await.unwrap();
+                    if frame.channel == ACP_WS_CHANNEL
+                        && frame.event == REQ
+                        && frame.data["permission"]["request"]["request_id"] == "perm-live-1"
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("perm-live-1 requested");
+
+            check(
+                request(
+                    &state,
+                    "POST",
+                    &format!("{SESSIONS}/{hosted_id}/prompt"),
+                    Some(json!({"prompt": "Turn 2 drains after S6"})),
+                ),
+                200,
+            );
+
+            let resp = check(
+                request(
+                    &state,
+                    "POST",
+                    &format!("{SESSIONS}/{hosted_id}/permissions/perm-live-1/respond"),
+                    Some(json!({"decision": "allow_once"})),
+                ),
+                200,
+            );
+            assert_eq!(resp["outcome"], "confirmed");
+
+            let mut saw_confirmed = false;
+            let mut saw_turn2 = false;
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !saw_confirmed || !saw_turn2 {
+                    let frame = ws.recv().await.unwrap();
+                    if frame.channel == ACP_WS_CHANNEL
+                        && frame.event == RES
+                        && frame.data["outcome"] == "confirmed"
+                    {
+                        saw_confirmed = true;
+                    } else if frame.channel == "session"
+                        && frame.event == "prompt_sent"
+                        && frame.data["prompt"] == "Turn 2 drains after S6"
+                    {
+                        saw_turn2 = true;
+                    }
+                }
+            })
+            .await
+            .expect("Turn 2 must drain after clean S6 Accepted clears write-ahead fence");
+            wait_for_queue_claim_idle(&state, &driver, &hosted_id, 2).await;
+
+            assert!(!state.has_acp_uncertain_permission_fence(&hosted_id, &driver.binding()));
+            let q = check(
+                request(
+                    &state,
+                    "GET",
+                    &format!("{SESSIONS}/{hosted_id}/queue"),
+                    None,
+                ),
+                200,
+            );
+            assert_eq!(q["is_busy"], false);
+            assert_eq!(q["uncertain_permission_fences_count"], 0);
+            assert_eq!(
+                &*driver.delivered_prompts.lock().unwrap(),
+                &["Turn 1 clean S6", "Turn 2 drains after S6"]
+            );
+        }
+
+        // Phase B: Failed restart keeps fences latched & blocks drains; successful explicit
+        // restart (Resume) clears permission-only fence while preserving post-EOF [unconfirmed, pending]!
+        let (home, state, factory) = interactive_fixture(true, false);
+        *factory.allow_resume.lock().unwrap() = false;
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, factory.vendor_id()).status,
+            200 | 201
+        ));
+        let hosted_id = format!("{}:acp-test", factory.vendor_id());
+        let driver1 = factory.latest_driver();
+        driver1
+            .clear_pending_on_unknown
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        *driver1.respond_outcome_override.lock().unwrap() =
+            Some(TurnDeliveryOutcome::OutcomeUnknown {
+                stage: "session/request_permission".into(),
+                message: "s5 fence before eof".into(),
+            });
+        check(
+            request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/{hosted_id}/permissions/perm-init-1/respond"),
+                Some(json!({"decision": "allow_once"})),
+            ),
+            200,
+        );
+
+        // Queue [Unconfirmed, Pending] representing post-EOF turn uncertainty + retained follow-up.
+        check(
+            request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/{hosted_id}/prompt"),
+                Some(json!({"prompt": "Post-EOF unconfirmed head"})),
+            ),
+            200,
+        );
+        check(
+            request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/{hosted_id}/prompt"),
+                Some(json!({"prompt": "Post-EOF pending tail"})),
+            ),
+            200,
+        );
+        {
+            let mut queues = state.prompt_queues.lock().unwrap();
+            let q = queues.queues.get_mut(&hosted_id).unwrap();
+            q[0].mark_unconfirmed();
+            assert!(queues.checkpoint());
+        }
+
+        // 1. Failed restart (allow_resume = false) keeps durable fence latched and projections busy!
+        let failed = check(
+            request(
+                &state,
+                "POST",
+                &format!("/api/v1/hosted-sessions/{hosted_id}/restart"),
+                None,
+            ),
+            409,
+        );
+        assert_eq!(failed["code"], "acp_resume_failed");
+        {
+            let store = state.open_store().unwrap();
+            let rec = lifecycle::get_hosted_session_by_id(&*store, &hosted_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(rec.acp_uncertain_permission_fences.len(), 1);
+        }
+        let failed_q = check(
+            request(
+                &state,
+                "GET",
+                &format!("{SESSIONS}/{hosted_id}/queue"),
+                None,
+            ),
+            200,
+        );
+        assert_eq!(failed_q["is_busy"], true);
+        assert_eq!(failed_q["uncertain_permission_fences_count"], 1);
+        let failed_s = check(request(&state, "GET", SESSIONS, None), 200);
+        let failed_row = failed_s["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == hosted_id)
+            .unwrap();
+        assert_eq!(failed_row["is_busy"], true);
+        assert_eq!(failed_row["acp_permission_fenced"], true);
+        assert_eq!(failed_row["uncertain_permission_fences_count"], 1);
+
+        // 2. Successful explicit restart (Resume) clears the permission fence cleanly,
+        //    WHILE PRESERVING the post-EOF [Unconfirmed, Pending] queue head protection!
+        *factory.allow_resume.lock().unwrap() = true;
+        let restarted = check(
+            request(
+                &state,
+                "POST",
+                &format!("/api/v1/hosted-sessions/{hosted_id}/restart"),
+                None,
+            ),
+            200,
+        );
+        assert_eq!(restarted["runtime_live"], true);
+        assert_eq!(
+            factory.resumes.lock().unwrap().last().unwrap().mode,
+            InteractiveResumeMode::Resume
+        );
+        let driver2 = factory.latest_driver();
+        *driver2.readiness.lock().unwrap() = AdapterReadiness::ReadyIdle;
+        *driver2.reconcile_outcome_override.lock().unwrap() =
+            Some(TurnDeliveryOutcome::OutcomeUnknown {
+                stage: "reconcile".into(),
+                message: "still unconfirmed after resume".into(),
+            });
+
+        assert!(!state.has_acp_uncertain_permission_fence(&hosted_id, &driver2.binding()));
+        let resumed_q = check(
+            request(
+                &state,
+                "GET",
+                &format!("{SESSIONS}/{hosted_id}/queue"),
+                None,
+            ),
+            200,
+        );
+        assert_eq!(resumed_q["uncertain_permission_fences_count"], 0);
+        assert_eq!(resumed_q["in_flight_unconfirmed"], true);
+        assert_eq!(resumed_q["is_busy"], true);
+        assert_eq!(resumed_q["queue"].as_array().unwrap().len(), 2);
+        assert_eq!(resumed_q["queue"][0]["delivery_state"], "unconfirmed");
+        assert_eq!(resumed_q["queue"][1]["delivery_state"], "pending");
+        // Pending tail MUST NOT dispatch while Unconfirmed head remains unresolved!
+        crate::drain_ready_session_queues(&state);
+        assert!(driver2.delivered_prompts.lock().unwrap().is_empty());
+
+        let resumed_s = check(request(&state, "GET", SESSIONS, None), 200);
+        let resumed_row = resumed_s["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == hosted_id)
+            .unwrap();
+        assert_eq!(resumed_row["acp_permission_fenced"], false);
+        assert_eq!(resumed_row["uncertain_permission_fences_count"], 0);
+        assert_eq!(resumed_row["is_busy"], true);
     }
 }

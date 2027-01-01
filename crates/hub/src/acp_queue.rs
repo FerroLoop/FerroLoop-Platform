@@ -479,6 +479,11 @@ impl HubState {
         {
             return None;
         }
+        if item.delivery_state == QueuedDeliveryState::Pending
+            && self.has_acp_uncertain_permission_fence(session_id, binding)
+        {
+            return None;
+        }
         queues.active_queue_sends.insert(session_id.into());
         Some(AcpDrainClaim {
             state: self.clone(),
@@ -579,6 +584,14 @@ impl AcpDrainClaim {
         {
             return None;
         }
+        if self.item.delivery_state == QueuedDeliveryState::Pending
+            && record
+                .acp_uncertain_permission_fences
+                .iter()
+                .any(|fence| fence.key.matches_binding(&driver.binding()))
+        {
+            return None;
+        }
         lifecycle::ensure_acp_assignment(&*store, &record).ok()?;
         Some(authority)
     }
@@ -594,10 +607,17 @@ impl AcpDrainClaim {
         }
         let request = TurnRequest::new(binding, self.item.acp_request_id.as_deref()?).ok()?;
         if self.item.delivery_state == QueuedDeliveryState::Pending
-            && (!matches!(
-                driver.observe(binding, OBSERVE_TIMEOUT),
-                Ok(AdapterReadiness::ReadyIdle)
-            ) || !is_current()
+            && (self
+                .state
+                .has_acp_uncertain_permission_fence(&self.item.session_id, binding)
+                || !matches!(
+                    driver.observe(binding, OBSERVE_TIMEOUT),
+                    Ok(AdapterReadiness::ReadyIdle)
+                )
+                || !is_current()
+                || self
+                    .state
+                    .has_acp_uncertain_permission_fence(&self.item.session_id, binding)
                 || !self.persist_sending())
         {
             return None;
@@ -630,6 +650,17 @@ impl AcpDrainClaim {
         }
         let outcome = match self.item.delivery_state {
             QueuedDeliveryState::Pending => {
+                #[cfg(test)]
+                test_hooks::maybe_pause_before_deliver();
+                if !is_current()
+                    || self.state.has_acp_uncertain_permission_fence(
+                        &self.item.session_id,
+                        request.binding(),
+                    )
+                {
+                    self.restore_unsent_head();
+                    return;
+                }
                 let _watcher = live_driver.map(|live| {
                     AcpEventWatcherGuard::start(
                         self.state.clone(),
@@ -739,13 +770,20 @@ impl AcpDrainClaim {
         }
         drop(queues);
 
+        let permission_fenced = self
+            .state
+            .acp_driver(&item.session_id)
+            .is_some_and(|driver| {
+                self.state
+                    .has_acp_uncertain_permission_fence(&item.session_id, &driver.binding())
+            });
         self.state.broadcast(
             "session",
             "queue_updated",
             json!({
                 "session_id": item.session_id,
                 "persona": item.persona,
-                "is_busy": !outcome.is_rejected(),
+                "is_busy": !outcome.is_rejected() || permission_fenced,
                 "in_flight_unconfirmed": unknown,
                 "queue": remaining,
             }),
@@ -814,6 +852,42 @@ impl Drop for AcpDrainClaim {
 fn mark_unknown(head: &mut QueuedOperatorPrompt) {
     head.mark_unconfirmed();
     head.delivery_error = Some(UNCONFIRMED.into());
+}
+
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::cell::RefCell;
+    use std::sync::mpsc::{Receiver, Sender};
+    use std::time::Duration;
+
+    type PauseGate = (Sender<()>, Receiver<()>);
+
+    thread_local! {
+        static PRE_DELIVER_GATE: RefCell<Option<PauseGate>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) struct PreDeliverGateGuard(Option<PauseGate>);
+
+    impl Drop for PreDeliverGateGuard {
+        fn drop(&mut self) {
+            PRE_DELIVER_GATE.set(self.0.take());
+        }
+    }
+
+    pub(crate) fn arm_pre_deliver_gate(
+        entered_tx: Sender<()>,
+        release_rx: Receiver<()>,
+    ) -> PreDeliverGateGuard {
+        PreDeliverGateGuard(PRE_DELIVER_GATE.replace(Some((entered_tx, release_rx))))
+    }
+
+    pub(crate) fn maybe_pause_before_deliver() {
+        let gate = PRE_DELIVER_GATE.with(|slot| slot.borrow_mut().take());
+        if let Some((entered_tx, release_rx)) = gate {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        }
+    }
 }
 
 #[cfg(test)]
