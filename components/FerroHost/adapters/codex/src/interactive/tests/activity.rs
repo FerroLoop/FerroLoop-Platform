@@ -372,19 +372,42 @@ fn observed_starting_and_exited_override_passive_active_work() {
 
 #[test]
 fn permission_only_hold_requires_observed_idle_before_displaying_busy() {
+    let (approval_requested, await_approval_request) = mpsc::sync_channel(1);
+    let (complete_turn, await_completion) = mpsc::sync_channel(1);
     let (published, await_publication) = mpsc::sync_channel(1);
     run_activity_test(
         move |c, cwd| {
+            notice(
+                c,
+                "turn/started",
+                json!({"threadId":THREAD,"turn":exact_turn("one","inProgress")}),
+            );
             c.send_text(
                 &json!({"id":7,"method":"item/commandExecution/requestApproval",
                     "params":{"threadId":THREAD,"turnId":"one","itemId":"tool",
                         "availableDecisions":["accept","decline"]}})
                 .to_string(),
             );
+            approval_requested.send(()).unwrap();
+            await_completion.recv_timeout(TEST_WAIT).unwrap();
+            notice(
+                c,
+                "turn/completed",
+                json!({"threadId":THREAD,"turn":exact_turn("one","completed")}),
+            );
             published.send(()).unwrap();
-            attest_idle(c, cwd);
+            read_thread(c, cwd, "idle");
+            turns(c, false, json!([exact_turn("one", "completed")]));
         },
         |session| {
+            await_approval_request.recv_timeout(TEST_WAIT).unwrap();
+            let pending = session.pending_permissions();
+            let [permission] = pending.as_slice() else {
+                panic!("expected one pending approval for the active turn");
+            };
+            assert_eq!(permission.request.turn_id, "one");
+            assert_eq!(permission.tool_call_id, "tool");
+            complete_turn.send(()).unwrap();
             await_publication.recv_timeout(TEST_WAIT).unwrap();
             assert_eq!(session.active_turn_id(), None);
             assert_activity(session, AdapterReadiness::Unknown, None);
@@ -392,6 +415,7 @@ fn permission_only_hold_requires_observed_idle_before_displaying_busy() {
                 session.observe(&session.binding(), TEST_WAIT).unwrap(),
                 AdapterReadiness::Busy,
             );
+            // The unresolved permission is the only hold after the turn completes.
             assert_activity(session, AdapterReadiness::Busy, Some(false));
         },
     );
