@@ -4915,7 +4915,11 @@ fn acp_tool_first_pending_permission_interrupt_and_busy_teardown_recovery() {
 
     // Busy teardown MUST fail closed with 409 acp_queue_busy.
     let busy_teardown = check(
-        fx.owner_request("POST", &decommission_path, Some(json!({"mode": "teardown"}))),
+        fx.owner_request(
+            "POST",
+            &decommission_path,
+            Some(json!({"mode": "teardown"})),
+        ),
         409,
     );
     assert_eq!(busy_teardown["code"], "acp_queue_busy");

@@ -9336,10 +9336,7 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             1
         );
-        assert_eq!(
-            *driver.last_interrupt_target.lock().unwrap(),
-            Some(target)
-        );
+        assert_eq!(*driver.last_interrupt_target.lock().unwrap(), Some(target));
 
         let interrupted_frames: Vec<_> = std::iter::from_fn(|| ws.try_recv().ok())
             .filter(|f| f.channel == "sessions" && f.event == "session.interrupted")
@@ -9410,7 +9407,7 @@ mod tests {
 
     #[tokio::test]
     async fn pre_ttft_interrupt_rejects_mismatched_or_non_sending_queue_head_without_calling_driver()
-    {
+     {
         use fl_core::vendor_adapter::ActiveInterruptTarget;
 
         let (home, state, factory) = interactive_fixture(false, false);
@@ -9429,25 +9426,27 @@ mod tests {
         let interrupt_path = format!("{SESSIONS}/{id}/interrupt");
 
         let mut ws = state.subscribe();
-        let assert_refused_no_driver_call =
-            |label: &str, ws: &mut tokio::sync::broadcast::Receiver<crate::HubWsFrame>| {
-                let body = check(request(&state, "POST", &interrupt_path, None), 409);
-                assert_eq!(body["code"], "no_active_turn", "{label}: {body:?}");
-                assert_eq!(
-                    driver
-                        .interrupt_calls
-                        .load(std::sync::atomic::Ordering::SeqCst),
-                    0,
-                    "{label}: driver.interrupt_target must not be called"
-                );
-                let interrupted_frames: Vec<_> = std::iter::from_fn(|| ws.try_recv().ok())
-                    .filter(|f| f.event == "session.interrupted")
-                    .collect();
-                assert!(
-                    interrupted_frames.is_empty(),
-                    "{label}: must broadcast ZERO session.interrupted events: {interrupted_frames:?}"
-                );
-            };
+        let assert_refused_no_driver_call = |label: &str,
+                                             ws: &mut tokio::sync::broadcast::Receiver<
+            crate::HubWsFrame,
+        >| {
+            let body = check(request(&state, "POST", &interrupt_path, None), 409);
+            assert_eq!(body["code"], "no_active_turn", "{label}: {body:?}");
+            assert_eq!(
+                driver
+                    .interrupt_calls
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{label}: driver.interrupt_target must not be called"
+            );
+            let interrupted_frames: Vec<_> = std::iter::from_fn(|| ws.try_recv().ok())
+                .filter(|f| f.event == "session.interrupted")
+                .collect();
+            assert!(
+                interrupted_frames.is_empty(),
+                "{label}: must broadcast ZERO session.interrupted events: {interrupted_frames:?}"
+            );
+        };
 
         // 0. Invalid target identity is rejected before touching the driver.
         *driver.active_interrupt_target_override.lock().unwrap() =
@@ -9455,8 +9454,9 @@ mod tests {
         assert_refused_no_driver_call("invalid_target", &mut ws);
 
         // 1a. Empty queue -> 409 no_active_turn.
-        *driver.active_interrupt_target_override.lock().unwrap() =
-            Some(ActiveInterruptTarget::InFlightRequestId("req-missing".into()));
+        *driver.active_interrupt_target_override.lock().unwrap() = Some(
+            ActiveInterruptTarget::InFlightRequestId("req-missing".into()),
+        );
         assert_refused_no_driver_call("empty_queue", &mut ws);
 
         // Enqueue head item.
@@ -9474,8 +9474,9 @@ mod tests {
         assert_ne!(head_item.id, head_req_id);
 
         // 1b. Pending head with matching acp_request_id -> 409 no_active_turn.
-        *driver.active_interrupt_target_override.lock().unwrap() =
-            Some(ActiveInterruptTarget::InFlightRequestId(head_req_id.clone()));
+        *driver.active_interrupt_target_override.lock().unwrap() = Some(
+            ActiveInterruptTarget::InFlightRequestId(head_req_id.clone()),
+        );
         assert_refused_no_driver_call("pending_head", &mut ws);
 
         // 1c. Unconfirmed head with matching acp_request_id -> 409 no_active_turn.
@@ -9491,8 +9492,9 @@ mod tests {
             let mut queues = state.prompt_queues.lock().unwrap();
             queues.queues.get_mut(&id).unwrap()[0].delivery_state = QueuedDeliveryState::Sending;
         }
-        *driver.active_interrupt_target_override.lock().unwrap() =
-            Some(ActiveInterruptTarget::InFlightRequestId(head_item.id.clone()));
+        *driver.active_interrupt_target_override.lock().unwrap() = Some(
+            ActiveInterruptTarget::InFlightRequestId(head_item.id.clone()),
+        );
         assert_refused_no_driver_call("row_id_instead_of_acp_request_id", &mut ws);
 
         // Also prove VendorTurnId with mismatched request_id fails closed via acp_sending_head_matches.
@@ -9511,8 +9513,9 @@ mod tests {
             queues.queues.get_mut(&id).unwrap()[0].acp_binding =
                 crate::acp_queue::AcpQueueBinding::capture_for_test(&wrong_gen_binding);
         }
-        *driver.active_interrupt_target_override.lock().unwrap() =
-            Some(ActiveInterruptTarget::InFlightRequestId(head_req_id.clone()));
+        *driver.active_interrupt_target_override.lock().unwrap() = Some(
+            ActiveInterruptTarget::InFlightRequestId(head_req_id.clone()),
+        );
         assert_refused_no_driver_call("generation_mismatch", &mut ws);
 
         // Restore exact binding on head item, enqueue a second item in the same conversation,
@@ -9682,7 +9685,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejected_zero_byte_pre_ttft_interrupt_preserves_pending_permission_and_emits_no_events()
-    {
+     {
         use crate::ws::{
             ACP_EVENT_PERMISSION_REQUESTED as REQ, ACP_EVENT_PERMISSION_RESOLVED as RES,
         };
@@ -9751,13 +9754,17 @@ mod tests {
 
         let after_perms = check(request(&state, "GET", &perms_path, None), 200);
         let perms = after_perms["permissions"].as_array().unwrap();
-        assert_eq!(perms.len(), 1, "permission must remain live: {after_perms:?}");
+        assert_eq!(
+            perms.len(),
+            1,
+            "permission must remain live: {after_perms:?}"
+        );
         assert_eq!(perms[0]["request"]["request_id"], "perm-init-1");
     }
 
     #[tokio::test]
     async fn in_flight_request_id_and_rejected_interrupt_preserve_durable_uncertain_permission_fences()
-    {
+     {
         use fl_core::vendor_adapter::{ActiveInterruptTarget, TurnDeliveryOutcome};
 
         let (home, state, factory) = interactive_fixture(false, false);
