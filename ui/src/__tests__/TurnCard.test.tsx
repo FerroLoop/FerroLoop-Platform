@@ -853,4 +853,23 @@ describe("TurnCard directed assistant highlight", () => {
       '<pasted_content id="1234">literal</pasted_content id="1234">',
     );
   });
+
+  it("omits ACP data-entry-key, data-streaming, and streaming indicator on native turns", () => {
+    render(
+      <TurnCard
+        agentDisplayName="Ferris"
+        turn={turn({
+          index: 33,
+          role: "assistant",
+          content: "Standard native assistant reply.",
+          created_at: "2027-01-01T12:00:00Z",
+        })}
+      />,
+    );
+
+    const card = screen.getByTestId("turn-card-33");
+    expect(card).not.toHaveAttribute("data-entry-key");
+    expect(card).not.toHaveAttribute("data-streaming");
+    expect(within(card).queryByTestId("turn-streaming-indicator")).toBeNull();
+  });
 });

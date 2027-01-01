@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { HubApiError } from "../api/client";
 import {
+  buildTranscriptTurnKeys,
   clearSessionIncarnation,
   countUnseenAcpAssistantTurns,
   createAcpIncarnationTracker,
@@ -52,7 +53,7 @@ describe("ACP transcript state helpers", () => {
       streaming: false,
     });
     expect(getTranscriptTurnKey(acpBeforeEviction)).toBe(
-      "acp-turn-0123456789abcdef0123456789abcdef",
+      "entry:acp-turn-0123456789abcdef0123456789abcdef",
     );
     expect(getTranscriptTurnKey(acpAfterEviction)).toBe(
       getTranscriptTurnKey(acpBeforeEviction),
@@ -62,6 +63,66 @@ describe("ACP transcript state helpers", () => {
       created_at: "2027-01-01T10:00:00Z",
     });
     expect(getTranscriptTurnKey(nativeTurn)).toBe("7-2027-01-01T10:00:00Z");
+  });
+
+  it("namespaces entry_key, keeps keyless ACP turns stable across tail eviction and streaming, and deduplicates per snapshot", () => {
+    // Raw entry_key that resembles native fallback or work-run prefix cannot collide after namespacing.
+    const adversarialKeyed = makeTurn(0, "assistant", "looks like fallback", {
+      entry_key: "0-",
+    });
+    const nativeFallback = makeTurn(0, "assistant", "native");
+    expect(getTranscriptTurnKey(adversarialKeyed, { isAcp: true, acpTranscriptEpoch: "ep-1" })).toBe(
+      "entry:0-",
+    );
+    expect(getTranscriptTurnKey(nativeFallback)).toBe("0-");
+    expect(getTranscriptTurnKey(adversarialKeyed)).not.toBe(getTranscriptTurnKey(nativeFallback));
+
+    // Keyless settled ACP turns keep identical keys when tail eviction shifts their index down.
+    const keylessBeforeEviction = makeTurn(5, "assistant", "Settled keyless reply", {
+      thinking: "plan",
+      tool_calls: [{ name: "run_test", arguments: { cmd: "cargo test" } }],
+    });
+    const keylessAfterEviction = makeTurn(1, "assistant", "Settled keyless reply", {
+      thinking: "plan",
+      tool_calls: [{ name: "run_test", arguments: { cmd: "cargo test" } }],
+    });
+    const opts = { isAcp: true, acpTranscriptEpoch: "epoch-evict" };
+    expect(getTranscriptTurnKey(keylessAfterEviction, opts)).toBe(
+      getTranscriptTurnKey(keylessBeforeEviction, opts),
+    );
+    expect(getTranscriptTurnKey(keylessBeforeEviction, opts)).toMatch(
+      /^acp-keyless:epoch-evict:assistant:settled:[0-9a-f]{16}$/,
+    );
+    // Different epoch scopes keyless turns distinctly.
+    expect(
+      getTranscriptTurnKey(keylessBeforeEviction, { isAcp: true, acpTranscriptEpoch: "epoch-other" }),
+    ).not.toBe(getTranscriptTurnKey(keylessBeforeEviction, opts));
+
+    // Streaming keyless ACP turns do not remount as chunks grow.
+    const streamingChunk1 = makeTurn(2, "assistant", "Hel", { streaming: true });
+    const streamingChunk2 = makeTurn(2, "assistant", "Hello world", { streaming: true });
+    expect(getTranscriptTurnKey(streamingChunk1, opts)).toBe(
+      "acp-keyless:epoch-evict:assistant:streaming:",
+    );
+    expect(getTranscriptTurnKey(streamingChunk2, opts)).toBe(
+      getTranscriptTurnKey(streamingChunk1, opts),
+    );
+
+    // Per-list deduplication handles identical settled keyless turns and adversarial #2 entry_key collisions.
+    const dupA = makeTurn(0, "assistant", "ok");
+    const dupB = makeTurn(1, "assistant", "ok");
+    const dupC = makeTurn(2, "assistant", "ok");
+    const k1 = makeTurn(3, "assistant", "a", { entry_key: "dup" });
+    const kHash2 = makeTurn(4, "assistant", "b", { entry_key: "dup#2" });
+    const k2 = makeTurn(5, "assistant", "c", { entry_key: "dup" });
+    const keys = buildTranscriptTurnKeys([dupA, dupB, dupC, k1, kHash2, k2], opts);
+    const values = [dupA, dupB, dupC, k1, kHash2, k2].map((t) => keys.get(t));
+    expect(new Set(values).size).toBe(6);
+    expect(keys.get(dupB)).toBe(`${keys.get(dupA)}#2`);
+    expect(keys.get(dupC)).toBe(`${keys.get(dupA)}#3`);
+    expect(keys.get(k1)).toBe("entry:dup");
+    expect(keys.get(kHash2)).toBe("entry:dup#2");
+    expect(keys.get(k2)).toBe("entry:dup#3");
   });
 
   it("validates optional entry_key and streaming fields in isObservedTranscriptTurns", () => {
@@ -625,7 +686,7 @@ describe("ACP transcript state helpers", () => {
     ];
     const displayKeys = mixedTurns.map((turn) => getTranscriptTurnKey(turn));
     expect(new Set(displayKeys).size).toBe(mixedTurns.length);
-    expect(displayKeys).toEqual(["acp-turn-0001", "acp-turn-0002", "2-", "3-"]);
+    expect(displayKeys).toEqual(["entry:acp-turn-0001", "entry:acp-turn-0002", "2-", "3-"]);
 
     const identity = {
       sessionId: "hosted-mixed",
@@ -699,5 +760,172 @@ describe("ACP transcript state helpers", () => {
     );
     expect(sameAcpSeenCursor(keylessCursor, keylessCursor2)).toBe(false);
     expect(countUnseenAcpAssistantTurns(allKeylessNext, keylessCursor2, isUserDirected)).toBe(0);
+  });
+
+  it("ignores delayed retired-epoch /sessions polls after in-place ACP replacement or ACP->native rollback", () => {
+    const tracker = createAcpIncarnationTracker();
+
+    // 1. In-place ACP replacement: v1/epoch-1 -> v2/epoch-2 on the same sessionId.
+    expect(
+      observeSessionIncarnation(tracker, {
+        sessionId: "hosted-replace",
+        sessionProtocol: "acp_v1_stdio",
+        acpSessionId: "acp-v1",
+        acpTranscriptEpoch: "epoch-1",
+      }),
+    ).toEqual({ changed: true, effectiveEpoch: "epoch-1" });
+    expect(
+      observeSessionIncarnation(tracker, {
+        sessionId: "hosted-replace",
+        sessionProtocol: "acp_v1_stdio",
+        acpSessionId: "acp-v2",
+        acpTranscriptEpoch: "epoch-2",
+      }),
+    ).toEqual({ changed: true, effectiveEpoch: "epoch-2" });
+
+    // Delayed /sessions snapshot carrying retired v1/epoch-1 MUST NOT regress acpSessionId or retire live epoch-2.
+    expect(
+      observeSessionIncarnation(tracker, {
+        sessionId: "hosted-replace",
+        sessionProtocol: "acp_v1_stdio",
+        acpSessionId: "acp-v1",
+        acpTranscriptEpoch: "epoch-1",
+      }),
+    ).toEqual({ changed: false, effectiveEpoch: "epoch-2" });
+    const replacedState = tracker.sessions.get("hosted-replace");
+    expect(replacedState?.sessionProtocol).toBe("acp_v1_stdio");
+    expect(replacedState?.acpSessionId).toBe("acp-v2");
+    expect(replacedState?.currentEpoch).toBe("epoch-2");
+    expect(replacedState?.retiredEpochs.has("epoch-2")).toBe(false);
+
+    // 2. In-place ACP -> native rollback on the same sessionId.
+    expect(
+      observeSessionIncarnation(tracker, {
+        sessionId: "hosted-replace",
+        sessionProtocol: "native",
+        acpSessionId: null,
+        acpTranscriptEpoch: null,
+      }),
+    ).toEqual({ changed: true, effectiveEpoch: null });
+    expect(tracker.sessions.get("hosted-replace")?.retiredEpochs.has("epoch-2")).toBe(true);
+
+    // Delayed /sessions snapshot carrying retired ACP v2/epoch-2 MUST NOT revert native rollback.
+    expect(
+      observeSessionIncarnation(tracker, {
+        sessionId: "hosted-replace",
+        sessionProtocol: "acp_v1_stdio",
+        acpSessionId: "acp-v2",
+        acpTranscriptEpoch: "epoch-2",
+      }),
+    ).toEqual({ changed: false, effectiveEpoch: null });
+    const rolledBackState = tracker.sessions.get("hosted-replace");
+    expect(rolledBackState?.sessionProtocol).toBe("native");
+    expect(rolledBackState?.acpSessionId).toBeNull();
+    expect(rolledBackState?.currentEpoch).toBeNull();
+  });
+
+  it("does not retire a /transcript-discovered Resume epoch when a delayed /sessions poll delivers null from the stopped gap", () => {
+    const tracker = createAcpIncarnationTracker();
+
+    // Case A: /transcript 200 discovers Resume epoch-2 ahead of /sessions after /sessions saw epoch-1.
+    observeSessionIncarnation(tracker, {
+      sessionId: "hosted-resume-200",
+      sessionProtocol: "acp_v1_stdio",
+      acpSessionId: "acp-res-1",
+      acpTranscriptEpoch: "epoch-1",
+    });
+    expect(tracker.sessions.get("hosted-resume-200")?.lastObservedSessionEpoch).toBe("epoch-1");
+
+    const res200 = evaluateAcpTranscriptResponse(
+      tracker,
+      {
+        sessionId: "hosted-resume-200",
+        sessionProtocol: "acp_v1_stdio",
+        acpSessionId: "acp-res-1",
+        acpTranscriptEpoch: "epoch-1",
+      },
+      {
+        session_id: "hosted-resume-200",
+        resolved_session_id: "hosted-resume-200",
+        acp_session_id: "acp-res-1",
+        transcript_epoch: "epoch-2",
+        transcript_availability: "partial",
+        transcript_revision: 1,
+        turns: [],
+      },
+    );
+    expect(res200.accepted).toBe(true);
+    expect(tracker.sessions.get("hosted-resume-200")?.currentEpoch).toBe("epoch-2");
+    expect(tracker.sessions.get("hosted-resume-200")?.lastObservedSessionEpoch).toBeNull();
+
+    // Delayed /sessions poll from the stopped gap delivers null -> MUST NOT retire live epoch-2!
+    expect(
+      observeSessionIncarnation(tracker, {
+        sessionId: "hosted-resume-200",
+        sessionProtocol: "acp_v1_stdio",
+        acpSessionId: "acp-res-1",
+        acpTranscriptEpoch: null,
+      }),
+    ).toEqual({ changed: false, effectiveEpoch: "epoch-2" });
+    expect(tracker.sessions.get("hosted-resume-200")?.retiredEpochs.has("epoch-2")).toBe(false);
+
+    // Once /sessions confirms epoch-2, a subsequent genuine stop (epoch-2 -> null) DOES retire epoch-2.
+    expect(
+      observeSessionIncarnation(tracker, {
+        sessionId: "hosted-resume-200",
+        sessionProtocol: "acp_v1_stdio",
+        acpSessionId: "acp-res-1",
+        acpTranscriptEpoch: "epoch-2",
+      }),
+    ).toEqual({ changed: false, effectiveEpoch: "epoch-2" });
+    expect(tracker.sessions.get("hosted-resume-200")?.lastObservedSessionEpoch).toBe("epoch-2");
+    expect(
+      observeSessionIncarnation(tracker, {
+        sessionId: "hosted-resume-200",
+        sessionProtocol: "acp_v1_stdio",
+        acpSessionId: "acp-res-1",
+        acpTranscriptEpoch: null,
+      }),
+    ).toEqual({ changed: true, effectiveEpoch: null });
+    expect(tracker.sessions.get("hosted-resume-200")?.retiredEpochs.has("epoch-2")).toBe(true);
+
+    // Case B: /transcript 503 discovers Resume epoch-2 ahead of /sessions after /sessions saw epoch-1.
+    observeSessionIncarnation(tracker, {
+      sessionId: "hosted-resume-503",
+      sessionProtocol: "acp_v1_stdio",
+      acpSessionId: "acp-res-2",
+      acpTranscriptEpoch: "epoch-1",
+    });
+    const res503 = evaluateAcpTranscriptError(
+      tracker,
+      {
+        sessionId: "hosted-resume-503",
+        sessionProtocol: "acp_v1_stdio",
+        acpSessionId: "acp-res-2",
+        acpTranscriptEpoch: "epoch-1",
+      },
+      {
+        code: "transcript_unavailable",
+        reason: "unstable_or_unreadable",
+        resolved_session_id: "hosted-resume-503",
+        acp_session_id: "acp-res-2",
+        transcript_epoch: "epoch-2",
+      },
+    );
+    expect(res503.accepted).toBe(true);
+    expect(res503.epochChanged).toBe(true);
+    expect(tracker.sessions.get("hosted-resume-503")?.currentEpoch).toBe("epoch-2");
+    expect(tracker.sessions.get("hosted-resume-503")?.lastObservedSessionEpoch).toBeNull();
+
+    // Delayed /sessions poll delivering null MUST NOT retire live epoch-2.
+    expect(
+      observeSessionIncarnation(tracker, {
+        sessionId: "hosted-resume-503",
+        sessionProtocol: "acp_v1_stdio",
+        acpSessionId: "acp-res-2",
+        acpTranscriptEpoch: null,
+      }),
+    ).toEqual({ changed: false, effectiveEpoch: "epoch-2" });
+    expect(tracker.sessions.get("hosted-resume-503")?.retiredEpochs.has("epoch-2")).toBe(false);
   });
 });

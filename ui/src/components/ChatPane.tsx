@@ -59,6 +59,7 @@ import {
   type TranscriptReadOwner,
 } from "../lib/transcriptReadGuard";
 import {
+  buildTranscriptTurnKeys,
   createAcpIncarnationTracker,
   evaluateAcpTranscriptError,
   evaluateAcpTranscriptResponse,
@@ -344,6 +345,7 @@ export interface EncapsulatedWorkBlockProps {
   groups: CoalescedTurnGroup[];
   agentDisplayName?: string;
   isLastActive?: boolean;
+  getTurnKey?: (turn: TranscriptTurn) => string;
   onOpenArtifact?: (pathOrUrl: string) => void;
 }
 
@@ -351,6 +353,7 @@ export const EncapsulatedWorkBlock: React.FC<EncapsulatedWorkBlockProps> = ({
   groups,
   agentDisplayName,
   isLastActive = false,
+  getTurnKey,
   onOpenArtifact,
 }) => {
   const [expanded, setExpanded] = React.useState(false);
@@ -624,7 +627,7 @@ export const EncapsulatedWorkBlock: React.FC<EncapsulatedWorkBlockProps> = ({
         >
           {groups.map((group, gIdx) => (
             <TurnCard
-              key={getTranscriptTurnKey(group.turn)}
+              key={getTurnKey ? getTurnKey(group.turn) : getTranscriptTurnKey(group.turn)}
               turn={group.turn}
               attachedToolOutputs={group.attachedToolOutputs}
               agentDisplayName={agentDisplayName}
@@ -2264,9 +2267,6 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const effectiveIsBusy = isBusy ?? (metadataMatches ? internalIsBusy : false);
   const effectiveInFlightUnconfirmed = inFlightUnconfirmed ?? (metadataMatches && internalInFlightUnconfirmed);
   const effectiveIsWorkingProp = isWorking ?? (metadataMatches ? internalIsWorking : undefined);
-  const isActivelyWorking = effectiveIsWorkingProp ?? (effectiveIsBusy && !effectiveInFlightUnconfirmed);
-  const activityLabel = isActivelyWorking ? "Busy · Working"
-    : effectiveIsBusy ? "Busy · Waiting for confirmation" : "Idle";
   const observedQueue = queue ?? (metadataMatches ? internalQueue : []);
   const queueEpochEvidence = queueEpoch ?? (metadataMatches ? internalQueueEpoch : undefined);
   const effectiveQueueUnavailable =
@@ -2278,6 +2278,21 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       (metadataMatches ? internalUncertainPermissionFencesCount : 0),
     effectiveUncertainPermissionFences.length,
   );
+  const isAcpEffective = isAcpSession || owner.sessionProtocol === "acp_v1_stdio";
+  const isActivelyWorking =
+    effectiveIsWorkingProp ??
+    (effectiveIsBusy &&
+      !effectiveInFlightUnconfirmed &&
+      effectiveUncertainPermissionFencesCount === 0 &&
+      !effectiveQueueUnavailable &&
+      !(isAcpEffective && effectiveRefreshState === "unavailable"));
+  const activityLabel = isActivelyWorking
+    ? "Busy · Working"
+    : effectiveIsBusy
+      ? "Busy · Waiting for confirmation"
+      : effectiveQueueUnavailable
+        ? "Queue status unavailable"
+        : "Idle";
   const effectiveTranscriptAvailability: AcpTranscriptAvailability | null =
     transcriptAvailability !== undefined
       ? transcriptAvailability
@@ -2480,7 +2495,11 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       setInternalQueue([]);
       setInternalQueueEpoch(undefined);
       setInternalQueueObservation(null);
+      setInternalQueueUnavailable(false);
+      setInternalUncertainPermissionFences([]);
+      setInternalUncertainPermissionFencesCount(0);
       setInternalIsBusy(false);
+      setInternalIsWorking(undefined);
       setInternalInFlightUnconfirmed(false);
       setInternalContextUsage(null);
       setInternalQuotaUsage(null);
@@ -3416,16 +3435,19 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       const prevMetaMatches = sameTranscriptOwner(metadataOwnerRef.current, effectiveOwner);
       setMetadataOwner(effectiveOwner);
       if (response.queue_unavailable === true) {
+        const hasStreamingTurn = response.turns.some((turn) => turn.streaming === true);
         setInternalQueueUnavailable(true);
         setInternalQueueObservation(null);
         if (!prevMetaMatches) {
           setInternalQueue([]);
           setInternalQueueEpoch(undefined);
           setInternalIsBusy(false);
-          setInternalIsWorking(undefined);
+          setInternalIsWorking(hasStreamingTurn ? true : undefined);
           setInternalInFlightUnconfirmed(false);
           setInternalUncertainPermissionFences([]);
           setInternalUncertainPermissionFencesCount(0);
+        } else if (hasStreamingTurn) {
+          setInternalIsWorking(true);
         }
       } else {
         setInternalQueueUnavailable(false);
@@ -3527,12 +3549,12 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             setInternalQueue([]);
             setInternalQueueEpoch(undefined);
             setInternalIsBusy(false);
-            setInternalIsWorking(undefined);
+            setInternalIsWorking(false);
             setInternalInFlightUnconfirmed(false);
             setInternalUncertainPermissionFences([]);
             setInternalUncertainPermissionFencesCount(0);
           } else {
-            setInternalIsWorking(undefined);
+            setInternalIsWorking(false);
           }
         } else {
           const queue = err.details.queue;
@@ -3570,7 +3592,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
             if (isAcpError && hasIsWorking) {
               setInternalIsWorking(err.details.is_working as boolean);
             } else {
-              setInternalIsWorking(hasIsWorking ? false : undefined);
+              setInternalIsWorking(false);
             }
             if (hasInFlightUnconfirmed) {
               setInternalInFlightUnconfirmed(err.details.in_flight_unconfirmed as boolean);
@@ -3673,6 +3695,20 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       hiddenTurnCount: hidden,
     };
   }, [filteredTurns, filterQuery, visibleTurnLimit]);
+  const effectiveAcpTranscriptEpoch = owner.acpTranscriptEpoch ?? null;
+  const turnKeyOptions = React.useMemo(
+    () => ({
+      isAcp: isAcpEffective,
+      acpTranscriptEpoch: effectiveAcpTranscriptEpoch,
+    }),
+    [isAcpEffective, effectiveAcpTranscriptEpoch],
+  );
+  const displayedTurnKeys = React.useMemo(
+    () => buildTranscriptTurnKeys(displayedTurns, turnKeyOptions),
+    [displayedTurns, turnKeyOptions],
+  );
+  const resolveTurnKey = (turn: TranscriptTurn): string =>
+    displayedTurnKeys.get(turn) ?? getTranscriptTurnKey(turn, turnKeyOptions);
 
   React.useEffect(() => {
     setVisibleTurnLimit(100);
@@ -5439,10 +5475,12 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         )}
         {effectiveRefreshState === "denied" && <div role="status">History access denied</div>}
         {effectiveRefreshState === "loading" && effectiveTurns.length === 0 && (
-          <div role="status">Loading history…</div>
+          <div role="status" data-testid="chat-loading-state">Loading history…</div>
         )}
 
-        {effectiveRefreshState === "ready" && isPartialHistory && effectiveTurns.length > 0 && (
+        {(effectiveRefreshState === "ready" || effectiveRefreshState === "stale") &&
+          isPartialHistory &&
+          (effectiveTurns.length > 0 || Boolean(pendingPrompt)) && (
           <div
             role="status"
             className="fd-card"
@@ -5459,7 +5497,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           </div>
         )}
 
-        {effectiveRefreshState === "ready" && isHistoryTruncated && (
+        {(effectiveRefreshState === "ready" || effectiveRefreshState === "stale") &&
+          isHistoryTruncated && (
           <div
             role="status"
             className="fd-card"
@@ -5478,7 +5517,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
           </div>
         )}
 
-        {effectiveRefreshState === "ready" &&
+        {(effectiveRefreshState === "ready" || effectiveRefreshState === "stale") &&
         isPartialHistory &&
         effectiveTurns.length === 0 &&
         !pendingPrompt ? (
@@ -5564,10 +5603,11 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                 if (item.kind === "work-run") {
                   return (
                     <EncapsulatedWorkBlock
-                      key={`work-run-${getTranscriptTurnKey(item.groups[0].turn)}-${getTranscriptTurnKey(item.groups[item.groups.length - 1].turn)}`}
+                      key={`work-run:${resolveTurnKey(item.groups[0].turn)}`}
                       groups={item.groups}
                       agentDisplayName={agentDisplayName ?? agentName ?? undefined}
                       isLastActive={isActivelyWorking && isLastItem}
+                      getTurnKey={resolveTurnKey}
                       onOpenArtifact={onOpenArtifact}
                     />
                   );
@@ -5575,7 +5615,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                 const group = item.group;
                 return (
                   <TurnCard
-                    key={getTranscriptTurnKey(group.turn)}
+                    key={resolveTurnKey(group.turn)}
                     turn={group.turn}
                     attachedToolOutputs={group.attachedToolOutputs}
                     agentDisplayName={agentDisplayName ?? agentName ?? undefined}

@@ -91,6 +91,8 @@ interface AppHarnessOptions {
   onTranscript: (target: string, url: string) => Promise<Response> | Response;
   onInterrupt?: (target: string) => Promise<Response> | Response;
   onQueue?: (target: string) => Promise<Response> | Response;
+  onSendPrompt?: (target: string, body: Record<string, unknown>) => Promise<Response> | Response;
+  onCancelQueued?: (target: string, promptId: string) => Promise<Response> | Response;
 }
 
 function mountAppHarness(opts: AppHarnessOptions) {
@@ -112,6 +114,30 @@ function mountAppHarness(opts: AppHarnessOptions) {
         is_busy: false,
         is_working: false,
         in_flight_unconfirmed: false,
+        queue: [],
+        queue_epoch: "q-epoch-1",
+      }));
+  let sendPromptHandler =
+    opts.onSendPrompt ??
+    ((target: string, body: Record<string, unknown>) =>
+      jsonResponse({
+        session_id: target,
+        queued: false,
+        delivered: true,
+        effective_body: typeof body.prompt === "string" ? body.prompt : "",
+        accepted_at: new Date().toISOString(),
+        is_busy: true,
+        queue: [],
+        queue_epoch: "q-epoch-1",
+      }));
+  let cancelQueuedHandler =
+    opts.onCancelQueued ??
+    ((target: string, promptId: string) =>
+      jsonResponse({
+        session_id: target,
+        status: "cancelled",
+        prompt_id: promptId,
+        is_busy: false,
         queue: [],
         queue_epoch: "q-epoch-1",
       }));
@@ -194,9 +220,24 @@ function mountAppHarness(opts: AppHarnessOptions) {
     if (transcriptMatch) {
       return await transcriptHandler(decodeURIComponent(transcriptMatch[1]), url);
     }
+    const queueCancelMatch = url.match(/\/api\/v1\/sessions\/([^/?]+)\/queue\/([^/?]+)$/);
+    if (queueCancelMatch && method === "DELETE") {
+      return await cancelQueuedHandler(
+        decodeURIComponent(queueCancelMatch[1]),
+        decodeURIComponent(queueCancelMatch[2]),
+      );
+    }
     const queueMatch = url.match(/\/api\/v1\/sessions\/([^/?]+)\/queue$/);
     if (queueMatch) {
       return await queueHandler(decodeURIComponent(queueMatch[1]));
+    }
+    const promptMatch = url.match(/\/api\/v1\/sessions\/([^/?]+)\/prompt$/);
+    if (promptMatch && method === "POST") {
+      const parsedBody =
+        typeof init?.body === "string" && init.body.length > 0
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : {};
+      return await sendPromptHandler(decodeURIComponent(promptMatch[1]), parsedBody);
     }
     const interruptMatch = url.match(/\/api\/v1\/sessions\/([^/?]+)\/interrupt$/);
     if (interruptMatch && method === "POST") {
@@ -236,6 +277,12 @@ function mountAppHarness(opts: AppHarnessOptions) {
     },
     setQueueHandler(fn: NonNullable<AppHarnessOptions["onQueue"]>) {
       queueHandler = fn;
+    },
+    setSendPromptHandler(fn: NonNullable<AppHarnessOptions["onSendPrompt"]>) {
+      sendPromptHandler = fn;
+    },
+    setCancelQueuedHandler(fn: NonNullable<AppHarnessOptions["onCancelQueued"]>) {
+      cancelQueuedHandler = fn;
     },
     refresh() {
       fireEvent.click(screen.getByTestId("chat-refresh-btn"));
@@ -429,8 +476,10 @@ describe("ACP Transcript UI Consumer (PR 2)", () => {
       await screen.findByText("Epoch 1 revision 12 message");
 
       // Same epoch with LOWER revision (9 < 12) must be rejected without clobbering rev 12.
-      currentTranscript = () =>
-        jsonResponse({
+      let staleRev9Served = 0;
+      currentTranscript = () => {
+        staleRev9Served += 1;
+        return jsonResponse({
           session_id: "hosted-alice",
           resolved_session_id: "hosted-alice",
           acp_session_id: "acp-conv-alice",
@@ -445,8 +494,22 @@ describe("ACP Transcript UI Consumer (PR 2)", () => {
           queue: [],
           queue_epoch: "q-1",
         });
+      };
+      const transcriptCallsBefore = h.fetchMock.mock.calls.filter(([u]) =>
+        String(u).includes("/sessions/hosted-alice/transcript"),
+      ).length;
       h.refresh();
-      await waitFor(() => expect(h.fetchMock).toHaveBeenCalled());
+      await waitFor(() => {
+        expect(staleRev9Served).toBeGreaterThanOrEqual(1);
+        expect(
+          h.fetchMock.mock.calls.filter(([u]) =>
+            String(u).includes("/sessions/hosted-alice/transcript"),
+          ).length,
+        ).toBeGreaterThanOrEqual(transcriptCallsBefore + 1);
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
       expect(screen.getByText("Epoch 1 revision 12 message")).toBeInTheDocument();
       expect(screen.queryByText("STALE rev 9 text")).toBeNull();
 
@@ -478,8 +541,10 @@ describe("ACP Transcript UI Consumer (PR 2)", () => {
       expect(screen.queryByText("Epoch 1 revision 12 message")).toBeNull();
 
       // Late 503 from retired epoch-1 must be ignored (must not overwrite epoch-2 partial state).
-      currentTranscript = () =>
-        jsonResponse(
+      let retiredEpoch1ErrorServed = 0;
+      currentTranscript = () => {
+        retiredEpoch1ErrorServed += 1;
+        return jsonResponse(
           {
             code: "transcript_unavailable",
             reason: "protocol_integrity_fenced",
@@ -489,8 +554,12 @@ describe("ACP Transcript UI Consumer (PR 2)", () => {
           },
           503,
         );
+      };
       h.refresh();
-      await new Promise((r) => setTimeout(r, 30));
+      await waitFor(() => expect(retiredEpoch1ErrorServed).toBeGreaterThanOrEqual(1));
+      await act(async () => {
+        await Promise.resolve();
+      });
       expect(screen.getByTestId("chat-partial-history-empty")).toBeInTheDocument();
       expect(screen.queryByTestId("chat-history-unavailable")).toBeNull();
 
@@ -1105,13 +1174,41 @@ describe("ACP Transcript UI Consumer (PR 2)", () => {
             queue: [],
           } satisfies SessionTranscriptResponse;
         }
-        // Current-epoch 503 protocol_integrity_fenced -> renders explicit unavailable banner.
+        if (fetchStep === 3) {
+          // Advance to epoch-2 (Resume restart with lower revision 1).
+          return {
+            session_id: "hosted-alice",
+            resolved_session_id: "hosted-alice",
+            acp_session_id: "acp-conv-1",
+            transcript_epoch: "epoch-2",
+            transcript_availability: "available",
+            transcript_truncated: false,
+            transcript_revision: 1,
+            total_turns: 1,
+            turns: [acpTurn(0, "assistant", "Standalone epoch-2 rev 1", "acp-turn-e2-1", false)],
+            is_busy: false,
+            is_working: false,
+            queue: [],
+          } satisfies SessionTranscriptResponse;
+        }
+        if (fetchStep === 4) {
+          // Stale pre-restart retired epoch-1 503 -> silently ignored without wiping epoch-2 turns!
+          throw new HubApiError(503, "stale fenced", undefined, undefined, {
+            code: "transcript_unavailable",
+            reason: "protocol_integrity_fenced",
+            resolved_session_id: "hosted-alice",
+            acp_session_id: "acp-conv-1",
+            transcript_epoch: "epoch-1",
+            queue_unavailable: true,
+          });
+        }
+        // Current-epoch (epoch-2) 503 protocol_integrity_fenced -> renders explicit unavailable banner & Queue status unavailable.
         throw new HubApiError(503, "fenced", undefined, undefined, {
           code: "transcript_unavailable",
           reason: "protocol_integrity_fenced",
           resolved_session_id: "hosted-alice",
           acp_session_id: "acp-conv-1",
-          transcript_epoch: "epoch-1",
+          transcript_epoch: "epoch-2",
           queue_unavailable: true,
         });
       }),
@@ -1136,9 +1233,23 @@ describe("ACP Transcript UI Consumer (PR 2)", () => {
     expect(screen.getByText("Standalone rev 5")).toBeInTheDocument();
     expect(screen.queryByText("STALE standalone rev 2")).toBeNull();
 
+    // Advance to epoch-2.
+    fireEvent.click(screen.getByTestId("chat-refresh-btn"));
+    await screen.findByText("Standalone epoch-2 rev 1");
+
+    // Retired epoch-1 503 must be silently ignored without wiping epoch-2 turns.
+    fireEvent.click(screen.getByTestId("chat-refresh-btn"));
+    await waitFor(() => expect(mockApiClient.getSessionTranscript).toHaveBeenCalledTimes(4));
+    expect(screen.getByText("Standalone epoch-2 rev 1")).toBeInTheDocument();
+    expect(screen.queryByTestId("chat-history-unavailable")).toBeNull();
+    expect(screen.queryByTestId("queue-unavailable-banner")).toBeNull();
+
+    // Current epoch-2 503 with queue_unavailable: true shows unavailable banner and "Queue status unavailable" (not "Idle").
     fireEvent.click(screen.getByTestId("chat-refresh-btn"));
     await screen.findByTestId("chat-history-unavailable");
     expect(screen.getByTestId("queue-unavailable-banner")).toBeInTheDocument();
+    expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Queue status unavailable");
+    expect(screen.getByTestId("session-busy-badge")).not.toHaveTextContent("Idle");
   });
 
   it("scans background ACP agents even when default agent selection falls back to the first roster agent", async () => {
@@ -1434,7 +1545,37 @@ describe("ACP Transcript UI Consumer (PR 2)", () => {
     fireEvent.click(screen.getByTestId("chat-refresh-btn"));
     await screen.findByText("Alice epoch-a3 turn");
 
-    // Driver stops: prop acpTranscriptEpoch changes to null -> stale epoch-a3 turn MUST be invalidated immediately!
+    // Delayed null from the stopped gap BEFORE props confirm epoch-a3 MUST NOT retire live epoch-a3!
+    rerender(
+      <ChatPane
+        agentName="alice"
+        agentDisplayName="Alice"
+        adapter="synthetic"
+        sessionId="hosted-alice"
+        sessionProtocol="acp_v1_stdio"
+        acpSessionId="acp-conv-a"
+        acpTranscriptEpoch={null}
+        apiClient={mockApiClient}
+      />,
+    );
+    expect(screen.getByText("Alice epoch-a3 turn")).toBeInTheDocument();
+
+    // Props catch up to confirm live epoch-a3, then driver genuinely stops (epoch-a3 -> null):
+    // stale epoch-a3 turn MUST be invalidated immediately!
+    rerender(
+      <ChatPane
+        agentName="alice"
+        agentDisplayName="Alice"
+        adapter="synthetic"
+        sessionId="hosted-alice"
+        sessionProtocol="acp_v1_stdio"
+        acpSessionId="acp-conv-a"
+        acpTranscriptEpoch="epoch-a3"
+        apiClient={mockApiClient}
+      />,
+    );
+    expect(screen.getByText("Alice epoch-a3 turn")).toBeInTheDocument();
+
     holdAliceStopFetch = true;
     rerender(
       <ChatPane
@@ -2331,6 +2472,8 @@ describe("ACP Transcript UI Consumer (PR 2)", () => {
       // 1. Before /transcript resolves (!metadataMatches), /sessions queue_unavailable: true immediately shows queue-unavailable-banner.
       await waitFor(() => expect(releaseInitialAliceTranscript).not.toBeNull());
       expect(screen.getByTestId("queue-unavailable-banner")).toBeInTheDocument();
+      expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Queue status unavailable");
+      expect(screen.getByTestId("session-busy-badge")).not.toHaveTextContent("Idle");
       expect(screen.getByTestId("session-busy-badge")).not.toHaveTextContent("Busy · Working");
       // Meanwhile background Bob is live & working.
       await waitFor(() => {
@@ -2404,5 +2547,870 @@ describe("ACP Transcript UI Consumer (PR 2)", () => {
     } finally {
       h.unmount();
     }
+  });
+
+  it("does not report active work on ACP 200 OK with queue_unavailable: true and trailing user turn unless streaming is true (#4)", async () => {
+    const aliceSession: DiscoveredSessionSummary = {
+      id: "hosted-alice",
+      source: "route",
+      adapter: "synthetic",
+      persona: "alice",
+      status: "active",
+      session_protocol: "acp_v1_stdio",
+      acp_session_id: "acp-alice-qu-user",
+      acp_generation: 1,
+      acp_transcript_epoch: "epoch-1",
+      queue_unavailable: true,
+    };
+
+    let stage: "trailing-user" | "streaming-turn" = "trailing-user";
+    const h = mountAppHarness({
+      initialSessions: [aliceSession],
+      initialAgent: "alice",
+      onTranscript: () => {
+        if (stage === "trailing-user") {
+          return jsonResponse({
+            session_id: "hosted-alice",
+            resolved_session_id: "hosted-alice",
+            acp_session_id: "acp-alice-qu-user",
+            transcript_epoch: "epoch-1",
+            transcript_availability: "available",
+            transcript_truncated: false,
+            transcript_revision: 1,
+            total_turns: 1,
+            turns: [acpTurn(0, "user", "Prompt waiting behind unavailable queue", "acp-qu-u0", false)],
+            queue_unavailable: true,
+          });
+        }
+        return jsonResponse({
+          session_id: "hosted-alice",
+          resolved_session_id: "hosted-alice",
+          acp_session_id: "acp-alice-qu-user",
+          transcript_epoch: "epoch-1",
+          transcript_availability: "available",
+          transcript_truncated: false,
+          transcript_revision: 2,
+          total_turns: 2,
+          turns: [
+            acpTurn(0, "user", "Prompt waiting behind unavailable queue", "acp-qu-u0", false),
+            acpTurn(1, "assistant", "Streaming reply...", "acp-qu-a1", true),
+          ],
+          queue_unavailable: true,
+        });
+      },
+    });
+
+    try {
+      const userCard = await screen.findByTestId("turn-card-0");
+      expect(within(userCard).getByText("Prompt waiting behind unavailable queue")).toBeInTheDocument();
+      expect(screen.getByTestId("queue-unavailable-banner")).toBeInTheDocument();
+      expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Queue status unavailable");
+      expect(screen.getByTestId("session-busy-badge")).not.toHaveTextContent("Busy · Working");
+      expect(screen.queryByTestId("live-thinking-indicator")).toBeNull();
+      expect(screen.getByTestId("activity-tag-alice")).not.toHaveAttribute("data-activity", "working");
+
+      // When a streaming turn IS present under queue_unavailable: true, active work IS reported.
+      stage = "streaming-turn";
+      h.refresh();
+      await screen.findByText("Streaming reply...");
+      expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Busy · Working");
+      expect(screen.getByTestId("activity-tag-alice")).toHaveAttribute("data-activity", "working");
+    } finally {
+      h.unmount();
+    }
+  });
+
+  it("keeps settled S5 permission fence in Waiting for confirmation on standalone ChatPane 503 with queue_unavailable or omitted is_working (#5)", async () => {
+    let step = 0;
+    const mockApiClient = {
+      getToken: () => "tok",
+      getBaseUrl: () => "http://localhost:8787",
+      getPrincipalKey: () => "owner",
+      listSlashCommands: vi.fn(async () => ({ commands: [] })),
+      getSessionTranscript: vi.fn(async () => {
+        step += 1;
+        if (step === 1) {
+          return {
+            session_id: "hosted-alice",
+            resolved_session_id: "hosted-alice",
+            acp_session_id: "acp-conv-s5",
+            transcript_epoch: "epoch-1",
+            transcript_availability: "available",
+            transcript_truncated: false,
+            transcript_revision: 1,
+            total_turns: 1,
+            turns: [acpTurn(0, "assistant", "Settled S5 turn", "acp-s5-0", false)],
+            is_busy: true,
+            is_working: false,
+            in_flight_unconfirmed: false,
+            queue: [],
+            uncertain_permission_fences: [SAMPLE_FENCE],
+            uncertain_permission_fences_count: 1,
+          } satisfies SessionTranscriptResponse;
+        }
+        if (step === 2) {
+          throw new HubApiError(503, "queue unavailable", undefined, undefined, {
+            code: "transcript_unavailable",
+            reason: "unstable_or_unreadable",
+            resolved_session_id: "hosted-alice",
+            acp_session_id: "acp-conv-s5",
+            transcript_epoch: "epoch-1",
+            queue_unavailable: true,
+          });
+        }
+        throw new HubApiError(503, "omitted is_working", undefined, undefined, {
+          code: "transcript_unavailable",
+          reason: "protocol_integrity_fenced",
+          resolved_session_id: "hosted-alice",
+          acp_session_id: "acp-conv-s5",
+          transcript_epoch: "epoch-1",
+          is_busy: true,
+          in_flight_unconfirmed: false,
+          uncertain_permission_fences: [SAMPLE_FENCE],
+          uncertain_permission_fences_count: 1,
+        });
+      }),
+    } as unknown as HubApiClient;
+
+    render(
+      <ChatPane
+        agentName="alice"
+        agentDisplayName="Alice"
+        adapter="synthetic"
+        sessionId="hosted-alice"
+        sessionProtocol="acp_v1_stdio"
+        acpSessionId="acp-conv-s5"
+        acpTranscriptEpoch="epoch-1"
+        apiClient={mockApiClient}
+      />,
+    );
+
+    await screen.findByText("Settled S5 turn");
+    expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Busy · Waiting for confirmation");
+    expect(screen.queryByTestId("live-thinking-indicator")).toBeNull();
+
+    // 503 with queue_unavailable: true must NOT flip settled S5 fence to "Busy · Working".
+    fireEvent.click(screen.getByTestId("chat-refresh-btn"));
+    await screen.findByTestId("queue-unavailable-banner");
+    expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Busy · Waiting for confirmation");
+    expect(screen.getByTestId("session-busy-badge")).not.toHaveTextContent("Busy · Working");
+    expect(screen.queryByTestId("live-thinking-indicator")).toBeNull();
+
+    // 503 with is_busy: true and omitted is_working must NOT flip settled S5 fence to "Busy · Working".
+    fireEvent.click(screen.getByTestId("chat-refresh-btn"));
+    await screen.findByTestId("chat-history-unavailable");
+    expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Busy · Waiting for confirmation");
+    expect(screen.getByTestId("session-busy-badge")).not.toHaveTextContent("Busy · Working");
+    expect(screen.queryByTestId("live-thinking-indicator")).toBeNull();
+  });
+
+  it("preserves prior foreground working/busy state across 200 and 503 queue_unavailable: true reads (#6)", async () => {
+    const aliceSession: DiscoveredSessionSummary = {
+      id: "hosted-alice",
+      source: "route",
+      adapter: "synthetic",
+      persona: "alice",
+      status: "active",
+      session_protocol: "acp_v1_stdio",
+      acp_session_id: "acp-alice-fg-qu",
+      acp_generation: 1,
+      acp_transcript_epoch: "epoch-1",
+      is_busy: true,
+      is_working: true,
+    };
+
+    let stage: "working" | "qu-200" | "qu-503" = "working";
+    const h = mountAppHarness({
+      initialSessions: [aliceSession],
+      initialAgent: "alice",
+      onTranscript: () => {
+        if (stage === "working") {
+          return jsonResponse({
+            session_id: "hosted-alice",
+            resolved_session_id: "hosted-alice",
+            acp_session_id: "acp-alice-fg-qu",
+            transcript_epoch: "epoch-1",
+            transcript_availability: "available",
+            transcript_truncated: false,
+            transcript_revision: 1,
+            total_turns: 1,
+            turns: [acpTurn(0, "assistant", "Actively working turn", "acp-fg-0", false)],
+            is_busy: true,
+            is_working: true,
+            queue: [],
+            queue_epoch: "q-1",
+          });
+        }
+        if (stage === "qu-200") {
+          return jsonResponse({
+            session_id: "hosted-alice",
+            resolved_session_id: "hosted-alice",
+            acp_session_id: "acp-alice-fg-qu",
+            transcript_epoch: "epoch-1",
+            transcript_availability: "available",
+            transcript_truncated: false,
+            transcript_revision: 2,
+            total_turns: 1,
+            turns: [acpTurn(0, "assistant", "Snapshot while queue unavailable", "acp-fg-0", false)],
+            queue_unavailable: true,
+          });
+        }
+        return jsonResponse(
+          {
+            code: "transcript_unavailable",
+            reason: "unstable_or_unreadable",
+            resolved_session_id: "hosted-alice",
+            acp_session_id: "acp-alice-fg-qu",
+            transcript_epoch: "epoch-1",
+            queue_unavailable: true,
+          },
+          503,
+        );
+      },
+    });
+
+    try {
+      await screen.findByText("Actively working turn");
+      expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Busy · Working");
+      expect(screen.getByTestId("activity-tag-alice")).toHaveAttribute("data-activity", "working");
+
+      // Foreground 200 OK with queue_unavailable: true preserves working snapshot and roster activity.
+      stage = "qu-200";
+      h.setSessions([{ ...aliceSession, is_busy: undefined, is_working: undefined, queue_unavailable: true }]);
+      h.refresh();
+      await screen.findByText("Snapshot while queue unavailable");
+      expect(screen.getByTestId("queue-unavailable-banner")).toBeInTheDocument();
+      expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Busy · Working");
+      expect(screen.getByTestId("activity-tag-alice")).toHaveAttribute("data-activity", "working");
+
+      // Foreground 503 with queue_unavailable: true preserves roster activity (does not erase busyByAgent to false).
+      stage = "qu-503";
+      h.refresh();
+      await screen.findByTestId("chat-history-stale");
+      expect(screen.getByTestId("activity-tag-alice")).toHaveAttribute("data-activity", "working");
+    } finally {
+      h.unmount();
+    }
+  });
+
+  it("does not mask /sessions in_flight_unconfirmed: true with cached false and does not bleed unconfirmed across in-place replacement or rollback (#7)", async () => {
+    const baseAcpSession: DiscoveredSessionSummary = {
+      id: "hosted-alice",
+      source: "route",
+      adapter: "synthetic",
+      persona: "alice",
+      status: "active",
+      session_protocol: "acp_v1_stdio",
+      acp_session_id: "acp-v1",
+      acp_generation: 1,
+      acp_transcript_epoch: "epoch-1",
+      is_busy: false,
+      is_working: false,
+      in_flight_unconfirmed: false,
+    };
+
+    let stage:
+      | "healthy-false"
+      | "qu-200"
+      | "fresh-clears"
+      | "confirmed-true"
+      | "replacement-qu"
+      | "native-rollback" = "healthy-false";
+
+    const h = mountAppHarness({
+      initialSessions: [baseAcpSession],
+      initialAgent: "alice",
+      onTranscript: () => {
+        if (stage === "healthy-false") {
+          return jsonResponse({
+            session_id: "hosted-alice",
+            resolved_session_id: "hosted-alice",
+            acp_session_id: "acp-v1",
+            transcript_epoch: "epoch-1",
+            transcript_availability: "available",
+            transcript_truncated: false,
+            transcript_revision: 1,
+            total_turns: 1,
+            turns: [acpTurn(0, "assistant", "Healthy initial turn", "acp-u-0", false)],
+            is_busy: false,
+            is_working: false,
+            in_flight_unconfirmed: false,
+            queue: [],
+            queue_epoch: "q-1",
+          });
+        }
+        if (stage === "qu-200") {
+          return jsonResponse({
+            session_id: "hosted-alice",
+            resolved_session_id: "hosted-alice",
+            acp_session_id: "acp-v1",
+            transcript_epoch: "epoch-1",
+            transcript_availability: "available",
+            transcript_truncated: false,
+            transcript_revision: 2,
+            total_turns: 1,
+            turns: [acpTurn(0, "assistant", "Turn during queue_unavailable", "acp-u-0", false)],
+            queue_unavailable: true,
+          });
+        }
+        if (stage === "fresh-clears") {
+          return jsonResponse({
+            session_id: "hosted-alice",
+            resolved_session_id: "hosted-alice",
+            acp_session_id: "acp-v1",
+            transcript_epoch: "epoch-1",
+            transcript_availability: "available",
+            transcript_truncated: false,
+            transcript_revision: 3,
+            total_turns: 1,
+            turns: [acpTurn(0, "assistant", "Fresh authoritative cleared turn", "acp-u-1", false)],
+            is_busy: false,
+            is_working: false,
+            in_flight_unconfirmed: false,
+            queue: [],
+            queue_epoch: "q-1",
+          });
+        }
+        if (stage === "confirmed-true") {
+          return jsonResponse({
+            session_id: "hosted-alice",
+            resolved_session_id: "hosted-alice",
+            acp_session_id: "acp-v1",
+            transcript_epoch: "epoch-1",
+            transcript_availability: "available",
+            transcript_truncated: false,
+            transcript_revision: 4,
+            total_turns: 1,
+            turns: [acpTurn(0, "assistant", "V1 unconfirmed turn", "acp-u-2", false)],
+            is_busy: true,
+            is_working: false,
+            in_flight_unconfirmed: true,
+            queue: [],
+            queue_epoch: "q-1",
+          });
+        }
+        if (stage === "replacement-qu") {
+          return jsonResponse({
+            session_id: "hosted-alice",
+            resolved_session_id: "hosted-alice",
+            acp_session_id: "acp-v2",
+            transcript_epoch: "epoch-2",
+            transcript_availability: "available",
+            transcript_truncated: false,
+            transcript_revision: 1,
+            total_turns: 1,
+            turns: [acpTurn(0, "assistant", "V2 replaced turn", "acp-v2-0", false)],
+            queue_unavailable: true,
+          });
+        }
+        return jsonResponse({
+          session_id: "hosted-alice",
+          resolved_session_id: "hosted-alice",
+          turns: [
+            { index: 0, role: "assistant", content: "Native rolled back turn", thinking: null, tool_calls: [], created_at: "2027-01-01T12:00:00Z" },
+          ],
+          is_busy: false,
+          queue: [],
+        });
+      },
+    });
+
+    try {
+      // 1. Initial healthy read caches unconfirmedBySession["hosted-alice"] = false.
+      await screen.findByText("Healthy initial turn");
+      expect(screen.queryByText(/Previous send could not be confirmed/i)).toBeNull();
+
+      // 2. /sessions reports in_flight_unconfirmed: true while /transcript returns queue_unavailable: true ->
+      // cached false MUST NOT mask /sessions in_flight_unconfirmed: true!
+      stage = "qu-200";
+      h.setSessions([{ ...baseAcpSession, is_busy: true, in_flight_unconfirmed: true }]);
+      h.refresh();
+      await screen.findByText("Turn during queue_unavailable");
+      expect(screen.getByText(/Previous send could not be confirmed/i)).toBeInTheDocument();
+      expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Busy · Waiting for confirmation");
+
+      // 3. Authoritative non-queue_unavailable 200 OK with in_flight_unconfirmed: false clears it even if /sessions still lags.
+      stage = "fresh-clears";
+      h.refresh();
+      await screen.findByText("Fresh authoritative cleared turn");
+      expect(screen.queryByText(/Previous send could not be confirmed/i)).toBeNull();
+      expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Idle");
+
+      // 4. Latch in_flight_unconfirmed: true on v1, then in-place replace to v2/epoch-2 (with queue_unavailable: true on v2) ->
+      // v1's unconfirmed flag MUST NOT bleed onto v2!
+      stage = "confirmed-true";
+      h.setSessions([{ ...baseAcpSession, is_busy: true, in_flight_unconfirmed: true }]);
+      h.refresh();
+      await screen.findByText("V1 unconfirmed turn");
+      expect(screen.getByText(/Previous send could not be confirmed/i)).toBeInTheDocument();
+
+      stage = "replacement-qu";
+      h.setSessions([
+        {
+          ...baseAcpSession,
+          acp_session_id: "acp-v2",
+          acp_generation: 2,
+          acp_transcript_epoch: "epoch-2",
+          is_busy: false,
+          in_flight_unconfirmed: false,
+        },
+      ]);
+      h.refresh();
+      await screen.findByText("V2 replaced turn");
+      expect(screen.queryByText(/Previous send could not be confirmed/i)).toBeNull();
+
+      // 5. In-place ACP -> native rollback on the same sessionId also clears unconfirmed state.
+      stage = "native-rollback";
+      h.setSessions([
+        {
+          id: "hosted-alice",
+          source: "route",
+          adapter: "synthetic",
+          persona: "alice",
+          status: "active",
+          session_protocol: "native",
+          updated_at: "2027-01-01T12:05:00Z",
+        },
+      ]);
+      h.refresh();
+      await screen.findByText("Native rolled back turn");
+      expect(screen.queryByText(/Previous send could not be confirmed/i)).toBeNull();
+      expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Idle");
+    } finally {
+      h.unmount();
+    }
+  });
+
+  it("prunes old-epoch optimistic prompts when a 503 promotes to a new epoch (#8)", async () => {
+    const aliceSession: DiscoveredSessionSummary = {
+      id: "hosted-alice",
+      source: "route",
+      adapter: "synthetic",
+      persona: "alice",
+      status: "active",
+      session_protocol: "acp_v1_stdio",
+      acp_session_id: "acp-alice-opt",
+      acp_generation: 1,
+      acp_transcript_epoch: "epoch-1",
+      is_busy: false,
+      is_working: false,
+    };
+
+    let stage: "initial" | "epoch-2-503" = "initial";
+    const h = mountAppHarness({
+      initialSessions: [aliceSession],
+      initialAgent: "alice",
+      onTranscript: () => {
+        if (stage === "initial") {
+          return jsonResponse({
+            session_id: "hosted-alice",
+            resolved_session_id: "hosted-alice",
+            acp_session_id: "acp-alice-opt",
+            transcript_epoch: "epoch-1",
+            transcript_availability: "available",
+            transcript_truncated: false,
+            transcript_revision: 1,
+            total_turns: 1,
+            turns: [acpTurn(0, "assistant", "Epoch 1 ready", "acp-opt-0", false)],
+            is_busy: false,
+            is_working: false,
+            queue: [],
+            queue_epoch: "q-1",
+          });
+        }
+        return jsonResponse(
+          {
+            code: "transcript_unavailable",
+            reason: "unstable_or_unreadable",
+            resolved_session_id: "hosted-alice",
+            acp_session_id: "acp-alice-opt",
+            transcript_epoch: "epoch-2",
+            is_busy: false,
+            is_working: false,
+          },
+          503,
+        );
+      },
+      onSendPrompt: (_target, body) => {
+        // Flip transcript read triggered right after send to return 503 promoting epoch-2!
+        stage = "epoch-2-503";
+        return jsonResponse({
+          session_id: "hosted-alice",
+          queued: false,
+          delivered: true,
+          effective_body: String(body.prompt ?? ""),
+          accepted_at: new Date().toISOString(),
+          is_busy: true,
+          queue: [],
+          queue_epoch: "q-1",
+        });
+      },
+    });
+
+    try {
+      await screen.findByText("Epoch 1 ready");
+
+      const composer = screen.getByLabelText("Message");
+      fireEvent.change(composer, { target: { value: "Old epoch prompt that must be pruned" } });
+      fireEvent.click(screen.getByRole("button", { name: /Send Message/i }));
+
+      await screen.findByTestId("chat-history-unavailable");
+      expect(screen.queryByText("Old epoch prompt that must be pruned")).toBeNull();
+    } finally {
+      h.unmount();
+    }
+  });
+
+  it("resets standalone ChatPane uncertainty and working state on owner change in adoptPromptMetadata (#9)", async () => {
+    let aliceReadCount = 0;
+    const mockApiClient = {
+      getToken: () => "tok",
+      getBaseUrl: () => "http://localhost:8787",
+      getPrincipalKey: () => "owner",
+      listSlashCommands: vi.fn(async () => ({ commands: [] })),
+      sendSessionPrompt: vi.fn(async () => ({
+        session_id: "hosted-bob",
+        queued: true,
+        is_busy: false,
+        queue: [
+          {
+            id: "q-bob-1",
+            session_id: "hosted-bob",
+            prompt: "Bob queued prompt",
+            by: "owner",
+            created_at: "2027-01-01T12:00:00Z",
+          },
+        ],
+        queue_epoch: "q-b1",
+      })),
+      getSessionTranscript: vi.fn(async (targetId: string) => {
+        if (targetId === "hosted-alice") {
+          aliceReadCount += 1;
+          if (aliceReadCount === 1) {
+            return {
+              session_id: "hosted-alice",
+              resolved_session_id: "hosted-alice",
+              acp_session_id: "acp-alice-9",
+              transcript_epoch: "epoch-a1",
+              transcript_availability: "available",
+              transcript_truncated: false,
+              transcript_revision: 1,
+              total_turns: 1,
+              turns: [acpTurn(0, "assistant", "Alice fenced working", "acp-9-a0", true)],
+              is_busy: true,
+              is_working: true,
+              queue: [],
+              uncertain_permission_fences: [SAMPLE_FENCE],
+              uncertain_permission_fences_count: 1,
+            } satisfies SessionTranscriptResponse;
+          }
+          return {
+            session_id: "hosted-alice",
+            resolved_session_id: "hosted-alice",
+            acp_session_id: "acp-alice-9",
+            transcript_epoch: "epoch-a1",
+            transcript_availability: "available",
+            transcript_truncated: false,
+            transcript_revision: 2,
+            total_turns: 1,
+            turns: [acpTurn(0, "assistant", "Alice fenced working qu", "acp-9-a0", true)],
+            queue_unavailable: true,
+          } satisfies SessionTranscriptResponse;
+        }
+        return await new Promise<SessionTranscriptResponse>(() => {
+          // Hold Session B transcript read while prompt send resolves via adoptPromptMetadata.
+        });
+      }),
+    } as unknown as HubApiClient;
+
+    const { rerender } = render(
+      <ChatPane
+        agentName="alice"
+        agentDisplayName="Alice"
+        adapter="synthetic"
+        sessionId="hosted-alice"
+        sessionProtocol="acp_v1_stdio"
+        acpSessionId="acp-alice-9"
+        acpTranscriptEpoch="epoch-a1"
+        apiClient={mockApiClient}
+      />,
+    );
+    await screen.findByText("Alice fenced working");
+    fireEvent.click(screen.getByTestId("chat-refresh-btn"));
+    await screen.findByTestId("queue-unavailable-banner");
+    expect(screen.getByTestId("acp-uncertain-permission-fence-banner")).toBeInTheDocument();
+    expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Busy · Working");
+
+    // Switch to Session B whose transcript is still loading, and send a prompt so adoptPromptMetadata adopts owner B.
+    rerender(
+      <ChatPane
+        agentName="bob"
+        agentDisplayName="Bob"
+        adapter="synthetic"
+        sessionId="hosted-bob"
+        sessionProtocol="acp_v1_stdio"
+        acpSessionId="acp-bob-9"
+        acpTranscriptEpoch="epoch-b1"
+        apiClient={mockApiClient}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "Bob queued prompt" } });
+    fireEvent.click(screen.getByRole("button", { name: /Send Message/i }));
+
+    await screen.findByText("Bob queued prompt");
+    expect(screen.queryByTestId("queue-unavailable-banner")).toBeNull();
+    expect(screen.queryByTestId("acp-uncertain-permission-fence-banner")).toBeNull();
+    expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Idle");
+    expect(screen.getByTestId("session-busy-badge")).not.toHaveTextContent("Busy · Working");
+  });
+
+  it("preserves keyless ACP turn DOM nodes across tail eviction and keeps expanded EncapsulatedWorkBlock mounted as new steps stream in (#10)", async () => {
+    const keyless = (index: number, content: string): TranscriptTurn => ({
+      index,
+      role: "assistant",
+      content,
+      thinking: null,
+      tool_calls: [],
+      created_at: null,
+    });
+    const workStep = (index: number, entryKey: string, thinking: string): TranscriptTurn => ({
+      index,
+      role: "assistant",
+      content: "",
+      entry_key: entryKey,
+      thinking,
+      tool_calls: [{ name: "read_file", arguments: { path: `src/step_${index}.rs` } }],
+      created_at: null,
+    });
+
+    const initialTurns: TranscriptTurn[] = [
+      keyless(0, "Old keyless turn that gets evicted"),
+      keyless(1, "Surviving keyless turn"),
+      workStep(2, "acp-work-1", "Step 1 thinking"),
+    ];
+
+    const { container, rerender } = render(
+      <ChatPane
+        agentName="alice"
+        agentDisplayName="Alice"
+        adapter="synthetic"
+        sessionId="hosted-alice"
+        sessionProtocol="acp_v1_stdio"
+        acpSessionId="acp-conv-10"
+        acpTranscriptEpoch="epoch-10"
+        turns={initialTurns}
+        isBusy
+        isWorking
+      />,
+    );
+
+    // Capture exact DOM node of the surviving keyless turn before tail eviction.
+    const survivingBefore = Array.from(
+      container.querySelectorAll('article[data-testid^="turn-card-"]'),
+    ).find((el) => el.textContent?.includes("Surviving keyless turn"));
+    expect(survivingBefore).toBeDefined();
+
+    // Expand the EncapsulatedWorkBlock.
+    const toggleBefore = screen.getByTestId("encapsulated-work-toggle");
+    fireEvent.click(toggleBefore);
+    expect(screen.getByTestId("encapsulated-work-body")).toBeInTheDocument();
+    expect(toggleBefore).toHaveAttribute("aria-expanded", "true");
+
+    // Tail eviction drops index 0 (shifting Surviving keyless turn from index 1 -> 0)
+    // AND a new work step streams into the same EncapsulatedWorkBlock!
+    const nextTurns: TranscriptTurn[] = [
+      keyless(0, "Surviving keyless turn"),
+      workStep(1, "acp-work-1", "Step 1 thinking"),
+      workStep(2, "acp-work-2", "Step 2 thinking"),
+    ];
+    rerender(
+      <ChatPane
+        agentName="alice"
+        agentDisplayName="Alice"
+        adapter="synthetic"
+        sessionId="hosted-alice"
+        sessionProtocol="acp_v1_stdio"
+        acpSessionId="acp-conv-10"
+        acpTranscriptEpoch="epoch-10"
+        turns={nextTurns}
+        isBusy
+        isWorking
+      />,
+    );
+
+    const survivingAfter = Array.from(
+      container.querySelectorAll('article[data-testid^="turn-card-"]'),
+    ).find((el) => el.textContent?.includes("Surviving keyless turn"));
+    expect(survivingAfter).toBe(survivingBefore);
+
+    // EncapsulatedWorkBlock MUST remain mounted & expanded (not collapsed/remounted)!
+    const toggleAfter = screen.getByTestId("encapsulated-work-toggle");
+    expect(toggleAfter).toBe(toggleBefore);
+    expect(toggleAfter).toHaveAttribute("aria-expanded", "true");
+    const workBody = screen.getByTestId("encapsulated-work-body");
+    expect(workBody).toBeInTheDocument();
+    expect(workBody.querySelector('[data-entry-key="acp-work-1"]')).not.toBeNull();
+    expect(workBody.querySelector('[data-entry-key="acp-work-2"]')).not.toBeNull();
+  });
+
+  it("clears prior 503 rawIsSessionWorking when a /queue read returns is_working: false (Minor 1)", async () => {
+    const queuedItem: QueuedOperatorPrompt = {
+      id: "q-minor-1",
+      session_id: "hosted-alice",
+      prompt: "Queued item to cancel",
+      by: "owner",
+      created_at: "2027-01-01T12:00:00Z",
+    };
+    const aliceSession: DiscoveredSessionSummary = {
+      id: "hosted-alice",
+      source: "route",
+      adapter: "synthetic",
+      persona: "alice",
+      status: "active",
+      session_protocol: "acp_v1_stdio",
+      acp_session_id: "acp-minor-1",
+      acp_generation: 1,
+      acp_transcript_epoch: "epoch-1",
+      is_busy: true,
+      is_working: true,
+    };
+
+    const h = mountAppHarness({
+      initialSessions: [aliceSession],
+      initialAgent: "alice",
+      onTranscript: () =>
+        jsonResponse(
+          {
+            code: "transcript_unavailable",
+            reason: "protocol_integrity_fenced",
+            resolved_session_id: "hosted-alice",
+            acp_session_id: "acp-minor-1",
+            transcript_epoch: "epoch-1",
+            is_busy: true,
+            is_working: true,
+            queue: [queuedItem],
+            queue_epoch: "q-1",
+          },
+          503,
+        ),
+      onCancelQueued: () =>
+        jsonResponse({
+          session_id: "hosted-alice",
+          status: "cancelled",
+          prompt_id: "q-minor-1",
+          is_busy: false,
+          queue: [],
+          queue_epoch: "q-1",
+        }),
+      onQueue: () =>
+        jsonResponse({
+          session_id: "hosted-alice",
+          is_busy: false,
+          is_working: false,
+          in_flight_unconfirmed: false,
+          queue: [],
+          queue_epoch: "q-1",
+        }),
+    });
+
+    try {
+      await screen.findByTestId("chat-history-unavailable");
+      expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Busy · Working");
+      expect(screen.getByTestId("queued-cancel-q-minor-1")).toBeInTheDocument();
+
+      fireEvent.click(screen.getByTestId("queued-cancel-q-minor-1"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Idle");
+      });
+    } finally {
+      h.unmount();
+    }
+  });
+
+  it("renders partial/truncated history banners during stale refresh and pendingPrompt, and shows ?limit= window truncation copy (Minor 2 & #11)", async () => {
+    // 1. ?limit= window truncation (transcript_truncated: false, total_turns > turns.length) in both ready and stale states.
+    const { rerender } = render(
+      <ChatPane
+        agentName="alice"
+        agentDisplayName="Alice"
+        adapter="synthetic"
+        sessionId="hosted-alice"
+        sessionProtocol="acp_v1_stdio"
+        acpSessionId="acp-trunc"
+        acpTranscriptEpoch="epoch-1"
+        turns={[
+          acpTurn(0, "user", "Recent prompt", "acp-lim-0", false),
+          acpTurn(1, "assistant", "Recent reply", "acp-lim-1", false),
+        ]}
+        transcriptRefreshState="ready"
+        transcriptAvailability="partial"
+        transcriptTruncated={false}
+        transcriptTotalTurns={25}
+      />,
+    );
+
+    expect(screen.getByTestId("chat-partial-history-banner")).toBeInTheDocument();
+    expect(screen.getByTestId("chat-truncated-history-banner")).toHaveTextContent(
+      "Truncated history — showing the most recent 2 of 25 turns.",
+    );
+
+    // 2. Stale refresh state retains both partial and truncated banners.
+    rerender(
+      <ChatPane
+        agentName="alice"
+        agentDisplayName="Alice"
+        adapter="synthetic"
+        sessionId="hosted-alice"
+        sessionProtocol="acp_v1_stdio"
+        acpSessionId="acp-trunc"
+        acpTranscriptEpoch="epoch-1"
+        turns={[
+          acpTurn(0, "user", "Recent prompt", "acp-lim-0", false),
+          acpTurn(1, "assistant", "Recent reply", "acp-lim-1", false),
+        ]}
+        transcriptRefreshState="stale"
+        transcriptAvailability="partial"
+        transcriptTruncated={false}
+        transcriptTotalTurns={25}
+      />,
+    );
+    expect(screen.getByTestId("chat-history-stale")).toBeInTheDocument();
+    expect(screen.getByTestId("chat-partial-history-banner")).toBeInTheDocument();
+    expect(screen.getByTestId("chat-truncated-history-banner")).toHaveTextContent(
+      "Truncated history — showing the most recent 2 of 25 turns.",
+    );
+
+    // 3. Stale refresh state retains 0-turn partial empty state, and submitting a pending prompt swaps to chat-partial-history-banner.
+    const holdSend = new Promise<never>(() => {
+      // Keep pendingPrompt active.
+    });
+    const onSendPrompt = vi.fn(() => holdSend);
+    rerender(
+      <ChatPane
+        agentName="alice"
+        agentDisplayName="Alice"
+        adapter="synthetic"
+        sessionId="hosted-alice"
+        sessionProtocol="acp_v1_stdio"
+        acpSessionId="acp-trunc"
+        acpTranscriptEpoch="epoch-1"
+        turns={[]}
+        transcriptRefreshState="stale"
+        transcriptAvailability="partial"
+        transcriptTruncated={false}
+        transcriptTotalTurns={0}
+        onSendPrompt={onSendPrompt}
+      />,
+    );
+    expect(screen.getByTestId("chat-partial-history-empty")).toBeInTheDocument();
+    expect(screen.queryByTestId("chat-partial-history-banner")).toBeNull();
+
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "First message after resume" } });
+    fireEvent.click(screen.getByRole("button", { name: /Send Message/i }));
+
+    await screen.findByTestId("optimistic-user-turn");
+    expect(screen.queryByTestId("chat-partial-history-empty")).toBeNull();
+    expect(screen.getByTestId("chat-partial-history-banner")).toBeInTheDocument();
   });
 });

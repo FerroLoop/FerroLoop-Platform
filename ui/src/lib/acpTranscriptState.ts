@@ -37,22 +37,101 @@ function finiteNonNegativeIntOrNull(value: unknown): number | null {
   return Math.floor(value);
 }
 
+function hashStringStable(input: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch + ((i & 0xff) << 1);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
+}
+
+function settledKeylessAcpSignature(turn: TranscriptTurn): string {
+  const toolCallsPayload = Array.isArray(turn.tool_calls)
+    ? turn.tool_calls
+        .map((call) => {
+          const args =
+            call.arguments !== undefined
+              ? (() => {
+                  try {
+                    return JSON.stringify(call.arguments);
+                  } catch {
+                    return String(call.arguments);
+                  }
+                })()
+              : "";
+          return `${call.name}\x1f${args}`;
+        })
+        .join("\x1e")
+    : "";
+  return `${turn.created_at ?? ""}\0${turn.content}\0${turn.thinking ?? ""}\0${toolCallsPayload}`;
+}
+
+export interface TranscriptTurnKeyOptions {
+  isAcp?: boolean;
+  acpTranscriptEpoch?: string | null;
+}
+
 /**
  * Stable display key for a rendered transcript turn row.
- * Uses the Hub-issued opaque `entry_key` on ACP turns so DOM nodes remain mounted across
- * streaming chunk updates and tail eviction (where `turn.index` shifts); falls back to
- * `${index}-${created_at}` when `entry_key` is absent (including native turns and ACP turns
- * whose `entry_key` was omitted due to absent/empty or ambiguous duplicate raw source keys).
- * Because Hub assigns distinct `index` values within each snapshot and opaque keys carry the
- * `acp-turn-` prefix, mixed keyed and keyless turns remain uniquely keyed even when
- * `created_at` is `null`.
+ * - Keyed turns (ACP turns with Hub-issued `entry_key`) are namespaced as `entry:${entryKey}` so
+ *   DOM nodes stay mounted across streaming and tail eviction and cannot collide with fallback
+ *   or `work-run:` keys.
+ * - Keyless ACP turns (`options?.isAcp === true` with omitted `entry_key`) are scoped by
+ *   `(acpTranscriptEpoch, role)` and either a streaming marker (avoiding remounts as chunks grow)
+ *   or a deterministic settled content digest (avoiding DOM rebinding across tail eviction).
+ * - Native turns (`!options?.isAcp`) retain the backward-compatible `${index}-${created_at}` key.
  */
-export function getTranscriptTurnKey(turn: TranscriptTurn): string {
+export function getTranscriptTurnKey(
+  turn: TranscriptTurn,
+  options?: TranscriptTurnKeyOptions,
+): string {
   const entryKey = trimOrNull(turn.entry_key);
   if (entryKey) {
-    return entryKey;
+    return `entry:${entryKey}`;
+  }
+  if (options?.isAcp === true) {
+    const epoch = trimOrNull(options.acpTranscriptEpoch) ?? "";
+    const role = turn.role ?? "";
+    if (turn.streaming === true) {
+      return `acp-keyless:${epoch}:${role}:streaming:${turn.created_at ?? ""}`;
+    }
+    const digest = hashStringStable(settledKeylessAcpSignature(turn));
+    return `acp-keyless:${epoch}:${role}:settled:${digest}`;
   }
   return `${turn.index}-${turn.created_at ?? ""}`;
+}
+
+/**
+ * Assigns per-list deduplicated React keys for a rendered transcript snapshot, appending
+ * `#2`, `#3`, ... on any duplicate base key (e.g., identical settled keyless ACP turns or
+ * duplicate `entry_key`s) while avoiding collisions with keys that already end in `#N`.
+ */
+export function buildTranscriptTurnKeys(
+  turns: readonly TranscriptTurn[],
+  options?: TranscriptTurnKeyOptions,
+): Map<TranscriptTurn, string> {
+  const result = new Map<TranscriptTurn, string>();
+  const seenCounts = new Map<string, number>();
+  const assigned = new Set<string>();
+  for (const turn of turns) {
+    const base = getTranscriptTurnKey(turn, options);
+    const prevCount = seenCounts.get(base) ?? 0;
+    let nextCount = prevCount + 1;
+    let candidate = nextCount === 1 ? base : `${base}#${nextCount}`;
+    while (assigned.has(candidate)) {
+      nextCount += 1;
+      candidate = `${base}#${nextCount}`;
+    }
+    seenCounts.set(base, nextCount);
+    assigned.add(candidate);
+    result.set(turn, candidate);
+  }
+  return result;
 }
 
 /** Returns `true` when at least one turn carries an ACP opaque `entry_key`. */
@@ -221,6 +300,10 @@ export function observeSessionIncarnation(
     return { changed: true, effectiveEpoch: state.currentEpoch };
   }
 
+  if (rawNextEpoch && isSessionEpochRetired(state, rawNextEpoch)) {
+    return { changed: false, effectiveEpoch: state.currentEpoch };
+  }
+
   const protocolChanged =
     state.sessionProtocol !== null &&
     nextProtocol !== null &&
@@ -274,8 +357,8 @@ export function observeSessionIncarnation(
 
   if (rawNextEpoch === null) {
     const hadObservedLiveSessionEpoch =
-      typeof state.lastObservedSessionEpoch === "string" &&
-      state.lastObservedSessionEpoch.length > 0;
+      state.currentEpoch !== null &&
+      state.lastObservedSessionEpoch === state.currentEpoch;
     state.lastObservedSessionEpoch = null;
     if (hadObservedLiveSessionEpoch) {
       // `/sessions` previously observed a live epoch and now explicitly transitioned
@@ -461,6 +544,7 @@ export function evaluateAcpTranscriptResponse(
     : undefined;
 
   if (state) {
+    const prevStateEpoch = state.currentEpoch;
     if (epochChanged) {
       retireSessionEpoch(state, prevEpoch);
       retireSessionEpoch(state, state.currentEpoch);
@@ -471,6 +555,9 @@ export function evaluateAcpTranscriptResponse(
       state.currentEpoch = responseEpoch;
     } else if (!state.currentEpoch && nonRetiredExpectedEpoch) {
       state.currentEpoch = nonRetiredExpectedEpoch;
+    }
+    if (state.currentEpoch !== prevStateEpoch) {
+      state.lastObservedSessionEpoch = null;
     }
     state.watermark = {
       resolvedSessionId: effectiveResolvedId,
@@ -561,6 +648,7 @@ export function evaluateAcpTranscriptError(
 
   if (effectiveSessionKey && (errorEpoch || errorAcpId)) {
     const { state } = getOrCreateSessionState(tracker, effectiveSessionKey);
+    const prevStateEpoch = state.currentEpoch;
     state.sessionProtocol = "acp_v1_stdio";
     if (errorAcpId) state.acpSessionId = errorAcpId;
     if (epochChanged) {
@@ -570,6 +658,9 @@ export function evaluateAcpTranscriptError(
       state.watermark = null;
     } else if (errorEpoch && !state.currentEpoch) {
       state.currentEpoch = errorEpoch;
+    }
+    if (state.currentEpoch !== prevStateEpoch) {
+      state.lastObservedSessionEpoch = null;
     }
   }
 

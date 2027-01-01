@@ -360,7 +360,15 @@ export const OPTIMISTIC_PROMPT_TTL_MS = 300_000;
 /** Hard ceiling for an optimistic prompt kept alive only because its session is still busy. */
 export const OPTIMISTIC_PROMPT_BUSY_MAX_MS = 1_800_000;
 
-function transcriptShowsWork({ is_working, is_busy, turns }: SessionTranscriptResponse): boolean {
+function transcriptShowsWork({
+  is_working,
+  is_busy,
+  queue_unavailable,
+  turns,
+}: SessionTranscriptResponse): boolean {
+  if (queue_unavailable === true) {
+    return turns.some((turn) => turn.streaming === true);
+  }
   if (typeof is_working === "boolean") return is_working;
   if (turns.some((turn) => turn.streaming === true)) return true;
   return is_busy !== false && hasTrailingIncompleteWork(turns);
@@ -1481,6 +1489,19 @@ export const App: React.FC<AppProps> = ({
         (item) => (item.agentKey ?? "").trim().toLowerCase() !== normalizedKey,
       );
     }
+    if (
+      sessionId !== null &&
+      previousOwner.sessionId === sessionId &&
+      ((previousOwner.sessionProtocol ?? null) !== nextProtocol ||
+        (previousOwner.acpSessionId ?? null) !== nextAcpSessionId)
+    ) {
+      setUnconfirmedBySession((prev) => {
+        if (!(sessionId in prev)) return prev;
+        const next = { ...prev };
+        delete next[sessionId];
+        return next;
+      });
+    }
     ownerRef.current = nextOwner;
     transcriptGuard.invalidate();
     setSessionMetadataOwner((previous) => previous && sameTranscriptOwner(previous, previousOwner) &&
@@ -1789,6 +1810,7 @@ export const App: React.FC<AppProps> = ({
       availability?: AcpTranscriptAvailability | null;
       truncated?: boolean;
       totalTurns?: number | null;
+      preserveWorking?: boolean;
     },
   ) => {
     const nowMs = Date.now();
@@ -1801,15 +1823,24 @@ export const App: React.FC<AppProps> = ({
       activeSessionIdRef.current,
       sessionBusyRef.current,
     );
-    setTranscriptSnapshot({
-      owner,
-      turns,
-      status: "ready",
-      isWorking,
-      availability: meta?.availability ?? null,
-      truncated: meta?.truncated ?? false,
-      totalTurns: meta?.totalTurns ?? null,
-      unavailableReason: null,
+    setTranscriptSnapshot((previous) => {
+      const nextIsWorking =
+        meta?.preserveWorking &&
+        previous &&
+        sameTranscriptOwner(previous.owner, owner) &&
+        previous.isWorking !== undefined
+          ? previous.isWorking
+          : isWorking;
+      return {
+        owner,
+        turns,
+        status: "ready",
+        isWorking: nextIsWorking,
+        availability: meta?.availability ?? null,
+        truncated: meta?.truncated ?? false,
+        totalTurns: meta?.totalTurns ?? null,
+        unavailableReason: null,
+      };
     });
   }, []);
 
@@ -1878,6 +1909,7 @@ export const App: React.FC<AppProps> = ({
     if (Array.isArray(response.queue)) setSessionQueue(response.queue as QueuedOperatorPrompt[]);
     if (typeof response.queue_epoch === "string") setSessionQueueEpoch(response.queue_epoch);
     if (typeof response.is_busy === "boolean") setIsSessionBusy(response.is_busy);
+    if (typeof response.is_working === "boolean") setRawIsSessionWorking(response.is_working);
     if (hasFences) {
       const fences = parseUncertainPermissionFences(response.uncertain_permission_fences);
       setUncertainPermissionFences(fences);
@@ -1926,6 +1958,18 @@ export const App: React.FC<AppProps> = ({
           const nextAcpEpoch = acpEval.transcriptEpoch ?? owner.acpTranscriptEpoch ?? null;
           if (
             (owner.sessionProtocol ?? null) !== nextProtocol ||
+            (owner.acpSessionId ?? null) !== nextAcpSessionId
+          ) {
+            const replacedSessionId = owner.sessionId;
+            setUnconfirmedBySession((prev) => {
+              if (!(replacedSessionId in prev)) return prev;
+              const next = { ...prev };
+              delete next[replacedSessionId];
+              return next;
+            });
+          }
+          if (
+            (owner.sessionProtocol ?? null) !== nextProtocol ||
             (owner.acpSessionId ?? null) !== nextAcpSessionId ||
             (owner.acpTranscriptEpoch ?? null) !== nextAcpEpoch
           ) {
@@ -1964,6 +2008,7 @@ export const App: React.FC<AppProps> = ({
           availability: acpEval.availability,
           truncated: acpEval.truncated,
           totalTurns: acpEval.totalTurns,
+          preserveWorking: result.queue_unavailable === true && !isWorking,
         });
         const prevMetaMatches = Boolean(
           sessionMetadataOwnerRef.current && sameTranscriptOwner(sessionMetadataOwnerRef.current, effectiveOwner),
@@ -1986,7 +2031,9 @@ export const App: React.FC<AppProps> = ({
         setSessionMetadataOwner(effectiveOwner);
         recordAgentContextUsage(effectiveOwner.agentKey, result.context_usage);
         recordAgentQuotaUsage(effectiveOwner.agentKey, result.quota_usage);
-        recordAgentBusy(effectiveOwner.agentKey, isWorking);
+        if (result.queue_unavailable !== true || isWorking) {
+          recordAgentBusy(effectiveOwner.agentKey, isWorking);
+        }
         if (!queueRefreshPending(effectiveOwner, observedSessionId)) {
           if (result.queue_unavailable === true) {
             setSessionQueueUnavailable(true);
@@ -2067,6 +2114,18 @@ export const App: React.FC<AppProps> = ({
             const nextAcpEpoch = errEval.transcriptEpoch ?? owner.acpTranscriptEpoch ?? null;
             if (
               (owner.sessionProtocol ?? null) !== nextProtocol ||
+              (owner.acpSessionId ?? null) !== nextAcpSessionId
+            ) {
+              const replacedSessionId = owner.sessionId;
+              setUnconfirmedBySession((prev) => {
+                if (!(replacedSessionId in prev)) return prev;
+                const next = { ...prev };
+                delete next[replacedSessionId];
+                return next;
+              });
+            }
+            if (
+              (owner.sessionProtocol ?? null) !== nextProtocol ||
               (owner.acpSessionId ?? null) !== nextAcpSessionId ||
               (owner.acpTranscriptEpoch ?? null) !== nextAcpEpoch
             ) {
@@ -2080,6 +2139,11 @@ export const App: React.FC<AppProps> = ({
               transcriptGuard.invalidate();
             }
           }
+          if (errEpochChanged) {
+            optimisticPromptRef.current = optimisticPromptRef.current.filter(
+              (item) => (item.agentKey ?? "").trim().toLowerCase() !== effectiveOwner.agentKey,
+            );
+          }
         }
         const isAcp503Working =
           isAcpError &&
@@ -2091,7 +2155,15 @@ export const App: React.FC<AppProps> = ({
           ? (error.details!.is_working as boolean)
           : false;
         setQueueObservation(null);
-        recordAgentBusy(effectiveOwner.agentKey, observed503Working);
+        if (
+          !(
+            error instanceof HubApiError &&
+            error.details?.code === "transcript_unavailable" &&
+            error.details.queue_unavailable === true
+          )
+        ) {
+          recordAgentBusy(effectiveOwner.agentKey, observed503Working);
+        }
         const transient = isTransientTranscriptReadError(error);
         const nonRetainable =
           errEpochChanged ||
@@ -2575,6 +2647,17 @@ export const App: React.FC<AppProps> = ({
               acpSessionId: nextAcpSessionId,
               acpTranscriptEpoch: nextAcpEpoch,
             });
+          }
+          if (
+            matchedSession &&
+            matchedSession.session_protocol === "acp_v1_stdio" &&
+            matchedSession.queue_unavailable !== true &&
+            matchedSession.in_flight_unconfirmed === true
+          ) {
+            const matchedId = matchedSession.id;
+            setUnconfirmedBySession((prev) =>
+              prev[matchedId] === true ? prev : { ...prev, [matchedId]: true },
+            );
           }
           activeSessionIdRef.current = concrete;
           setSessions(list);
@@ -3379,16 +3462,33 @@ export const App: React.FC<AppProps> = ({
           metadataMatches ? rawUncertainPermissionFencesCount : 0,
           activeAcpProps.acpUncertainPermissionFencesCount,
         );
-  const inFlightUnconfirmed =
-    unconfirmedBySession[activeSession?.id ?? selectedAgent?.name_key ?? ""] ??
-    sessionReportedUnconfirmed;
+  const unconfirmedKey = activeSession?.id ?? selectedAgent?.name_key ?? "";
+  const cachedUnconfirmed = unconfirmedBySession[unconfirmedKey];
+  const authoritativeSessionUnconfirmed =
+    activeSessionIsAcp &&
+    !activeSessionQueueUnavailable &&
+    activeSession?.in_flight_unconfirmed === true;
+  const authoritativeReadyTranscriptClearsUnconfirmed = Boolean(
+    metadataMatches &&
+      !sessionQueueUnavailable &&
+      transcriptRefreshState === "ready" &&
+      cachedUnconfirmed === false,
+  );
+  const inFlightUnconfirmed = authoritativeReadyTranscriptClearsUnconfirmed
+    ? false
+    : authoritativeSessionUnconfirmed
+      ? true
+      : (cachedUnconfirmed ?? sessionReportedUnconfirmed);
   const isSessionBusy = metadataMatches
     ? sessionQueueUnavailable
       ? rawIsSessionBusy ||
         sessionReportedBusy ||
         effectiveUncertainPermissionFencesCount > 0 ||
         inFlightUnconfirmed
-      : rawIsSessionBusy
+      : rawIsSessionBusy ||
+        (activeSessionIsAcp &&
+          transcriptRefreshState !== "ready" &&
+          (inFlightUnconfirmed || effectiveUncertainPermissionFencesCount > 0))
     : sessionReportedBusy ||
       (activeSessionIsAcp &&
         (effectiveUncertainPermissionFencesCount > 0 || inFlightUnconfirmed));
@@ -3405,7 +3505,9 @@ export const App: React.FC<AppProps> = ({
     (Boolean(metadataMatches) &&
       (transcriptRefreshState === "unavailable" || transcriptRefreshState === "stale") &&
       rawIsSessionWorking === true);
-  const activeSessionBusy = isSessionBusy ||
+  const activeSessionBusy =
+    isSessionBusy ||
+    inFlightUnconfirmed ||
     (!!ownerRef.current.sessionId && !!unconfirmedBySession[ownerRef.current.sessionId]);
   useEffect(() => {
     sessionBusyRef.current = activeSessionBusy;
@@ -4642,11 +4744,14 @@ export const App: React.FC<AppProps> = ({
     if (!selectedKey) {
       return busyByAgent;
     }
+    if (sessionQueueUnavailable && !isSessionWorking && busyByAgent[selectedKey] === true) {
+      return busyByAgent;
+    }
     if (busyByAgent[selectedKey] === isSessionWorking) {
       return busyByAgent;
     }
     return { ...busyByAgent, [selectedKey]: isSessionWorking };
-  }, [busyByAgent, isSessionWorking, selectedAgent?.name_key, selectedAgentName]);
+  }, [busyByAgent, isSessionWorking, sessionQueueUnavailable, selectedAgent?.name_key, selectedAgentName]);
 
   const effectiveContextUsageByAgent = useMemo<
     Record<string, SessionContextUsage | null>
