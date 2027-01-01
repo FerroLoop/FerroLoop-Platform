@@ -45,6 +45,7 @@ pub(crate) enum AcpFenceMutationError {
     BindingMismatch,
     CapacityExceeded,
     DuplicateAttempt,
+    StoreUnavailable(String),
     PersistFailed(String),
 }
 
@@ -57,6 +58,9 @@ impl std::fmt::Display for AcpFenceMutationError {
                 f.write_str("ACP uncertain permission fence capacity exceeded")
             }
             Self::DuplicateAttempt => f.write_str("ACP permission fence attempt already latched"),
+            Self::StoreUnavailable(detail) => {
+                write!(f, "ACP record store unavailable: {detail}")
+            }
             Self::PersistFailed(detail) => write!(f, "ACP record persistence failed: {detail}"),
         }
     }
@@ -332,6 +336,31 @@ impl AcpInFlightPermissionGuard {
                 &self.session_id,
                 self.permission.clone(),
             );
+        }
+        EnsureAnnounced::Ready
+    }
+
+    /// Revalidate under `acp_sessions.drivers` (no blocking I/O) that this claimed permission
+    /// incarnation is still live, non-closing, and neither invalidated nor blocked by an
+    /// interrupt immediately before dispatching `driver.respond_with_disposition(...)`.
+    pub(crate) fn revalidate_before_dispatch(&self) -> EnsureAnnounced {
+        let drivers = self
+            .state
+            .acp_sessions
+            .drivers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(entry) = drivers.get(&self.session_id) else {
+            return EnsureAnnounced::DriverUnavailable;
+        };
+        if entry.closing || !Arc::ptr_eq(&entry.driver, &self.driver) {
+            return EnsureAnnounced::DriverUnavailable;
+        }
+        if entry.interrupt_invalidated_through_epoch > self.start_epoch {
+            return EnsureAnnounced::InterruptedOrSuperseded;
+        }
+        if entry.interrupt_in_progress > 0 {
+            return EnsureAnnounced::InterruptInProgress;
         }
         EnsureAnnounced::Ready
     }
@@ -777,12 +806,19 @@ impl HubState {
         #[cfg(test)]
         test_hooks::maybe_pause_inside_record_mutation();
 
+        if !self
+            .acp_driver(session_id)
+            .is_some_and(|live| Arc::ptr_eq(&live, driver))
+        {
+            return Err(AcpFenceMutationError::DriverUnavailable);
+        }
+
         let (result, mutated, latest_fences) = {
             let store = self
                 .reopen_registry_store(authority)
-                .map_err(|err| AcpFenceMutationError::PersistFailed(err.to_string()))?;
+                .map_err(|err| AcpFenceMutationError::StoreUnavailable(err.to_string()))?;
             let mut record = crate::lifecycle::get_hosted_session_by_id(&*store, session_id)
-                .map_err(|err| AcpFenceMutationError::PersistFailed(err.to_string()))?
+                .map_err(|err| AcpFenceMutationError::StoreUnavailable(err.to_string()))?
                 .ok_or(AcpFenceMutationError::DriverUnavailable)?;
             if record.status != crate::lifecycle::STATUS_RUNNING
                 || !crate::lifecycle::is_live_hosted(&record)

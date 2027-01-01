@@ -736,6 +736,7 @@ fn handle_post_permission_respond<L: AcpDriverLookup + ?Sized>(
                 )),
                 AcpFenceMutationError::BindingMismatch
                 | AcpFenceMutationError::DuplicateAttempt
+                | AcpFenceMutationError::StoreUnavailable(_)
                 | AcpFenceMutationError::PersistFailed(_) => Some(HttpResponse::json(
                     503,
                     json!({
@@ -743,6 +744,88 @@ fn handle_post_permission_respond<L: AcpDriverLookup + ?Sized>(
                         "code": "permission_fence_unavailable",
                     }),
                 )),
+            };
+        }
+
+        let pre_dispatch_abort = match in_flight_guard.revalidate_before_dispatch() {
+            EnsureAnnounced::DriverUnavailable => return None,
+            EnsureAnnounced::Ready => {
+                let still_pending = driver.pending_permissions().iter().any(|p| p == &matched);
+                if !still_pending {
+                    Some((EnsureAnnounced::Ready, false))
+                } else {
+                    match in_flight_guard.revalidate_before_dispatch() {
+                        EnsureAnnounced::Ready => None,
+                        EnsureAnnounced::DriverUnavailable => return None,
+                        status @ (EnsureAnnounced::InterruptedOrSuperseded
+                        | EnsureAnnounced::InterruptInProgress) => {
+                            let still_pending =
+                                driver.pending_permissions().iter().any(|p| p == &matched);
+                            Some((status, still_pending))
+                        }
+                    }
+                }
+            }
+            status @ (EnsureAnnounced::InterruptedOrSuperseded
+            | EnsureAnnounced::InterruptInProgress) => {
+                let still_pending = driver.pending_permissions().iter().any(|p| p == &matched);
+                Some((status, still_pending))
+            }
+        };
+
+        if let Some((abort_status, still_pending)) = pre_dispatch_abort {
+            if let Err(err) = state.clear_acp_uncertain_permission_fence(
+                authority_guard,
+                &canonical_id,
+                &driver,
+                &fence_key,
+                authority.actor_name(),
+            ) {
+                if still_pending {
+                    in_flight_guard.finish(AcpPermissionResponseOutcome::StillPending);
+                } else {
+                    in_flight_guard.finish(AcpPermissionResponseOutcome::StaleNotDispatched);
+                }
+                return Some(HttpResponse::json(
+                    503,
+                    json!({
+                        "error": err.to_string(),
+                        "code": "permission_fence_cleanup_failed",
+                    }),
+                ));
+            }
+            if !still_pending {
+                in_flight_guard.finish(AcpPermissionResponseOutcome::StaleNotDispatched);
+                state.schedule_acp_queue_drain(&canonical_id);
+                return Some(HttpResponse::json(
+                    200,
+                    json!({
+                        "session_id": canonical_id,
+                        "permission_id": permission_id,
+                        "outcome": AcpPermissionOutcome::CancelledOrExpired,
+                    }),
+                ));
+            }
+            in_flight_guard.finish(AcpPermissionResponseOutcome::StillPending);
+            state.schedule_acp_queue_drain(&canonical_id);
+            return match abort_status {
+                EnsureAnnounced::InterruptedOrSuperseded => Some(HttpResponse::json(
+                    409,
+                    json!({
+                        "error": "permission observation was invalidated by an interrupt while still pending; retry the response",
+                        "code": "stale_permission",
+                    }),
+                )),
+                EnsureAnnounced::InterruptInProgress => Some(HttpResponse::json(
+                    409,
+                    json!({
+                        "error": "an interrupt is currently in progress for this session",
+                        "code": "interrupt_in_progress",
+                    }),
+                )),
+                EnsureAnnounced::Ready | EnsureAnnounced::DriverUnavailable => {
+                    unreachable!("still_pending pre-dispatch abort only occurs on interrupt states")
+                }
             };
         }
 
@@ -1112,6 +1195,12 @@ fn map_driver_config_error(err: VendorAdapterError, escalation_promptable: bool)
     }
 }
 
+enum AcpModelPersistOutcome {
+    Persisted,
+    PersistFailed(String),
+    StaleOwnership,
+}
+
 fn persist_acp_model_with_authority(
     state: &HubState,
     authority: &fl_store::registry_authority::RegistryAuthorityGuard,
@@ -1120,7 +1209,7 @@ fn persist_acp_model_with_authority(
     config: &InteractiveSessionConfig,
     model_mutated: bool,
     by: &str,
-) -> bool {
+) -> AcpModelPersistOutcome {
     let next_model = config
         .model
         .as_ref()
@@ -1133,27 +1222,47 @@ fn persist_acp_model_with_authority(
         .map(|axis| axis.current_value.trim())
         .filter(|value| !value.is_empty())
         .map(str::to_string);
-    state
-        .mutate_live_acp_hosted_session_record(authority, session_id, driver, by, |record| {
-            let mut changed = false;
-            if let Some(model) = next_model.as_deref()
-                && record.model.as_deref() != Some(model)
-            {
-                record.model = Some(model.to_string());
+    match state.mutate_live_acp_hosted_session_record(authority, session_id, driver, by, |record| {
+        let mut changed = false;
+        if let Some(model) = next_model.as_deref()
+            && record.model.as_deref() != Some(model)
+        {
+            record.model = Some(model.to_string());
+            changed = true;
+        }
+        if let Some(thinking) = next_thinking.as_deref() {
+            if record.thinking_level.as_deref() != Some(thinking) {
+                record.thinking_level = Some(thinking.to_string());
                 changed = true;
             }
-            if let Some(thinking) = next_thinking.as_deref() {
-                if record.thinking_level.as_deref() != Some(thinking) {
-                    record.thinking_level = Some(thinking.to_string());
-                    changed = true;
-                }
-            } else if model_mutated && record.thinking_level.is_some() {
-                record.thinking_level = None;
-                changed = true;
-            }
-            Ok((changed, ()))
-        })
-        .is_ok()
+        } else if model_mutated && record.thinking_level.is_some() {
+            record.thinking_level = None;
+            changed = true;
+        }
+        Ok((changed, ()))
+    }) {
+        Ok(()) => AcpModelPersistOutcome::Persisted,
+        Err(AcpFenceMutationError::PersistFailed(err)) => {
+            AcpModelPersistOutcome::PersistFailed(err)
+        }
+        Err(
+            AcpFenceMutationError::DriverUnavailable
+            | AcpFenceMutationError::BindingMismatch
+            | AcpFenceMutationError::CapacityExceeded
+            | AcpFenceMutationError::DuplicateAttempt
+            | AcpFenceMutationError::StoreUnavailable(_),
+        ) => AcpModelPersistOutcome::StaleOwnership,
+    }
+}
+
+fn annotate_partial_persist_failure(mut resp: HttpResponse, persist_err: String) -> HttpResponse {
+    if let Ok(Value::Object(mut obj)) = resp.json_value() {
+        obj.insert("live_applied".into(), json!(true));
+        obj.insert("persisted".into(), json!(false));
+        obj.insert("persist_error".into(), json!(persist_err));
+        resp.body = serde_json::to_vec(&Value::Object(obj)).unwrap_or(resp.body);
+    }
+    resp
 }
 
 fn publish_config_updated<L: AcpDriverLookup + ?Sized>(
@@ -1300,23 +1409,28 @@ fn apply_acp_model_mutation<L: AcpDriverLookup + ?Sized>(
     thinking_level: Option<&str>,
     actor: &str,
 ) -> HttpResponse {
-    let persist_and_publish = |config: InteractiveSessionConfig, model_mutated: bool| {
-        let can_publish = match authority_guard {
-            Some(auth) => persist_acp_model_with_authority(
-                state,
-                auth,
-                session_id,
-                driver,
-                &config,
-                model_mutated,
-                actor,
-            ),
-            None => true,
+    let persist_and_publish =
+        |config: InteractiveSessionConfig, model_mutated: bool| -> AcpModelPersistOutcome {
+            let outcome = match authority_guard {
+                Some(auth) => persist_acp_model_with_authority(
+                    state,
+                    auth,
+                    session_id,
+                    driver,
+                    &config,
+                    model_mutated,
+                    actor,
+                ),
+                None => AcpModelPersistOutcome::Persisted,
+            };
+            match &outcome {
+                AcpModelPersistOutcome::Persisted | AcpModelPersistOutcome::PersistFailed(_) => {
+                    publish_config_updated(state, lookup, session_id, driver, config);
+                }
+                AcpModelPersistOutcome::StaleOwnership => {}
+            }
+            outcome
         };
-        if can_publish {
-            publish_config_updated(state, lookup, session_id, driver, config);
-        }
-    };
 
     let current_config = driver.config();
     if let Some(requested_model) = model
@@ -1370,8 +1484,11 @@ fn apply_acp_model_mutation<L: AcpDriverLookup + ?Sized>(
             requested_level,
             "unadvertised_thinking_level",
         ) {
-            if mutated {
-                persist_and_publish(latest_config, model_mutated);
+            if mutated
+                && let AcpModelPersistOutcome::PersistFailed(persist_err) =
+                    persist_and_publish(latest_config, model_mutated)
+            {
+                return annotate_partial_persist_failure(resp, persist_err);
             }
             return resp;
         }
@@ -1381,16 +1498,40 @@ fn apply_acp_model_mutation<L: AcpDriverLookup + ?Sized>(
                 mutated = true;
             }
             Err(err) => {
-                if mutated {
-                    persist_and_publish(latest_config, model_mutated);
+                let resp = map_driver_config_error(err, false);
+                if mutated
+                    && let AcpModelPersistOutcome::PersistFailed(persist_err) =
+                        persist_and_publish(latest_config, model_mutated)
+                {
+                    return annotate_partial_persist_failure(resp, persist_err);
                 }
-                return map_driver_config_error(err, false);
+                return resp;
             }
         }
     }
 
     if mutated {
-        persist_and_publish(latest_config.clone(), model_mutated);
+        match persist_and_publish(latest_config.clone(), model_mutated) {
+            AcpModelPersistOutcome::Persisted => {}
+            AcpModelPersistOutcome::PersistFailed(err) => {
+                return HttpResponse::json(
+                    503,
+                    json!({
+                        "error": format!(
+                            "live ACP config updated, but failed to persist hosted session record: {err}"
+                        ),
+                        "code": "config_persist_failed",
+                        "session_id": session_id,
+                        "config": latest_config,
+                        "live_applied": true,
+                        "persisted": false,
+                    }),
+                );
+            }
+            AcpModelPersistOutcome::StaleOwnership => {
+                return crate::api::acp::unavailable(session_id);
+            }
+        }
     }
     HttpResponse::json(
         200,
@@ -2430,11 +2571,15 @@ mod tests {
         assert_eq!(body["usage"]["cached_write_tokens"], 0);
     }
 
+    type LiveFenceGate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+
     #[derive(Debug)]
     struct LiveFenceDriver {
         binding: AdapterIdentityBinding,
         permissions: Mutex<Vec<InteractivePendingPermission>>,
         respond_result: Mutex<PermissionRespondResult>,
+        respond_results_by_id: Mutex<std::collections::BTreeMap<String, PermissionRespondResult>>,
+        respond_gates_by_id: Mutex<std::collections::BTreeMap<String, LiveFenceGate>>,
         remove_permission_on_respond: Mutex<bool>,
         respond_calls: std::sync::atomic::AtomicUsize,
         delivered_prompts: Mutex<Vec<String>>,
@@ -2452,6 +2597,8 @@ mod tests {
                     },
                     write_disposition: PermissionWriteDisposition::WrittenOrUnknown,
                 }),
+                respond_results_by_id: Mutex::new(std::collections::BTreeMap::new()),
+                respond_gates_by_id: Mutex::new(std::collections::BTreeMap::new()),
                 remove_permission_on_respond: Mutex::new(true),
                 respond_calls: std::sync::atomic::AtomicUsize::new(0),
                 delivered_prompts: Mutex::new(Vec::new()),
@@ -2536,7 +2683,19 @@ mod tests {
         ) -> PermissionRespondResult {
             self.respond_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let result = self.respond_result.lock().unwrap().clone();
+            let req_id = response.request().request_id.clone();
+            let gate = self.respond_gates_by_id.lock().unwrap().remove(&req_id);
+            if let Some((entered_tx, release_rx)) = gate {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(10));
+            }
+            let result = self
+                .respond_results_by_id
+                .lock()
+                .unwrap()
+                .get(&req_id)
+                .cloned()
+                .unwrap_or_else(|| self.respond_result.lock().unwrap().clone());
             if *self.remove_permission_on_respond.lock().unwrap() {
                 self.permissions
                     .lock()
@@ -3112,5 +3271,176 @@ mod tests {
                 .has_acp_uncertain_permission_fence(&fx.hosted_id, &binding)
         );
         assert_eq!(fx.driver.pending_permissions().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_permission_respond_overlapping_concurrent_two_ids_settle_independently_without_clobber()
+     {
+        let fx = LiveFenceFixture::start();
+        let binding = fx.driver.binding();
+        *fx.driver.permissions.lock().unwrap() = vec![
+            LiveFenceDriver::make_permission(&binding, "turn-1", "perm-1", "tc-1"),
+            LiveFenceDriver::make_permission(&binding, "turn-1", "perm-2", "tc-2"),
+        ];
+
+        // Enqueue a Pending prompt so we also verify perm-1's retained fence keeps drains blocked.
+        fx.state
+            .enqueue_acp_prompt(
+                &fx.hosted_id,
+                &binding,
+                crate::DirectPromptInput {
+                    queue_target: None,
+                    claude_terminal: false,
+                    claude_binding: None,
+                    intended_vendor: Some("claude".into()),
+                    intended_codex_thread_id: None,
+                    codex_registration: None,
+                    persona: Some("fence-ctrl".into()),
+                    prompt: "held-by-perm-1-fence".into(),
+                    effective_body: "held-by-perm-1-fence".into(),
+                    by: "owner".into(),
+                    attachments: Vec::new(),
+                },
+                None,
+            )
+            .ok()
+            .flatten()
+            .expect("prompt admitted");
+
+        {
+            let mut results = fx.driver.respond_results_by_id.lock().unwrap();
+            results.insert(
+                "perm-1".into(),
+                PermissionRespondResult {
+                    outcome: TurnDeliveryOutcome::OutcomeUnknown {
+                        stage: "session/request_permission".into(),
+                        message: "perm-1 post-write uncertainty".into(),
+                    },
+                    write_disposition: PermissionWriteDisposition::WrittenOrUnknown,
+                },
+            );
+            results.insert(
+                "perm-2".into(),
+                PermissionRespondResult {
+                    outcome: TurnDeliveryOutcome::Accepted {
+                        turn_id: Some("turn-1".into()),
+                    },
+                    write_disposition: PermissionWriteDisposition::WrittenOrUnknown,
+                },
+            );
+        }
+
+        let (p1_entered_tx, p1_entered_rx) = std::sync::mpsc::channel();
+        let (p1_release_tx, p1_release_rx) = std::sync::mpsc::channel();
+        let (p2_entered_tx, p2_entered_rx) = std::sync::mpsc::channel();
+        let (p2_release_tx, p2_release_rx) = std::sync::mpsc::channel();
+        {
+            let mut gates = fx.driver.respond_gates_by_id.lock().unwrap();
+            gates.insert("perm-1".into(), (p1_entered_tx, p1_release_rx));
+            gates.insert("perm-2".into(), (p2_entered_tx, p2_release_rx));
+        }
+
+        let state1 = fx.state.clone();
+        let path1 = fx.respond_path("perm-1");
+        let thread1 = std::thread::spawn(move || {
+            send(
+                &state1,
+                "POST",
+                &path1,
+                OWNER_TOKEN,
+                Some(json!({ "decision": "allow_once" })),
+            )
+        });
+
+        let state2 = fx.state.clone();
+        let path2 = fx.respond_path("perm-2");
+        let thread2 = std::thread::spawn(move || {
+            send(
+                &state2,
+                "POST",
+                &path2,
+                OWNER_TOKEN,
+                Some(json!({ "decision": "deny" })),
+            )
+        });
+
+        p1_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("perm-1 entered respond_with_disposition");
+        p2_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("perm-2 entered respond_with_disposition");
+
+        // Both write-ahead fences are latched simultaneously in durable store and live mirror.
+        let both_latched = fx.record().acp_uncertain_permission_fences;
+        assert_eq!(both_latched.len(), 2, "{both_latched:?}");
+        let perm1_fence_mid = both_latched
+            .iter()
+            .find(|f| f.key.permission_id == "perm-1")
+            .cloned()
+            .expect("perm-1 fence latched");
+        let perm2_fence_mid = both_latched
+            .iter()
+            .find(|f| f.key.permission_id == "perm-2")
+            .cloned()
+            .expect("perm-2 fence latched");
+        assert_ne!(
+            perm1_fence_mid.key.attempt_id,
+            perm2_fence_mid.key.attempt_id
+        );
+        assert_eq!(
+            fx.state
+                .acp_uncertain_permission_fences_for_binding(&fx.hosted_id, &binding),
+            Some(both_latched)
+        );
+
+        // Settle perm-2 FIRST (Accepted): removes ONLY perm-2's exact attempt fence while
+        // perm-1 remains mid-flight and latched in both store and mirror.
+        p2_release_tx.send(()).unwrap();
+        let (status2, body2) = thread2.join().unwrap();
+        assert_eq!(status2, 200, "{body2:?}");
+        assert_eq!(body2["outcome"], "confirmed");
+        assert_eq!(
+            fx.record().acp_uncertain_permission_fences,
+            vec![perm1_fence_mid.clone()]
+        );
+        assert_eq!(
+            fx.state
+                .acp_uncertain_permission_fences_for_binding(&fx.hosted_id, &binding),
+            Some(vec![perm1_fence_mid.clone()])
+        );
+
+        // Settle perm-1 SECOND (OutcomeUnknown + WrittenOrUnknown): retains perm-1's exact fence
+        // with refined detail in both store and mirror while perm-2 stays cleared.
+        p1_release_tx.send(()).unwrap();
+        let (status1, body1) = thread1.join().unwrap();
+        assert_eq!(status1, 200, "{body1:?}");
+        assert_eq!(body1["outcome"], "outcome_unknown");
+        assert_eq!(
+            body1["detail"],
+            "session/request_permission: perm-1 post-write uncertainty"
+        );
+        assert_eq!(
+            fx.driver
+                .respond_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+
+        let final_fences = fx.record().acp_uncertain_permission_fences;
+        assert_eq!(final_fences.len(), 1, "{final_fences:?}");
+        assert_eq!(final_fences[0].key, perm1_fence_mid.key);
+        assert_eq!(final_fences[0].decision, "allow_once");
+        assert_eq!(
+            final_fences[0].detail,
+            "session/request_permission: perm-1 post-write uncertainty"
+        );
+        assert_eq!(
+            fx.state
+                .acp_uncertain_permission_fences_for_binding(&fx.hosted_id, &binding),
+            Some(final_fences)
+        );
+        crate::drain_ready_session_queues(&fx.state);
+        assert!(fx.driver.delivered_prompts.lock().unwrap().is_empty());
     }
 }

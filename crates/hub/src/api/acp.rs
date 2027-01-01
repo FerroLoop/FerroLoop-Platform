@@ -8071,4 +8071,1058 @@ mod tests {
             "driver closing after ReadyIdle observe must fail closed to is_busy: true"
         );
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn permission_respond_interrupt_during_write_ahead_latch_aborts_clears_fence_and_allows_fresh_retry()
+     {
+        use crate::ws::{
+            ACP_EVENT_PERMISSION_REQUESTED as REQ, ACP_EVENT_PERMISSION_RESOLVED as RES,
+        };
+
+        let (home, state, factory) = interactive_fixture(true, false);
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, factory.vendor_id()).status,
+            200 | 201
+        ));
+        let id = format!("{}:acp-test", factory.vendor_id());
+        let driver = factory.latest_driver();
+        let binding = driver.binding();
+        *driver.active_turn.lock().unwrap() = Some("turn-init-1".into());
+        driver
+            .interrupt_clears_permissions
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+
+        let path = format!("{SESSIONS}/{id}/permissions");
+        let resp_path = format!("{path}/perm-init-1/respond");
+        let interrupt_path = format!("{SESSIONS}/{id}/interrupt");
+
+        // Announce perm-init-1 first via GET /permissions.
+        let mut ws = state.subscribe();
+        check(request(&state, "GET", &path, None), 200);
+        assert_eq!(ws.try_recv().unwrap().event, REQ);
+
+        // Pause announced allow_once POST inside the write-ahead latch RMW.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let post_state = state.clone();
+        let post_path = resp_path.clone();
+        let paused_post = std::thread::spawn(move || {
+            let _gate = crate::acp_sessions::test_hooks::arm_inside_record_mutation_gate(
+                entered_tx, release_rx,
+            );
+            request(
+                &post_state,
+                "POST",
+                &post_path,
+                Some(json!({"decision": "allow_once"})),
+            )
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("POST /respond should pause inside write-ahead latch");
+
+        // Concurrent POST /interrupt returns 502 interrupt_unconfirmed while perm-init-1 stays pending.
+        *driver.interrupt_outcome_override.lock().unwrap() = Some(
+            fl_core::vendor_adapter::TurnDeliveryOutcome::OutcomeUnknown {
+                stage: "session/cancel".into(),
+                message: "cancel confirmation timed out".into(),
+            },
+        );
+        let int_body = check(request(&state, "POST", &interrupt_path, None), 502);
+        assert_eq!(int_body["code"], "interrupt_unconfirmed");
+        assert_eq!(driver.pending_permissions().len(), 1);
+
+        // Release paused POST: must abort pre-dispatch with 409 stale_permission, 0 respond calls,
+        // and clear the exact attempt fence from both durable store and live mirror.
+        release_tx.send(()).unwrap();
+        let conflict = check(paused_post.join().unwrap(), 409);
+        assert_eq!(conflict["code"], "stale_permission");
+        assert_eq!(
+            driver
+                .respond_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "invalidated POST must not invoke driver.respond_with_disposition()"
+        );
+        assert_eq!(driver.pending_permissions().len(), 1);
+        {
+            let store = state.open_store().unwrap();
+            let saved = lifecycle::get_hosted_session_by_id(&*store, &id)
+                .unwrap()
+                .unwrap();
+            assert!(
+                saved.acp_uncertain_permission_fences.is_empty(),
+                "unsent attempt fence must be cleared from store: {:?}",
+                saved.acp_uncertain_permission_fences
+            );
+        }
+        assert!(
+            !state.has_acp_uncertain_permission_fence(&id, &binding),
+            "unsent attempt fence must be cleared from live mirror"
+        );
+
+        let mid_events: Vec<_> = std::iter::from_fn(|| ws.try_recv().ok())
+            .map(|frame| frame.event)
+            .collect();
+        assert!(
+            !mid_events.iter().any(|e| e == REQ),
+            "must not emit duplicate REQ: {mid_events:?}"
+        );
+        assert!(
+            !mid_events.iter().any(|e| e == RES),
+            "still-pending pre-dispatch abort must not emit bogus RES: {mid_events:?}"
+        );
+        assert!(
+            !mid_events.iter().any(|e| e == "session.interrupted"),
+            "OutcomeUnknown interrupt must not emit session.interrupted: {mid_events:?}"
+        );
+
+        // Fresh retry succeeds cleanly with 1 driver.respond call and a single RES(confirmed).
+        let fresh = check(
+            request(
+                &state,
+                "POST",
+                &resp_path,
+                Some(json!({"decision": "allow_once"})),
+            ),
+            200,
+        );
+        assert_eq!(fresh["outcome"], "confirmed");
+        assert_eq!(
+            driver
+                .respond_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(driver.pending_permissions().is_empty());
+        {
+            let store = state.open_store().unwrap();
+            let saved = lifecycle::get_hosted_session_by_id(&*store, &id)
+                .unwrap()
+                .unwrap();
+            assert!(saved.acp_uncertain_permission_fences.is_empty());
+        }
+        assert!(!state.has_acp_uncertain_permission_fence(&id, &binding));
+
+        let final_frames: Vec<_> = std::iter::from_fn(|| ws.try_recv().ok()).collect();
+        assert_eq!(final_frames.len(), 1, "{final_frames:?}");
+        assert_eq!(final_frames[0].event, RES);
+        assert_eq!(final_frames[0].data["outcome"], "confirmed");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn permission_respond_withdrawn_during_write_ahead_latch_aborts_and_clears_fence() {
+        use crate::ws::{
+            ACP_EVENT_PERMISSION_REQUESTED as REQ, ACP_EVENT_PERMISSION_RESOLVED as RES,
+        };
+
+        // Case A: Accepted interrupt withdraws permission during latch.
+        // Case B: Direct withdrawal without interrupt during latch.
+        for via_interrupt in [true, false] {
+            let (home, state, factory) = interactive_fixture(true, false);
+            let _ingress = WireIngress::start(&state).unwrap();
+            check(
+                request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+                200,
+            );
+            assert!(matches!(
+                spin_up(&state, &home, factory.vendor_id()).status,
+                200 | 201
+            ));
+            let id = format!("{}:acp-test", factory.vendor_id());
+            let driver = factory.latest_driver();
+            let binding = driver.binding();
+            *driver.active_turn.lock().unwrap() = Some("turn-init-1".into());
+            driver
+                .interrupt_clears_permissions
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+
+            let path = format!("{SESSIONS}/{id}/permissions");
+            let resp_path = format!("{path}/perm-init-1/respond");
+            let interrupt_path = format!("{SESSIONS}/{id}/interrupt");
+
+            let mut ws = state.subscribe();
+            check(request(&state, "GET", &path, None), 200);
+            assert_eq!(ws.try_recv().unwrap().event, REQ);
+
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let post_state = state.clone();
+            let post_path = resp_path.clone();
+            let paused_post = std::thread::spawn(move || {
+                let _gate = crate::acp_sessions::test_hooks::arm_inside_record_mutation_gate(
+                    entered_tx, release_rx,
+                );
+                request(
+                    &post_state,
+                    "POST",
+                    &post_path,
+                    Some(json!({"decision": "allow_once"})),
+                )
+            });
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("POST /respond should pause inside write-ahead latch");
+
+            if via_interrupt {
+                check(request(&state, "POST", &interrupt_path, None), 200);
+            } else {
+                driver.permissions.lock().unwrap().clear();
+            }
+            assert!(driver.pending_permissions().is_empty());
+
+            release_tx.send(()).unwrap();
+            let body = check(paused_post.join().unwrap(), 200);
+            assert_eq!(
+                body["outcome"], "cancelled_or_expired",
+                "via_interrupt={via_interrupt}: {body:?}"
+            );
+            assert_eq!(
+                driver
+                    .respond_calls
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "via_interrupt={via_interrupt}: must not dispatch respond after withdrawal"
+            );
+            {
+                let store = state.open_store().unwrap();
+                let saved = lifecycle::get_hosted_session_by_id(&*store, &id)
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    saved.acp_uncertain_permission_fences.is_empty(),
+                    "via_interrupt={via_interrupt}: fence must be cleared in store"
+                );
+            }
+            assert!(
+                !state.has_acp_uncertain_permission_fence(&id, &binding),
+                "via_interrupt={via_interrupt}: fence must be cleared in mirror"
+            );
+
+            let frames: Vec<_> = std::iter::from_fn(|| ws.try_recv().ok()).collect();
+            let res_frames: Vec<_> = frames.iter().filter(|f| f.event == RES).collect();
+            assert_eq!(
+                res_frames.len(),
+                1,
+                "via_interrupt={via_interrupt}: expected exact single RES(cancelled_or_expired): {frames:?}"
+            );
+            assert_eq!(res_frames[0].data["outcome"], "cancelled_or_expired");
+            assert!(
+                !frames.iter().any(|f| f.event == REQ),
+                "via_interrupt={via_interrupt}: must not emit duplicate REQ: {frames:?}"
+            );
+        }
+
+        // Case C: Interrupt runs during the post-latch pending_permissions() read window, proving
+        // the second revalidate_before_dispatch() closes the post-read dispatch window.
+        {
+            let (home, state, factory) = interactive_fixture(true, false);
+            let _ingress = WireIngress::start(&state).unwrap();
+            check(
+                request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+                200,
+            );
+            assert!(matches!(
+                spin_up(&state, &home, factory.vendor_id()).status,
+                200 | 201
+            ));
+            let id = format!("{}:acp-test", factory.vendor_id());
+            let driver = factory.latest_driver();
+            let binding = driver.binding();
+            *driver.active_turn.lock().unwrap() = Some("turn-init-1".into());
+            driver
+                .interrupt_clears_permissions
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+
+            let path = format!("{SESSIONS}/{id}/permissions");
+            let resp_path = format!("{path}/perm-init-1/respond");
+            let interrupt_path = format!("{SESSIONS}/{id}/interrupt");
+
+            let mut ws = state.subscribe();
+            check(request(&state, "GET", &path, None), 200);
+            assert_eq!(ws.try_recv().unwrap().event, REQ);
+
+            let (latch_tx, latch_rx) = std::sync::mpsc::channel();
+            let (latch_go_tx, latch_go_rx) = std::sync::mpsc::channel();
+            let post_state = state.clone();
+            let post_path = resp_path.clone();
+            let paused_post = std::thread::spawn(move || {
+                let _gate = crate::acp_sessions::test_hooks::arm_inside_record_mutation_gate(
+                    latch_tx,
+                    latch_go_rx,
+                );
+                request(
+                    &post_state,
+                    "POST",
+                    &post_path,
+                    Some(json!({"decision": "allow_once"})),
+                )
+            });
+            latch_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("POST should pause inside write-ahead latch");
+
+            // Arm pending_read_gate before releasing latch so POST pauses inside the post-latch
+            // pending_permissions() recheck!
+            let (read_tx, read_rx) = std::sync::mpsc::channel();
+            let (read_go_tx, read_go_rx) = std::sync::mpsc::channel();
+            *driver.pending_read_gate.lock().unwrap() = Some((read_tx, read_go_rx));
+            latch_go_tx.send(()).unwrap();
+            read_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("POST should pause inside post-latch pending_permissions() read");
+
+            *driver.interrupt_outcome_override.lock().unwrap() = Some(
+                fl_core::vendor_adapter::TurnDeliveryOutcome::OutcomeUnknown {
+                    stage: "session/cancel".into(),
+                    message: "cancel during post-latch read".into(),
+                },
+            );
+            let int_body = check(request(&state, "POST", &interrupt_path, None), 502);
+            assert_eq!(int_body["code"], "interrupt_unconfirmed");
+
+            read_go_tx.send(()).unwrap();
+            let conflict = check(paused_post.join().unwrap(), 409);
+            assert_eq!(conflict["code"], "stale_permission");
+            assert_eq!(
+                driver
+                    .respond_calls
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                0
+            );
+            {
+                let store = state.open_store().unwrap();
+                let saved = lifecycle::get_hosted_session_by_id(&*store, &id)
+                    .unwrap()
+                    .unwrap();
+                assert!(saved.acp_uncertain_permission_fences.is_empty());
+            }
+            assert!(!state.has_acp_uncertain_permission_fence(&id, &binding));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn permission_respond_interrupt_in_progress_during_write_ahead_latch_aborts_and_clears_only_unsent_attempt()
+     {
+        use crate::ws::{
+            ACP_EVENT_PERMISSION_REQUESTED as REQ, ACP_EVENT_PERMISSION_RESOLVED as RES,
+        };
+
+        let (home, state, factory) = interactive_fixture(true, false);
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, factory.vendor_id()).status,
+            200 | 201
+        ));
+        let id = format!("{}:acp-test", factory.vendor_id());
+        let driver = factory.latest_driver();
+        let binding = driver.binding();
+        *driver.active_turn.lock().unwrap() = Some("turn-init-1".into());
+        driver
+            .interrupt_clears_permissions
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+
+        // Pre-seed an unrelated fence so we verify pre-dispatch abort removes ONLY this exact
+        // unsent attempt's latch while preserving unrelated fences untouched.
+        let unrelated_key = lifecycle::AcpPermissionFenceKey {
+            hosted_session_id: id.clone(),
+            vendor_session_id: binding.vendor_session_id.clone().unwrap(),
+            agent_id: binding.agent_id.clone(),
+            generation: binding.generation,
+            turn_id: "turn-prior".into(),
+            permission_id: "perm-unrelated".into(),
+            attempt_id: "att-unrelated".into(),
+        };
+        {
+            let store = state.open_store().unwrap();
+            let auth = RegistryAuthorityGuard::acquire(&store, false).unwrap();
+            drop(store);
+            let dyn_driver: Arc<dyn InteractiveSessionDriver> = driver.clone();
+            state
+                .latch_acp_uncertain_permission_fence(
+                    &auth,
+                    &id,
+                    &dyn_driver,
+                    unrelated_key.clone(),
+                    "deny",
+                    "pre-existing-unrelated-fence",
+                    "owner",
+                )
+                .unwrap();
+        }
+
+        let path = format!("{SESSIONS}/{id}/permissions");
+        let resp_path = format!("{path}/perm-init-1/respond");
+        let interrupt_path = format!("{SESSIONS}/{id}/interrupt");
+
+        let mut ws = state.subscribe();
+        check(request(&state, "GET", &path, None), 200);
+        assert_eq!(ws.try_recv().unwrap().event, REQ);
+
+        // Pause POST /respond inside write-ahead latch.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let post_state = state.clone();
+        let post_path = resp_path.clone();
+        let paused_post = std::thread::spawn(move || {
+            let _gate = crate::acp_sessions::test_hooks::arm_inside_record_mutation_gate(
+                entered_tx, release_rx,
+            );
+            request(
+                &post_state,
+                "POST",
+                &post_path,
+                Some(json!({"decision": "allow_once"})),
+            )
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("POST /respond should pause inside write-ahead latch");
+
+        // Start POST /interrupt and hold it actively in progress inside driver.interrupt().
+        let (int_entered_tx, int_entered_rx) = std::sync::mpsc::channel();
+        let (int_release_tx, int_release_rx) = std::sync::mpsc::channel();
+        *driver.interrupt_gate.lock().unwrap() = Some((int_entered_tx, int_release_rx));
+        let int_state = state.clone();
+        let int_thread =
+            std::thread::spawn(move || request(&int_state, "POST", &interrupt_path, None));
+        int_entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("interrupt should be actively in progress");
+
+        // Release paused POST while interrupt_in_progress > 0.
+        release_tx.send(()).unwrap();
+        let conflict = check(paused_post.join().unwrap(), 409);
+        assert_eq!(conflict["code"], "interrupt_in_progress");
+        assert_eq!(
+            driver
+                .respond_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        {
+            let store = state.open_store().unwrap();
+            let saved = lifecycle::get_hosted_session_by_id(&*store, &id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.acp_uncertain_permission_fences.len(), 1);
+            assert_eq!(saved.acp_uncertain_permission_fences[0].key, unrelated_key);
+        }
+        let mirrored = state
+            .acp_uncertain_permission_fences_for_binding(&id, &binding)
+            .unwrap();
+        assert_eq!(mirrored.len(), 1);
+        assert_eq!(mirrored[0].key, unrelated_key);
+
+        let mid_events: Vec<_> = std::iter::from_fn(|| ws.try_recv().ok())
+            .map(|frame| frame.event)
+            .collect();
+        assert!(!mid_events.iter().any(|e| e == REQ));
+        assert!(!mid_events.iter().any(|e| e == RES));
+
+        int_release_tx.send(()).unwrap();
+        check(int_thread.join().unwrap(), 200);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn permission_respond_failed_cleanup_on_pre_dispatch_abort_stays_fenced_fail_closed() {
+        use crate::ws::{
+            ACP_EVENT_PERMISSION_REQUESTED as REQ, ACP_EVENT_PERMISSION_RESOLVED as RES,
+        };
+
+        for clear_on_interrupt in [false, true] {
+            let (home, state, factory) = interactive_fixture(true, false);
+            let _ingress = WireIngress::start(&state).unwrap();
+            check(
+                request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+                200,
+            );
+            assert!(matches!(
+                spin_up(&state, &home, factory.vendor_id()).status,
+                200 | 201
+            ));
+            let id = format!("{}:acp-test", factory.vendor_id());
+            let driver = factory.latest_driver();
+            let binding = driver.binding();
+            *driver.active_turn.lock().unwrap() = Some("turn-init-1".into());
+            driver
+                .interrupt_clears_permissions
+                .store(clear_on_interrupt, std::sync::atomic::Ordering::SeqCst);
+
+            // Enqueue a Pending prompt so we prove the retained fence keeps drains blocked.
+            state
+                .enqueue_acp_prompt(
+                    &id,
+                    &binding,
+                    DirectPromptInput {
+                        queue_target: None,
+                        claude_terminal: false,
+                        claude_binding: None,
+                        intended_vendor: Some(factory.vendor_id().into()),
+                        intended_codex_thread_id: None,
+                        codex_registration: None,
+                        persona: Some("acp-test".into()),
+                        prompt: "held-after-pre-dispatch-cleanup-fail".into(),
+                        effective_body: "held-after-pre-dispatch-cleanup-fail".into(),
+                        by: "owner".into(),
+                        attachments: Vec::new(),
+                    },
+                    None,
+                )
+                .ok()
+                .flatten()
+                .expect("prompt admitted");
+
+            let path = format!("{SESSIONS}/{id}/permissions");
+            let resp_path = format!("{path}/perm-init-1/respond");
+            let interrupt_path = format!("{SESSIONS}/{id}/interrupt");
+
+            let mut ws = state.subscribe();
+            check(request(&state, "GET", &path, None), 200);
+            assert_eq!(ws.try_recv().unwrap().event, REQ);
+
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let post_state = state.clone();
+            let post_path = resp_path.clone();
+            // Arm fail_after(1) on the worker thread so persist #0 (write-ahead latch) succeeds
+            // and persist #1 (pre-dispatch abort cleanup) fails.
+            let paused_post = std::thread::spawn(move || {
+                let _gate = crate::acp_sessions::test_hooks::arm_inside_record_mutation_gate(
+                    entered_tx, release_rx,
+                );
+                let _fail = lifecycle::TestHostedPersistFailure::fail_after(1);
+                request(
+                    &post_state,
+                    "POST",
+                    &post_path,
+                    Some(json!({"decision": "allow_once"})),
+                )
+            });
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("POST /respond should pause inside write-ahead latch");
+
+            if !clear_on_interrupt {
+                *driver.interrupt_outcome_override.lock().unwrap() = Some(
+                    fl_core::vendor_adapter::TurnDeliveryOutcome::OutcomeUnknown {
+                        stage: "session/cancel".into(),
+                        message: "cancel confirmation timed out".into(),
+                    },
+                );
+                check(request(&state, "POST", &interrupt_path, None), 502);
+            } else {
+                check(request(&state, "POST", &interrupt_path, None), 200);
+            }
+
+            release_tx.send(()).unwrap();
+            let err_body = check(paused_post.join().unwrap(), 503);
+            assert_eq!(
+                err_body["code"], "permission_fence_cleanup_failed",
+                "clear_on_interrupt={clear_on_interrupt}: {err_body:?}"
+            );
+            assert_eq!(
+                driver
+                    .respond_calls
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "clear_on_interrupt={clear_on_interrupt}: must not invoke driver.respond"
+            );
+
+            // BOTH durable store and live mirror MUST stay latched fail-closed!
+            {
+                let store = state.open_store().unwrap();
+                let saved = lifecycle::get_hosted_session_by_id(&*store, &id)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    saved.acp_uncertain_permission_fences.len(),
+                    1,
+                    "clear_on_interrupt={clear_on_interrupt}: durable fence must remain latched"
+                );
+                assert_eq!(
+                    saved.acp_uncertain_permission_fences[0].key.permission_id,
+                    "perm-init-1"
+                );
+            }
+            assert!(
+                state.has_acp_uncertain_permission_fence(&id, &binding),
+                "clear_on_interrupt={clear_on_interrupt}: mirror fence must remain latched"
+            );
+            crate::drain_ready_session_queues(&state);
+            assert!(driver.delivered_prompts.lock().unwrap().is_empty());
+
+            let frames: Vec<_> = std::iter::from_fn(|| ws.try_recv().ok()).collect();
+            assert!(!frames.iter().any(|f| f.event == REQ));
+            let res_frames: Vec<_> = frames.iter().filter(|f| f.event == RES).collect();
+            if clear_on_interrupt {
+                assert_eq!(res_frames.len(), 1, "{frames:?}");
+                assert_eq!(res_frames[0].data["outcome"], "cancelled_or_expired");
+            } else {
+                assert!(res_frames.is_empty(), "{frames:?}");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn permission_respond_rejected_interrupt_during_write_ahead_latch_still_dispatches_and_clears_fence()
+     {
+        use crate::ws::{
+            ACP_EVENT_PERMISSION_REQUESTED as REQ, ACP_EVENT_PERMISSION_RESOLVED as RES,
+        };
+
+        let (home, state, factory) = interactive_fixture(true, false);
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, factory.vendor_id()).status,
+            200 | 201
+        ));
+        let id = format!("{}:acp-test", factory.vendor_id());
+        let driver = factory.latest_driver();
+        let binding = driver.binding();
+        *driver.active_turn.lock().unwrap() = Some("turn-init-1".into());
+        driver
+            .interrupt_clears_permissions
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+
+        let path = format!("{SESSIONS}/{id}/permissions");
+        let resp_path = format!("{path}/perm-init-1/respond");
+        let interrupt_path = format!("{SESSIONS}/{id}/interrupt");
+
+        let mut ws = state.subscribe();
+        check(request(&state, "GET", &path, None), 200);
+        assert_eq!(ws.try_recv().unwrap().event, REQ);
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let post_state = state.clone();
+        let post_path = resp_path.clone();
+        let paused_post = std::thread::spawn(move || {
+            let _gate = crate::acp_sessions::test_hooks::arm_inside_record_mutation_gate(
+                entered_tx, release_rx,
+            );
+            request(
+                &post_state,
+                "POST",
+                &post_path,
+                Some(json!({"decision": "allow_once"})),
+            )
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("POST /respond should pause inside write-ahead latch");
+
+        // Definite Rejected interrupt must NOT invalidate the pending permission observation.
+        *driver.interrupt_outcome_override.lock().unwrap() =
+            Some(fl_core::vendor_adapter::TurnDeliveryOutcome::Rejected {
+                reason: "interrupt rejected by vendor".into(),
+            });
+        let rej_body = check(request(&state, "POST", &interrupt_path, None), 409);
+        assert_eq!(rej_body["code"], "interrupt_rejected");
+
+        release_tx.send(()).unwrap();
+        let ok_body = check(paused_post.join().unwrap(), 200);
+        assert_eq!(ok_body["outcome"], "confirmed");
+        assert_eq!(
+            driver
+                .respond_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(driver.pending_permissions().is_empty());
+        {
+            let store = state.open_store().unwrap();
+            let saved = lifecycle::get_hosted_session_by_id(&*store, &id)
+                .unwrap()
+                .unwrap();
+            assert!(saved.acp_uncertain_permission_fences.is_empty());
+        }
+        assert!(!state.has_acp_uncertain_permission_fence(&id, &binding));
+
+        let final_frames: Vec<_> = std::iter::from_fn(|| ws.try_recv().ok()).collect();
+        assert_eq!(final_frames.len(), 1, "{final_frames:?}");
+        assert_eq!(final_frames[0].event, RES);
+        assert_eq!(final_frames[0].data["outcome"], "confirmed");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn acp_model_and_legacy_model_persist_failure_surfaces_503_broadcasts_once_and_preserves_fences()
+     {
+        for endpoint_suffix in ["acp/model", "model"] {
+            let (home, state, factory) = interactive_fixture(false, false);
+            let _ingress = WireIngress::start(&state).unwrap();
+            check(
+                request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+                200,
+            );
+            assert!(matches!(
+                spin_up(&state, &home, factory.vendor_id()).status,
+                200 | 201
+            ));
+            let hosted_id = format!("{}:acp-test", factory.vendor_id());
+            let driver = factory.latest_driver();
+            let binding = driver.binding();
+
+            // Establish initial persisted model "model-alpha".
+            check(
+                request(
+                    &state,
+                    "POST",
+                    &format!("{SESSIONS}/{hosted_id}/{endpoint_suffix}"),
+                    Some(json!({"model": "model-alpha"})),
+                ),
+                200,
+            );
+
+            // Latch an existing permission fence to prove failed model persistence never clobbers it.
+            let fence_key = lifecycle::AcpPermissionFenceKey {
+                hosted_session_id: hosted_id.clone(),
+                vendor_session_id: binding.vendor_session_id.clone().unwrap(),
+                agent_id: binding.agent_id.clone(),
+                generation: binding.generation,
+                turn_id: "turn-model-keep".into(),
+                permission_id: "perm-model-keep".into(),
+                attempt_id: "att-model-keep".into(),
+            };
+            let latched_fence = {
+                let store = state.open_store().unwrap();
+                let auth = RegistryAuthorityGuard::acquire(&store, false).unwrap();
+                drop(store);
+                let dyn_driver: Arc<dyn InteractiveSessionDriver> = driver.clone();
+                state
+                    .latch_acp_uncertain_permission_fence(
+                        &auth,
+                        &hosted_id,
+                        &dyn_driver,
+                        fence_key,
+                        "allow_once",
+                        "preserve-across-model-persist-failure",
+                        "owner",
+                    )
+                    .unwrap()
+            };
+
+            let mut ws = state.subscribe();
+            let body = {
+                let _fail = lifecycle::TestHostedPersistFailure::fail_after(0);
+                check(
+                    request(
+                        &state,
+                        "POST",
+                        &format!("{SESSIONS}/{hosted_id}/{endpoint_suffix}"),
+                        Some(json!({"model": "model-beta", "thinking_level": "high"})),
+                    ),
+                    503,
+                )
+            };
+            assert_eq!(
+                body["code"], "config_persist_failed",
+                "endpoint={endpoint_suffix}: {body:?}"
+            );
+            assert_eq!(body["session_id"], hosted_id);
+            assert_eq!(body["live_applied"], true);
+            assert_eq!(body["persisted"], false);
+            assert_eq!(body["config"]["model"]["current_value"], "model-beta");
+            assert_eq!(body["config"]["thought_level"]["current_value"], "high");
+
+            // Live driver updated; durable store model remains unchanged and fence stays intact.
+            assert_eq!(driver.config().model.unwrap().current_value, "model-beta");
+            assert_eq!(driver.config().thought_level.unwrap().current_value, "high");
+            {
+                let store = state.open_store().unwrap();
+                let saved = lifecycle::get_hosted_session_by_id(&*store, &hosted_id)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(saved.model.as_deref(), Some("model-alpha"));
+                assert_eq!(
+                    saved.acp_uncertain_permission_fences,
+                    vec![latched_fence.clone()]
+                );
+            }
+            assert_eq!(
+                state.acp_uncertain_permission_fences_for_binding(&hosted_id, &binding),
+                Some(vec![latched_fence])
+            );
+
+            // acp.config_updated MUST broadcast exactly once with the applied live config.
+            let config_frames: Vec<_> = std::iter::from_fn(|| ws.try_recv().ok())
+                .filter(|f| f.event == crate::ws::ACP_EVENT_CONFIG_UPDATED)
+                .collect();
+            assert_eq!(
+                config_frames.len(),
+                1,
+                "endpoint={endpoint_suffix}: expected exact single acp.config_updated: {config_frames:?}"
+            );
+            assert_eq!(
+                config_frames[0].data["config"]["model"]["current_value"],
+                "model-beta"
+            );
+            assert_eq!(
+                config_frames[0].data["config"]["thought_level"]["current_value"],
+                "high"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn acp_model_partial_error_with_persist_failure_preserves_original_error_broadcasts_once_and_preserves_fences()
+     {
+        let (home, state, factory) = interactive_fixture(false, false);
+        let _ingress = WireIngress::start(&state).unwrap();
+        check(
+            request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+            200,
+        );
+        assert!(matches!(
+            spin_up(&state, &home, factory.vendor_id()).status,
+            200 | 201
+        ));
+        let hosted_id = format!("{}:acp-test", factory.vendor_id());
+        let driver = factory.latest_driver();
+        let binding = driver.binding();
+
+        // Establish initial persisted model "model-alpha".
+        check(
+            request(
+                &state,
+                "POST",
+                &format!("{SESSIONS}/{hosted_id}/acp/model"),
+                Some(json!({"model": "model-alpha"})),
+            ),
+            200,
+        );
+
+        let latched_fence = {
+            let store = state.open_store().unwrap();
+            let auth = RegistryAuthorityGuard::acquire(&store, false).unwrap();
+            drop(store);
+            let dyn_driver: Arc<dyn InteractiveSessionDriver> = driver.clone();
+            state
+                .latch_acp_uncertain_permission_fence(
+                    &auth,
+                    &hosted_id,
+                    &dyn_driver,
+                    lifecycle::AcpPermissionFenceKey {
+                        hosted_session_id: hosted_id.clone(),
+                        vendor_session_id: binding.vendor_session_id.clone().unwrap(),
+                        agent_id: binding.agent_id.clone(),
+                        generation: binding.generation,
+                        turn_id: "turn-partial".into(),
+                        permission_id: "perm-partial".into(),
+                        attempt_id: "att-partial".into(),
+                    },
+                    "deny",
+                    "preserve-across-partial-error-persist-failure",
+                    "owner",
+                )
+                .unwrap()
+        };
+
+        // 1. Partial 400 unadvertised_thinking_level after successful set_model on /acp/model.
+        let mut ws = state.subscribe();
+        let body_400 = {
+            let _fail = lifecycle::TestHostedPersistFailure::fail_after(0);
+            check(
+                request(
+                    &state,
+                    "POST",
+                    &format!("{SESSIONS}/{hosted_id}/acp/model"),
+                    Some(json!({"model": "model-beta", "thinking_level": "extreme-invalid"})),
+                ),
+                400,
+            )
+        };
+        assert_eq!(body_400["code"], "unadvertised_thinking_level");
+        assert!(
+            body_400["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("extreme-invalid")),
+            "{body_400:?}"
+        );
+        assert_eq!(body_400["live_applied"], true);
+        assert_eq!(body_400["persisted"], false);
+        assert!(
+            body_400["persist_error"]
+                .as_str()
+                .is_some_and(|msg| !msg.is_empty()),
+            "{body_400:?}"
+        );
+        assert_eq!(driver.config().model.unwrap().current_value, "model-beta");
+        {
+            let store = state.open_store().unwrap();
+            let saved = lifecycle::get_hosted_session_by_id(&*store, &hosted_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.model.as_deref(), Some("model-alpha"));
+            assert_eq!(
+                saved.acp_uncertain_permission_fences,
+                vec![latched_fence.clone()]
+            );
+        }
+        assert_eq!(
+            state.acp_uncertain_permission_fences_for_binding(&hosted_id, &binding),
+            Some(vec![latched_fence.clone()])
+        );
+        let frames_400: Vec<_> = std::iter::from_fn(|| ws.try_recv().ok())
+            .filter(|f| f.event == crate::ws::ACP_EVENT_CONFIG_UPDATED)
+            .collect();
+        assert_eq!(frames_400.len(), 1, "{frames_400:?}");
+        assert_eq!(
+            frames_400[0].data["config"]["model"]["current_value"],
+            "model-beta"
+        );
+
+        // 2. Partial set_thought_level driver error (503 driver_unavailable) after successful
+        //    set_model on /model.
+        *driver.set_thought_error.lock().unwrap() = Some("transient bridge error".into());
+        let body_503 = {
+            let _fail = lifecycle::TestHostedPersistFailure::fail_after(0);
+            check(
+                request(
+                    &state,
+                    "POST",
+                    &format!("{SESSIONS}/{hosted_id}/model"),
+                    Some(json!({"model": "model-gamma", "thinking_level": "high"})),
+                ),
+                503,
+            )
+        };
+        assert_eq!(body_503["code"], "driver_unavailable");
+        assert!(
+            body_503["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("transient bridge error")),
+            "{body_503:?}"
+        );
+        assert_eq!(body_503["live_applied"], true);
+        assert_eq!(body_503["persisted"], false);
+        assert!(
+            body_503["persist_error"]
+                .as_str()
+                .is_some_and(|msg| !msg.is_empty()),
+            "{body_503:?}"
+        );
+        assert_eq!(driver.config().model.unwrap().current_value, "model-gamma");
+        {
+            let store = state.open_store().unwrap();
+            let saved = lifecycle::get_hosted_session_by_id(&*store, &hosted_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.model.as_deref(), Some("model-alpha"));
+            assert_eq!(
+                saved.acp_uncertain_permission_fences,
+                vec![latched_fence.clone()]
+            );
+        }
+        assert_eq!(
+            state.acp_uncertain_permission_fences_for_binding(&hosted_id, &binding),
+            Some(vec![latched_fence])
+        );
+        let frames_503: Vec<_> = std::iter::from_fn(|| ws.try_recv().ok())
+            .filter(|f| f.event == crate::ws::ACP_EVENT_CONFIG_UPDATED)
+            .collect();
+        assert_eq!(frames_503.len(), 1, "{frames_503:?}");
+        assert_eq!(
+            frames_503[0].data["config"]["model"]["current_value"],
+            "model-gamma"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn acp_model_stale_driver_ownership_after_set_model_returns_409_and_broadcasts_zero_config_updated()
+     {
+        for (remove_driver, endpoint_suffix) in [(false, "acp/model"), (true, "model")] {
+            let (home, state, factory) = interactive_fixture(false, false);
+            let _ingress = WireIngress::start(&state).unwrap();
+            check(
+                request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
+                200,
+            );
+            assert!(matches!(
+                spin_up(&state, &home, factory.vendor_id()).status,
+                200 | 201
+            ));
+            let hosted_id = format!("{}:acp-test", factory.vendor_id());
+            let driver = factory.latest_driver();
+
+            check(
+                request(
+                    &state,
+                    "POST",
+                    &format!("{SESSIONS}/{hosted_id}/{endpoint_suffix}"),
+                    Some(json!({"model": "model-alpha"})),
+                ),
+                200,
+            );
+
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            *driver.set_model_gate.lock().unwrap() = Some((entered_tx, release_rx));
+
+            let mut ws = state.subscribe();
+            let req_state = state.clone();
+            let req_path = format!("{SESSIONS}/{hosted_id}/{endpoint_suffix}");
+            let model_thread = std::thread::spawn(move || {
+                request(
+                    &req_state,
+                    "POST",
+                    &req_path,
+                    Some(json!({"model": "model-beta"})),
+                )
+            });
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("model request should pause inside driver.set_model");
+
+            if remove_driver {
+                let dyn_driver: Arc<dyn InteractiveSessionDriver> = driver.clone();
+                assert!(
+                    state
+                        .remove_exited_acp_driver(&hosted_id, &dyn_driver)
+                        .is_some()
+                );
+            } else {
+                state.set_acp_driver_closing_for_test(&hosted_id, true);
+            }
+
+            release_tx.send(()).unwrap();
+            let body = check(model_thread.join().unwrap(), 409);
+            assert_eq!(
+                body["refusal_reason"], "acp_session_unavailable",
+                "remove_driver={remove_driver}: {body:?}"
+            );
+
+            {
+                let store = state.open_store().unwrap();
+                let saved = lifecycle::get_hosted_session_by_id(&*store, &hosted_id)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    saved.model.as_deref(),
+                    Some("model-alpha"),
+                    "remove_driver={remove_driver}: stale driver must not overwrite persisted model"
+                );
+            }
+            let config_frames: Vec<_> = std::iter::from_fn(|| ws.try_recv().ok())
+                .filter(|f| f.event == crate::ws::ACP_EVENT_CONFIG_UPDATED)
+                .collect();
+            assert!(
+                config_frames.is_empty(),
+                "remove_driver={remove_driver}: stale driver must broadcast ZERO acp.config_updated: {config_frames:?}"
+            );
+        }
+    }
 }
