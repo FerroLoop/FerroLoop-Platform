@@ -16211,6 +16211,7 @@ mod acp_receive_ordering_3b_tests {
     #[test]
     fn permission_write_disposition_clean_s6_wper_is_accepted_and_written_or_unknown() {
         let (handled_tx, handled_rx) = std::sync::mpsc::channel();
+        let (release_end_turn_tx, release_end_turn_rx) = std::sync::mpsc::channel();
         let (mut transport, server) = spawn_fake_server(move |s| {
             s.handle_standard_initialize();
             s.handle_standard_session_new(TEST_SESSION_ID);
@@ -16224,8 +16225,18 @@ mod acp_receive_ordering_3b_tests {
             // Default `sync_permission_publish = true` guarantees post-P ordering (WPER).
             let reply = s.read_frame().expect("permission reply P-s6-disp");
             assert_eq!(reply["id"], json!("P-s6-disp"));
-            OrderingEvent::Tool.send(s, &p["id"]);
-            s.send_result(&p["id"], json!({ "stopReason": "end_turn" }));
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "T-s6-disp",
+                    "status": "in_progress"
+                }),
+                None,
+            );
+            if release_end_turn_rx.recv_timeout(TIMEOUT).is_ok() {
+                s.send_result(&p["id"], json!({ "stopReason": "end_turn" }));
+            }
             while s.read_frame().is_some() {}
         });
         assert!(transport.is_nonblocking());
@@ -16274,7 +16285,375 @@ mod acp_receive_ordering_3b_tests {
                 write_disposition: PermissionWriteDisposition::WrittenOrUnknown,
             }
         );
+        release_end_turn_tx.send(()).unwrap();
         assert!(session.wait_for_turn(&h, TIMEOUT).is_accepted());
+
+        let rec = server.recorder.clone();
+        drop(session);
+        server.join();
+        assert_eq!(rec.permission_responses().len(), 1);
+    }
+
+    #[test]
+    fn permission_write_disposition_unprovable_receive_order_is_written_or_unknown() {
+        use crate::session::MAX_PRE_PUBLISH_DRAIN_BYTES;
+
+        const BACKLOG_FRAMES: usize = 5;
+        const CHUNK_LEN: usize = 64 * 1024;
+        const { assert!(BACKLOG_FRAMES * CHUNK_LEN > MAX_PRE_PUBLISH_DRAIN_BYTES) };
+
+        let (send_backlog_tx, send_backlog_rx) = std::sync::mpsc::channel();
+        let (backlog_sent_tx, backlog_sent_rx) = std::sync::mpsc::channel();
+
+        let (transport, server) = spawn_fake_server(move |s| {
+            s.disable_permission_publish_sync();
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+            let _p = s.expect_method("session/prompt");
+            s.send_permission_request(
+                json!("P-unprovable-disp"),
+                TEST_SESSION_ID,
+                "T-unprovable-disp",
+                standard_permission_options(),
+            );
+            send_backlog_rx.recv_timeout(TIMEOUT).unwrap();
+            let chunk_text = "b".repeat(CHUNK_LEN);
+            for _ in 0..BACKLOG_FRAMES {
+                s.send_update(
+                    TEST_SESSION_ID,
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": chunk_text }
+                    }),
+                    None,
+                );
+            }
+            backlog_sent_tx.send(()).unwrap();
+
+            let reply = s.read_frame().expect("permission reply P-unprovable-disp");
+            assert_eq!(reply["id"], json!("P-unprovable-disp"));
+            assert_eq!(reply["result"]["outcome"]["optionId"], "opt-allow-once");
+            while s.read_frame().is_some() {}
+        });
+        assert!(transport.is_nonblocking());
+
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap();
+        let wait_gate = arm_reader_before_wait_readable_gate(session.conn.conn_id, 3);
+        let _h = session
+            .start_turn(
+                TurnRequest::new(session.binding(), "R-unprovable-disp").unwrap(),
+                "unprovable receive order disposition",
+            )
+            .unwrap();
+        let req = session.wait_for_pending_permission(TIMEOUT).unwrap();
+        assert!(wait_gate.wait_until_paused(TIMEOUT));
+
+        send_backlog_tx.send(()).unwrap();
+        backlog_sent_rx.recv_timeout(TIMEOUT).unwrap();
+
+        let response = PendingPermission::new(req.clone())
+            .unwrap()
+            .decide(&req, PermissionDecision::AllowOnce)
+            .unwrap();
+        let rpc_id = RpcId::String("P-unprovable-disp".to_owned());
+
+        let res = session.respond_with_disposition(response, TIMEOUT);
+        wait_gate.release();
+
+        assert!(res.outcome.is_outcome_unknown(), "got {res:?}");
+        assert!(
+            matches!(
+                &res.outcome,
+                TurnDeliveryOutcome::OutcomeUnknown { stage, message }
+                    if stage == "session/request_permission"
+                        && message.contains("receive ordering was unprovable")
+            ),
+            "expected unprovable_receive_order OutcomeUnknown, got {res:?}"
+        );
+        assert_eq!(
+            res.write_disposition,
+            PermissionWriteDisposition::WrittenOrUnknown
+        );
+        assert_eq!(
+            session.conn.permission_publish_seq.load(Ordering::Acquire),
+            1
+        );
+        assert!(
+            session
+                .conn
+                .state
+                .0
+                .lock()
+                .unwrap()
+                .unconfirmed_permission_exits
+                .contains_key(&rpc_id)
+        );
+
+        let rec = server.recorder.clone();
+        drop(session);
+        server.join();
+        assert_eq!(rec.permission_responses().len(), 1);
+    }
+
+    #[test]
+    fn permission_write_disposition_post_write_confirmation_timeout_is_written_or_unknown() {
+        let (perm_received_tx, perm_received_rx) = std::sync::mpsc::channel();
+        let (transport, server) = spawn_fake_server(move |s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+            let _p = s.expect_method("session/prompt");
+            s.send_permission_request(
+                json!("P-timeout-disp"),
+                TEST_SESSION_ID,
+                "T-timeout-disp",
+                standard_permission_options(),
+            );
+            let reply = s.read_frame().expect("permission reply P-timeout-disp");
+            assert_eq!(reply["id"], json!("P-timeout-disp"));
+            assert_eq!(reply["result"]["outcome"]["optionId"], "opt-allow-once");
+            perm_received_tx.send(()).unwrap();
+            // Intentionally send no confirmation frame so respond_with_disposition times out
+            // after writing and publishing the permission response.
+            while s.read_frame().is_some() {}
+        });
+
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap();
+        let _h = session
+            .start_turn(
+                TurnRequest::new(session.binding(), "R-timeout-disp").unwrap(),
+                "post-write confirmation timeout disposition",
+            )
+            .unwrap();
+        let req = session.wait_for_pending_permission(TIMEOUT).unwrap();
+        let response = PendingPermission::new(req.clone())
+            .unwrap()
+            .decide(&req, PermissionDecision::AllowOnce)
+            .unwrap();
+        let rpc_id = RpcId::String("P-timeout-disp".to_owned());
+
+        let res = session.respond_with_disposition(response, Duration::from_millis(80));
+        perm_received_rx.recv_timeout(TIMEOUT).unwrap();
+
+        assert!(res.outcome.is_outcome_unknown(), "got {res:?}");
+        assert!(
+            matches!(
+                &res.outcome,
+                TurnDeliveryOutcome::OutcomeUnknown { stage, message }
+                    if stage == "session/request_permission"
+                        && message.contains("awaiting permission progress confirmation")
+            ),
+            "expected post-write confirmation timeout OutcomeUnknown, got {res:?}"
+        );
+        assert_eq!(
+            res.write_disposition,
+            PermissionWriteDisposition::WrittenOrUnknown
+        );
+        assert_eq!(
+            session.conn.permission_publish_seq.load(Ordering::Acquire),
+            1
+        );
+        assert!(
+            session
+                .conn
+                .state
+                .0
+                .lock()
+                .unwrap()
+                .unconfirmed_permission_exits
+                .contains_key(&rpc_id)
+        );
+
+        let rec = server.recorder.clone();
+        drop(session);
+        server.join();
+        assert_eq!(rec.permission_responses().len(), 1);
+    }
+
+    #[test]
+    fn permission_write_disposition_reader_closed_after_write_is_written_or_unknown() {
+        let (transport, server) = spawn_fake_server(move |s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+            let _p = s.expect_method("session/prompt");
+            s.send_permission_request(
+                json!("P-eof-disp"),
+                TEST_SESSION_ID,
+                "T-eof-disp",
+                standard_permission_options(),
+            );
+            // Default `sync_permission_publish = true` guarantees the permission response was
+            // written and locally published before closing stdout.
+            let reply = s.read_frame().expect("permission reply P-eof-disp");
+            assert_eq!(reply["id"], json!("P-eof-disp"));
+            assert_eq!(reply["result"]["outcome"]["optionId"], "opt-allow-once");
+            s.close_stdout();
+            while s.read_frame().is_some() {}
+        });
+
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap();
+        let _h = session
+            .start_turn(
+                TurnRequest::new(session.binding(), "R-eof-disp").unwrap(),
+                "reader closed disposition",
+            )
+            .unwrap();
+        let req = session.wait_for_pending_permission(TIMEOUT).unwrap();
+        let response = PendingPermission::new(req.clone())
+            .unwrap()
+            .decide(&req, PermissionDecision::AllowOnce)
+            .unwrap();
+
+        let res = session.respond_with_disposition(response, TIMEOUT);
+
+        assert!(res.outcome.is_outcome_unknown(), "got {res:?}");
+        assert!(
+            matches!(
+                &res.outcome,
+                TurnDeliveryOutcome::OutcomeUnknown { stage, message }
+                    if stage == "session/request_permission"
+                        && message.contains("ACP server closed stdout before acknowledging permission decision")
+            ),
+            "expected reader_closed OutcomeUnknown, got {res:?}"
+        );
+        assert_eq!(
+            res.write_disposition,
+            PermissionWriteDisposition::WrittenOrUnknown
+        );
+        assert_eq!(
+            session.conn.permission_publish_seq.load(Ordering::Acquire),
+            1
+        );
+        assert!(session.conn.state.0.lock().unwrap().reader_closed);
+
+        let rec = server.recorder.clone();
+        drop(session);
+        server.join();
+        assert_eq!(rec.permission_responses().len(), 1);
+    }
+
+    #[test]
+    fn permission_write_disposition_ambiguous_collision_after_write_is_written_or_unknown() {
+        let (processed_tx, processed_rx) = std::sync::mpsc::channel();
+        let (mut transport, server) = spawn_fake_server(move |s| {
+            s.handle_standard_initialize();
+            s.handle_standard_session_new(TEST_SESSION_ID);
+            let _p = s.expect_method("session/prompt");
+            s.send_permission_request(
+                json!("P-ambig-disp"),
+                TEST_SESSION_ID,
+                "T-ambig-disp",
+                standard_permission_options(),
+            );
+            let reply = s.read_frame().expect("permission reply P-ambig-disp");
+            assert_eq!(reply["id"], json!("P-ambig-disp"));
+            assert_eq!(reply["result"]["outcome"]["optionId"], "opt-allow-once");
+            // Colliding permission ID followed by a matching tool_call_update must poison
+            // `in_flight.ambiguous_collision` and force `OutcomeUnknown` + `WrittenOrUnknown`.
+            s.send_permission_request(
+                json!("P-ambig-disp"),
+                TEST_SESSION_ID,
+                "T-ambig-dup",
+                standard_permission_options(),
+            );
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "T-ambig-disp",
+                    "status": "completed"
+                }),
+                None,
+            );
+            while s.read_frame().is_some() {}
+        });
+        // 5 frames: initialize (1), session/new (2), orig permission (3), colliding dup (4),
+        // tool_call_update(completed) (5).
+        transport.notify_after_handled_frames(5, processed_tx);
+
+        let session = AcpSession::launch_with_transport(
+            launch_cfg(),
+            binding_seed(),
+            transport,
+            None,
+            TIMEOUT,
+        )
+        .unwrap();
+        let _h = session
+            .start_turn(
+                TurnRequest::new(session.binding(), "R-ambig-disp").unwrap(),
+                "ambiguous collision disposition",
+            )
+            .unwrap();
+        let req = session.wait_for_pending_permission(TIMEOUT).unwrap();
+        let response = PendingPermission::new(req.clone())
+            .unwrap()
+            .decide(&req, PermissionDecision::AllowOnce)
+            .unwrap();
+
+        let rpc_id = RpcId::String("P-ambig-disp".to_owned());
+        let gate = arm_after_full_line_before_arm_gate(session.conn.conn_id, rpc_id.clone());
+        let res = thread::scope(|scope| {
+            let replied = scope.spawn(|| session.respond_with_disposition(response, TIMEOUT));
+            assert!(gate.wait_until_paused(TIMEOUT));
+            processed_rx.recv_timeout(TIMEOUT).unwrap();
+            {
+                let guard = session.conn.state.0.lock().unwrap();
+                assert!(guard.protocol_integrity_fence);
+                assert!(
+                    guard
+                        .in_flight_permissions
+                        .get(&rpc_id)
+                        .is_some_and(|inf| inf.ambiguous_collision && !inf.confirmed),
+                    "colliding permission must mark ambiguous_collision and block confirmation"
+                );
+            }
+            gate.release();
+            replied.join().unwrap()
+        });
+
+        assert!(res.outcome.is_outcome_unknown(), "got {res:?}");
+        assert!(
+            matches!(
+                &res.outcome,
+                TurnDeliveryOutcome::OutcomeUnknown { stage, message }
+                    if stage == "session/request_permission"
+                        && message.contains("colliding permission request made decision progress ambiguous")
+            ),
+            "expected ambiguous_collision OutcomeUnknown, got {res:?}"
+        );
+        assert_eq!(
+            res.write_disposition,
+            PermissionWriteDisposition::WrittenOrUnknown
+        );
+        assert_eq!(
+            session.conn.permission_publish_seq.load(Ordering::Acquire),
+            1
+        );
+        assert_eq!(
+            session.observe(session.binding(), TIMEOUT),
+            Ok(AdapterReadiness::Unknown)
+        );
 
         let rec = server.recorder.clone();
         drop(session);
