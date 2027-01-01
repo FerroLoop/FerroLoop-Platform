@@ -728,10 +728,18 @@ export const TurnCard: React.FC<TurnCardProps> = ({
     return `System (${lines.length} ${lines.length === 1 ? "line" : "lines"})`;
   }, [isSystem, cleanedContent, turn.content]);
 
+  const isStreamingTurn = turn.streaming === true;
+  const trimmedEntryKey =
+    typeof turn.entry_key === "string" && turn.entry_key.trim().length > 0
+      ? turn.entry_key.trim()
+      : undefined;
+
   return (
     <article
       className="fd-card"
       data-testid={`turn-card-${turn.index}`}
+      data-entry-key={trimmedEntryKey}
+      data-streaming={isStreamingTurn ? "true" : undefined}
       data-directed-assistant={isDirectedAssistant ? "true" : undefined}
       data-wire-card={isWire ? "true" : undefined}
       style={{
@@ -794,6 +802,28 @@ export const TurnCard: React.FC<TurnCardProps> = ({
           {!turn.optimistic && (
             <span className="fd-mono" style={{ fontSize: "11px", color: "var(--text-dim)" }}>
               #{turn.index}
+            </span>
+          )}
+          {isStreamingTurn && (
+            <span
+              className="fd-badge fd-mono"
+              data-testid="turn-streaming-indicator"
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "5px",
+                fontSize: "10px",
+                padding: "1px 6px",
+                backgroundColor: "rgba(56, 189, 248, 0.14)",
+                borderColor: "rgba(56, 189, 248, 0.4)",
+                color: "var(--accent-primary)",
+              }}
+            >
+              <span
+                className="fd-thinking-dot"
+                aria-hidden="true"
+              />
+              Streaming
             </span>
           )}
         </div>

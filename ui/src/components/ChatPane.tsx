@@ -17,6 +17,8 @@ import {
   type AcpPermissionRespondResponse,
   type AcpSetModeRequest,
   type AcpSetModelRequest,
+  type AcpTranscriptAvailability,
+  type AcpUncertainPermissionFence,
   type ClearSessionMode,
   type DecommissionMode,
   type HubAuthority,
@@ -50,10 +52,23 @@ import {
 } from "./AcpSessionControls";
 import {
   createTranscriptReadGuard,
+  extractTranscriptUnavailableReason,
+  isNonRetainableTranscriptUnavailableError,
   isObservedTranscriptTurns,
   isTransientTranscriptReadError,
   type TranscriptReadOwner,
 } from "../lib/transcriptReadGuard";
+import {
+  createAcpIncarnationTracker,
+  evaluateAcpTranscriptError,
+  evaluateAcpTranscriptResponse,
+  extractUncertainPermissionFencesCount,
+  formatTranscriptUnavailableReason,
+  getTranscriptTurnKey,
+  observeSessionIncarnation,
+  parseUncertainPermissionFences,
+  resetAcpIncarnationTracker,
+} from "../lib/acpTranscriptState";
 import { formatTimestamp, useActiveTimeZone } from "../lib/datetime";
 import {
   FILE_ONLY_PROMPT,
@@ -609,7 +624,7 @@ export const EncapsulatedWorkBlock: React.FC<EncapsulatedWorkBlockProps> = ({
         >
           {groups.map((group, gIdx) => (
             <TurnCard
-              key={`${group.turn.index}-${group.turn.created_at ?? ""}`}
+              key={getTranscriptTurnKey(group.turn)}
               turn={group.turn}
               attachedToolOutputs={group.attachedToolOutputs}
               agentDisplayName={agentDisplayName}
@@ -975,7 +990,9 @@ export function computeLastTurnKey(turns: TranscriptTurn[]): string {
     return "";
   }
   const last = turns[turns.length - 1];
-  return `${last.index}:${last.role}:${last.content?.length ?? 0}:${last.thinking?.length ?? 0}`;
+  const entryKey = typeof last.entry_key === "string" ? last.entry_key.trim() : "";
+  const streamingFlag = last.streaming === true ? "1" : "0";
+  return `${entryKey}:${last.index}:${last.role}:${last.content?.length ?? 0}:${last.thinking?.length ?? 0}:${streamingFlag}`;
 }
 
 export function hasNewTurnActivity(
@@ -1552,10 +1569,22 @@ interface TranscriptSnapshot {
   turns: TranscriptTurn[];
   owner: TranscriptReadOwner;
   concreteSessionId: string | null;
+  availability?: AcpTranscriptAvailability | null;
+  truncated?: boolean;
+  totalTurns?: number | null;
 }
 function sameTranscriptOwner(a: TranscriptReadOwner | null, b: TranscriptReadOwner): boolean {
-  return Boolean(a && a.authEpoch === b.authEpoch && a.selectionEpoch === b.selectionEpoch &&
-    a.agentKey === b.agentKey && a.sessionId === b.sessionId && a.resetEpoch === b.resetEpoch);
+  return Boolean(
+    a &&
+      a.authEpoch === b.authEpoch &&
+      a.selectionEpoch === b.selectionEpoch &&
+      a.agentKey === b.agentKey &&
+      a.sessionId === b.sessionId &&
+      a.resetEpoch === b.resetEpoch &&
+      (a.sessionProtocol ?? null) === (b.sessionProtocol ?? null) &&
+      (a.acpSessionId ?? null) === (b.acpSessionId ?? null) &&
+      (a.acpTranscriptEpoch ?? null) === (b.acpTranscriptEpoch ?? null),
+  );
 }
 
 export interface ChatPaneProps {
@@ -1596,10 +1625,17 @@ export interface ChatPaneProps {
   inFlightUnconfirmed?: boolean;
   queue?: QueuedOperatorPrompt[];
   queueEpoch?: string;
+  queueUnavailable?: boolean;
   queueObservationCurrent?: boolean;
   queueObservationStartedSeq?: number;
   queueDiagnosticScope?: string;
   transcriptRefreshState?: TranscriptRefreshState;
+  transcriptAvailability?: AcpTranscriptAvailability | null;
+  transcriptTruncated?: boolean;
+  transcriptTotalTurns?: number | null;
+  transcriptUnavailableReason?: string | null;
+  uncertainPermissionFences?: readonly AcpUncertainPermissionFence[];
+  uncertainPermissionFencesCount?: number;
   onResetSession?: (targetId: string, mode: ClearSessionMode) => Promise<unknown>;
   loading?: boolean;
   error?: string | null;
@@ -1644,6 +1680,8 @@ export interface ChatPaneProps {
   ) => Promise<void> | void;
   /** Phase 2C: Opt-in experimental ACP transport metadata & live controls. */
   sessionProtocol?: SessionProtocolKind | null;
+  acpSessionId?: string | null;
+  acpTranscriptEpoch?: string | null;
   acpConfig?: InteractiveSessionConfig | null;
   acpOperationSupport?: InteractiveOperationSupport | null;
   acpUsage?: InteractiveUsageSnapshot | null;
@@ -1713,10 +1751,17 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   inFlightUnconfirmed,
   queue,
   queueEpoch,
+  queueUnavailable,
   queueObservationCurrent,
   queueObservationStartedSeq,
   queueDiagnosticScope,
   transcriptRefreshState,
+  transcriptAvailability,
+  transcriptTruncated,
+  transcriptTotalTurns,
+  transcriptUnavailableReason,
+  uncertainPermissionFences,
+  uncertainPermissionFencesCount,
   onResetSession,
   loading = false,
   error = null,
@@ -1746,6 +1791,8 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   pendingPermissionPrompts,
   onRespondPermissionPrompt,
   sessionProtocol = null,
+  acpSessionId = null,
+  acpTranscriptEpoch,
   acpConfig = null,
   acpOperationSupport = null,
   acpUsage = null,
@@ -1757,19 +1804,58 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   apiClient,
 }) => {
   const readGuard = React.useRef(createTranscriptReadGuard()).current;
+  const acpTracker = React.useRef(createAcpIncarnationTracker()).current;
   const token = apiClient?.getToken();
   const principal = authority?.tier === "owner" ? authority.login : authority?.agent;
-  const identityRef = React.useRef({ apiClient, token, tier: authority?.tier, principal, agentName, sessionId });
+  const identityRef = React.useRef({
+    apiClient,
+    token,
+    tier: authority?.tier,
+    principal,
+    agentName,
+    sessionId,
+    sessionProtocol,
+    acpSessionId,
+    acpTranscriptEpoch,
+  });
   const getAuthEpochRef = React.useRef(getPromptAuthEpoch);
   getAuthEpochRef.current = getPromptAuthEpoch;
+  const initialIncarnation = observeSessionIncarnation(acpTracker, {
+    sessionId: sessionId || null,
+    sessionProtocol,
+    acpSessionId,
+    acpTranscriptEpoch,
+  });
   const ownerRef = React.useRef<TranscriptReadOwner>({
-    authEpoch: 0, selectionEpoch: 0, agentKey: agentName || "", sessionId: sessionId || null, resetEpoch: 0,
+    authEpoch: 0,
+    selectionEpoch: 0,
+    agentKey: agentName || "",
+    sessionId: sessionId || null,
+    resetEpoch: 0,
+    sessionProtocol: sessionProtocol ?? null,
+    acpSessionId: acpSessionId ?? null,
+    acpTranscriptEpoch: initialIncarnation.effectiveEpoch,
   });
   const resetPendingRef = React.useRef(false);
   const previousIdentity = identityRef.current;
   const authChanged = previousIdentity.apiClient !== apiClient || previousIdentity.token !== token ||
     previousIdentity.tier !== authority?.tier || previousIdentity.principal !== principal;
-  const selectionChanged = previousIdentity.agentName !== agentName || previousIdentity.sessionId !== sessionId;
+  if (authChanged) {
+    resetAcpIncarnationTracker(acpTracker);
+  }
+  const incarnationObs = observeSessionIncarnation(acpTracker, {
+    sessionId: sessionId || null,
+    sessionProtocol,
+    acpSessionId,
+    acpTranscriptEpoch,
+  });
+  const selectionChanged =
+    previousIdentity.agentName !== agentName ||
+    previousIdentity.sessionId !== sessionId ||
+    previousIdentity.sessionProtocol !== sessionProtocol ||
+    previousIdentity.acpSessionId !== acpSessionId ||
+    incarnationObs.changed ||
+    (ownerRef.current.acpTranscriptEpoch ?? null) !== (incarnationObs.effectiveEpoch ?? null);
   if (authChanged || selectionChanged) {
     resetPendingRef.current = false;
     readGuard.invalidate();
@@ -1779,8 +1865,21 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
       selectionEpoch: ownerRef.current.selectionEpoch + Number(selectionChanged),
       agentKey: agentName || "",
       sessionId: sessionId || null,
+      sessionProtocol: sessionProtocol ?? null,
+      acpSessionId: acpSessionId ?? null,
+      acpTranscriptEpoch: incarnationObs.effectiveEpoch,
     };
-    identityRef.current = { apiClient, token, tier: authority?.tier, principal, agentName, sessionId };
+    identityRef.current = {
+      apiClient,
+      token,
+      tier: authority?.tier,
+      principal,
+      agentName,
+      sessionId,
+      sessionProtocol,
+      acpSessionId,
+      acpTranscriptEpoch,
+    };
   }
   const owner = ownerRef.current;
   const [snapshot, setSnapshotState] = React.useState<TranscriptSnapshot | null>(null);
@@ -1795,7 +1894,11 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     metadataOwnerRef.current = next;
     setMetadataOwnerState(next);
   };
-  const [readState, setReadState] = React.useState<{ owner: TranscriptReadOwner; status: TranscriptRefreshState } | null>(null);
+  const [readState, setReadState] = React.useState<{
+    owner: TranscriptReadOwner;
+    status: TranscriptRefreshState;
+    unavailableReason?: string | null;
+  } | null>(null);
   const [confirmedPrompts, setConfirmedPrompts] = React.useState<{
     owner: TranscriptReadOwner; turns: TranscriptTurn[];
   } | null>(null);
@@ -1975,9 +2078,15 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
     ? liveAcpState.lastOutcome
     : null;
   const [internalIsBusy, setInternalIsBusy] = React.useState<boolean>(false);
+  const [internalIsWorking, setInternalIsWorking] = React.useState<boolean | undefined>(undefined);
   const [internalInFlightUnconfirmed, setInternalInFlightUnconfirmed] = React.useState(false);
   const [internalQueue, setInternalQueue] = React.useState<QueuedOperatorPrompt[]>([]);
   const [internalQueueEpoch, setInternalQueueEpoch] = React.useState<string>();
+  const [internalQueueUnavailable, setInternalQueueUnavailable] = React.useState<boolean>(false);
+  const [internalUncertainPermissionFences, setInternalUncertainPermissionFences] =
+    React.useState<AcpUncertainPermissionFence[]>([]);
+  const [internalUncertainPermissionFencesCount, setInternalUncertainPermissionFencesCount] =
+    React.useState<number>(0);
   const [internalQueueObservation, setInternalQueueObservation] =
     React.useState<AuthoritativeQueueObservation | null>(null);
   const inFlightSendNowRef = React.useRef<Set<string>>(new Set());
@@ -2156,12 +2265,54 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
   const metadataMatches = sameTranscriptOwner(metadataOwner, owner);
   const effectiveIsBusy = isBusy ?? (metadataMatches ? internalIsBusy : false);
   const effectiveInFlightUnconfirmed = inFlightUnconfirmed ?? (metadataMatches && internalInFlightUnconfirmed);
-  const isActivelyWorking = isWorking ?? (effectiveIsBusy && !effectiveInFlightUnconfirmed);
+  const effectiveIsWorkingProp = isWorking ?? (metadataMatches ? internalIsWorking : undefined);
+  const isActivelyWorking = effectiveIsWorkingProp ?? (effectiveIsBusy && !effectiveInFlightUnconfirmed);
   const activityLabel = isActivelyWorking ? "Busy · Working"
     : effectiveIsBusy ? "Busy · Waiting for confirmation" : "Idle";
   const observedQueue = queue ?? (metadataMatches ? internalQueue : []);
   const queueEpochEvidence = queueEpoch ?? (metadataMatches ? internalQueueEpoch : undefined);
-  const isQueueObserved = queueObservationCurrent ?? (queue !== undefined || effectiveRefreshState === "ready");
+  const effectiveQueueUnavailable =
+    queueUnavailable ?? (metadataMatches ? internalQueueUnavailable : false);
+  const effectiveUncertainPermissionFences =
+    uncertainPermissionFences ?? (metadataMatches ? internalUncertainPermissionFences : []);
+  const effectiveUncertainPermissionFencesCount = Math.max(
+    uncertainPermissionFencesCount ??
+      (metadataMatches ? internalUncertainPermissionFencesCount : 0),
+    effectiveUncertainPermissionFences.length,
+  );
+  const effectiveTranscriptAvailability: AcpTranscriptAvailability | null =
+    transcriptAvailability !== undefined
+      ? transcriptAvailability
+      : snapshotMatches
+        ? (snapshot?.availability ?? null)
+        : null;
+  const effectiveTranscriptTruncated =
+    transcriptTruncated !== undefined
+      ? Boolean(transcriptTruncated)
+      : snapshotMatches
+        ? Boolean(snapshot?.truncated)
+        : false;
+  const effectiveTranscriptTotalTurns =
+    transcriptTotalTurns !== undefined
+      ? transcriptTotalTurns
+      : snapshotMatches
+        ? (snapshot?.totalTurns ?? null)
+        : null;
+  const effectiveUnavailableReason =
+    transcriptUnavailableReason !== undefined
+      ? transcriptUnavailableReason
+      : readStateMatches
+        ? (readState?.unavailableReason ?? null)
+        : null;
+  const isPartialHistory = effectiveTranscriptAvailability === "partial";
+  const observedTurnCountForTruncation = turns !== undefined ? turns.length : observedTurns.length;
+  const isWindowTruncated =
+    effectiveTranscriptTotalTurns !== null &&
+    effectiveTranscriptTotalTurns > observedTurnCountForTruncation;
+  const isHistoryTruncated = effectiveTranscriptTruncated || isWindowTruncated;
+  const isQueueObserved =
+    !effectiveQueueUnavailable &&
+    (queueObservationCurrent ?? (queue !== undefined || effectiveRefreshState === "ready"));
   const targetUnconfirmedGuards = targetSessionOrAgent ? getUnconfirmedGuards(targetSessionOrAgent, apiClient) : undefined;
   const activeUnconfirmedIds = new Set<string>();
   const guardsToRetire: Array<[string, boolean, number | undefined]> = [];
@@ -2651,11 +2802,13 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         await onInterruptSession();
       } else if (apiClient) {
         await apiClient.interruptSession(submittedTarget);
-        if (currentTargetRef.current === submittedTarget) {
+        if (!isAcpSession && currentTargetRef.current === submittedTarget) {
           setInternalIsBusy(false);
         }
         if (onRefresh) {
           onRefresh();
+        } else if (isAcpSession) {
+          void fetchTranscriptRef.current();
         }
       } else {
         throw new Error("No session route is configured for interrupt.");
@@ -3217,58 +3370,169 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         (sessionId && response.resolved_session_id && response.resolved_session_id !== sessionId)) {
         throw new Error("Transcript response could not be read");
       }
+      const acpEval = evaluateAcpTranscriptResponse(
+        acpTracker,
+        {
+          sessionId: sessionId || null,
+          sessionProtocol,
+          acpSessionId,
+          acpTranscriptEpoch,
+        },
+        response,
+      );
+      if (!acpEval.accepted) return;
       const resolvedId = typeof response.resolved_session_id === "string" && response.resolved_session_id.trim()
         ? response.resolved_session_id : null;
       setConfirmedPrompts(null);
-      setSnapshot({ owner: readOwner, concreteSessionId: sessionId || resolvedId, turns: response.turns });
-      setReadState({ owner: readOwner, status: "ready" });
+      setSnapshot({
+        owner: readOwner,
+        concreteSessionId: sessionId || resolvedId,
+        turns: response.turns,
+        availability: acpEval.availability,
+        truncated: acpEval.truncated,
+        totalTurns: acpEval.totalTurns,
+      });
+      setReadState({ owner: readOwner, status: "ready", unavailableReason: null });
+      const prevMetaMatches = sameTranscriptOwner(metadataOwnerRef.current, readOwner);
       setMetadataOwner(readOwner);
-      setInternalIsBusy(Boolean(response.is_busy));
-      setInternalInFlightUnconfirmed(Boolean(response.in_flight_unconfirmed));
-      if (Array.isArray(response.queue)) {
-        const completedSeq = ++queueTimelineSeq;
-        setInternalQueue(response.queue);
-        setInternalQueueObservation({ owner: readOwner, target: targetId, startedSeq: requestStartedSeq, completedSeq });
-        reconcileApiUnconfirmedGuards(targetId, response.queue, apiClient, requestStartedSeq, completedSeq);
-      } else {
-        setInternalQueue([]);
+      if (response.queue_unavailable === true) {
+        setInternalQueueUnavailable(true);
         setInternalQueueObservation(null);
+        if (!prevMetaMatches) {
+          setInternalQueue([]);
+          setInternalQueueEpoch(undefined);
+          setInternalIsBusy(false);
+          setInternalIsWorking(undefined);
+          setInternalInFlightUnconfirmed(false);
+          setInternalUncertainPermissionFences([]);
+          setInternalUncertainPermissionFencesCount(0);
+        }
+      } else {
+        setInternalQueueUnavailable(false);
+        if (typeof response.is_busy === "boolean") {
+          setInternalIsBusy(response.is_busy);
+        } else if (!prevMetaMatches) {
+          setInternalIsBusy(false);
+        }
+        if (typeof response.is_working === "boolean") {
+          setInternalIsWorking(response.is_working);
+        } else if (response.turns.some((turn) => turn.streaming === true)) {
+          setInternalIsWorking(true);
+        } else {
+          setInternalIsWorking(undefined);
+        }
+        if (typeof response.in_flight_unconfirmed === "boolean") {
+          setInternalInFlightUnconfirmed(response.in_flight_unconfirmed);
+        } else if (!prevMetaMatches) {
+          setInternalInFlightUnconfirmed(false);
+        }
+        const fences = parseUncertainPermissionFences(response.uncertain_permission_fences);
+        const fenceCount = extractUncertainPermissionFencesCount(
+          response.uncertain_permission_fences_count,
+          fences,
+        );
+        if (
+          response.uncertain_permission_fences !== undefined ||
+          response.uncertain_permission_fences_count !== undefined
+        ) {
+          setInternalUncertainPermissionFences(fences);
+          setInternalUncertainPermissionFencesCount(fenceCount);
+        } else if (!prevMetaMatches) {
+          setInternalUncertainPermissionFences([]);
+          setInternalUncertainPermissionFencesCount(0);
+        }
+        if (Array.isArray(response.queue)) {
+          const completedSeq = ++queueTimelineSeq;
+          setInternalQueue(response.queue);
+          setInternalQueueObservation({ owner: readOwner, target: targetId, startedSeq: requestStartedSeq, completedSeq });
+          reconcileApiUnconfirmedGuards(targetId, response.queue, apiClient, requestStartedSeq, completedSeq);
+        } else {
+          setInternalQueue([]);
+          setInternalQueueObservation(null);
+        }
+        setInternalQueueEpoch(response.queue_epoch);
       }
-      setInternalQueueEpoch(response.queue_epoch);
       setInternalContextUsage(response.context_usage ?? null);
       setInternalQuotaUsage(response.quota_usage ?? null);
     } catch (err) {
       if (!accepts()) return;
+      if (err instanceof HubApiError && err.details?.code === "transcript_unavailable") {
+        const errEval = evaluateAcpTranscriptError(
+          acpTracker,
+          {
+            sessionId: sessionId || null,
+            sessionProtocol,
+            acpSessionId,
+            acpTranscriptEpoch,
+          },
+          err.details,
+        );
+        if (!errEval.accepted) return;
+      }
       const denied = err instanceof HubApiError && (err.status === 401 || err.status === 403);
       if (denied) setMetadataOwner(null);
       if (err instanceof HubApiError && err.details?.code === "transcript_unavailable") {
-        const queue = err.details.queue;
-        if (Array.isArray(queue)) {
-          const completedSeq = ++queueTimelineSeq;
+        const prevMetaMatches = sameTranscriptOwner(metadataOwnerRef.current, readOwner);
+        if (err.details.queue_unavailable === true) {
           setMetadataOwner(readOwner);
-          setInternalQueue(queue);
-          setInternalQueueObservation({ owner: readOwner, target: targetId, startedSeq: requestStartedSeq, completedSeq });
-          reconcileApiUnconfirmedGuards(targetId, queue, apiClient, requestStartedSeq, completedSeq);
-          setInternalQueueEpoch(typeof err.details.queue_epoch === "string" ? err.details.queue_epoch : undefined);
-          setInternalIsBusy(Boolean(err.details.is_busy));
-          setInternalInFlightUnconfirmed(Boolean(err.details.in_flight_unconfirmed));
+          setInternalQueueUnavailable(true);
+          setInternalQueueObservation(null);
+          if (!prevMetaMatches) {
+            setInternalQueue([]);
+            setInternalQueueEpoch(undefined);
+            setInternalIsBusy(false);
+            setInternalIsWorking(undefined);
+            setInternalInFlightUnconfirmed(false);
+            setInternalUncertainPermissionFences([]);
+            setInternalUncertainPermissionFencesCount(0);
+          }
+        } else {
+          const queue = err.details.queue;
+          if (Array.isArray(queue)) {
+            const completedSeq = ++queueTimelineSeq;
+            setMetadataOwner(readOwner);
+            setInternalQueueUnavailable(false);
+            setInternalQueue(queue);
+            setInternalQueueObservation({ owner: readOwner, target: targetId, startedSeq: requestStartedSeq, completedSeq });
+            reconcileApiUnconfirmedGuards(targetId, queue, apiClient, requestStartedSeq, completedSeq);
+            setInternalQueueEpoch(typeof err.details.queue_epoch === "string" ? err.details.queue_epoch : undefined);
+            if (typeof err.details.is_busy === "boolean") setInternalIsBusy(err.details.is_busy);
+            if (typeof err.details.is_working === "boolean") setInternalIsWorking(err.details.is_working);
+            if (typeof err.details.in_flight_unconfirmed === "boolean") {
+              setInternalInFlightUnconfirmed(err.details.in_flight_unconfirmed);
+            }
+            const fences = parseUncertainPermissionFences(err.details.uncertain_permission_fences);
+            const fenceCount = extractUncertainPermissionFencesCount(
+              err.details.uncertain_permission_fences_count,
+              fences,
+            );
+            if (
+              err.details.uncertain_permission_fences !== undefined ||
+              err.details.uncertain_permission_fences_count !== undefined
+            ) {
+              setInternalUncertainPermissionFences(fences);
+              setInternalUncertainPermissionFencesCount(fenceCount);
+            }
+          }
         }
       }
-      const canRetain = isTransientTranscriptReadError(err) &&
+      const nonRetainable = isNonRetainableTranscriptUnavailableError(err, isAcpSession);
+      const canRetain = !nonRetainable && isTransientTranscriptReadError(err) &&
         sameTranscriptOwner(snapshotRef.current?.owner ?? null, readOwner) && Boolean(snapshotRef.current?.concreteSessionId);
       if (!canRetain) {
         setSnapshot(null);
-        if (!isTransientTranscriptReadError(err)) setConfirmedPrompts(null);
+        if (!isTransientTranscriptReadError(err) || nonRetainable) setConfirmedPrompts(null);
       }
       setReadState({
         owner: readOwner,
         status: denied ? "denied" : canRetain ? "stale" : "unavailable",
+        unavailableReason: extractTranscriptUnavailableReason(err),
       });
       setInternalError(err instanceof Error ? err.message : "Failed to load transcript");
     } finally {
       if (accepts()) setInternalLoading(false);
     }
-  }, [apiClient, turns, sessionId, agentName, owner.authEpoch, owner.selectionEpoch, owner.resetEpoch, token, readGuard]);
+  }, [apiClient, turns, sessionId, agentName, sessionProtocol, acpSessionId, acpTranscriptEpoch, isAcpSession, owner.authEpoch, owner.selectionEpoch, owner.resetEpoch, token, readGuard, acpTracker]);
 
   // Snapshot changes must not schedule another read; selection/auth changes do.
   const fetchTranscriptRef = React.useRef(fetchTranscript);
@@ -5066,15 +5330,103 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
         )}
 
         {effectiveRefreshState === "stale" && (
-          <div role="status">History refresh unavailable; showing last loaded history</div>
+          <div role="status" data-testid="chat-history-stale">
+            History refresh unavailable; showing last loaded history
+          </div>
         )}
-        {effectiveRefreshState === "unavailable" && <div role="status">History unavailable</div>}
+        {effectiveRefreshState === "unavailable" && (
+          <div
+            role="status"
+            className="fd-card"
+            data-testid="chat-history-unavailable"
+            data-unavailable-reason={effectiveUnavailableReason ?? undefined}
+            style={{
+              padding: "12px 14px",
+              borderColor: "rgba(245, 158, 11, 0.45)",
+              backgroundColor: "rgba(245, 158, 11, 0.1)",
+              color: "var(--text-primary)",
+              fontSize: "12px",
+            }}
+          >
+            {formatTranscriptUnavailableReason(effectiveUnavailableReason)}
+          </div>
+        )}
         {effectiveRefreshState === "denied" && <div role="status">History access denied</div>}
         {effectiveRefreshState === "loading" && effectiveTurns.length === 0 && (
           <div role="status">Loading history…</div>
         )}
 
-        {filteredTurns.length === 0 && !pendingPrompt && effectiveRefreshState === "ready" ? (
+        {effectiveRefreshState === "ready" && isPartialHistory && effectiveTurns.length > 0 && (
+          <div
+            role="status"
+            className="fd-card"
+            data-testid="chat-partial-history-banner"
+            style={{
+              padding: "8px 12px",
+              borderColor: "rgba(56, 189, 248, 0.4)",
+              backgroundColor: "rgba(56, 189, 248, 0.08)",
+              color: "var(--text-secondary)",
+              fontSize: "12px",
+            }}
+          >
+            Partial history — earlier turns from before this live session reattached are not included.
+          </div>
+        )}
+
+        {effectiveRefreshState === "ready" && isHistoryTruncated && (
+          <div
+            role="status"
+            className="fd-card"
+            data-testid="chat-truncated-history-banner"
+            style={{
+              padding: "8px 12px",
+              borderColor: "rgba(245, 158, 11, 0.4)",
+              backgroundColor: "rgba(245, 158, 11, 0.08)",
+              color: "var(--text-secondary)",
+              fontSize: "12px",
+            }}
+          >
+            {effectiveTranscriptTruncated
+              ? "Truncated history — older turns were evicted from the live session buffer; showing the most recent turns."
+              : `Truncated history — showing the most recent ${observedTurnCountForTruncation} of ${effectiveTranscriptTotalTurns} turns.`}
+          </div>
+        )}
+
+        {effectiveRefreshState === "ready" &&
+        isPartialHistory &&
+        effectiveTurns.length === 0 &&
+        !pendingPrompt ? (
+          <div
+            role="status"
+            className="fd-card"
+            data-testid="chat-partial-history-empty"
+            style={{
+              textAlign: "center",
+              padding: "28px 20px",
+              color: "var(--text-secondary)",
+              borderColor: "rgba(56, 189, 248, 0.4)",
+              backgroundColor: "rgba(56, 189, 248, 0.08)",
+              margin: "auto 0",
+            }}
+          >
+            <div
+              style={{
+                fontWeight: 600,
+                fontSize: "14px",
+                color: "var(--text-primary)",
+                marginBottom: "6px",
+              }}
+            >
+              Partial session history (no turns observed since reattach)
+            </div>
+            <div style={{ fontSize: "12px", maxWidth: "480px", margin: "0 auto" }}>
+              Earlier turns from before this live session resumed are not replayed here. New messages will appear as they arrive.
+            </div>
+          </div>
+        ) : filteredTurns.length === 0 &&
+          !pendingPrompt &&
+          effectiveRefreshState === "ready" &&
+          (!isHistoryTruncated || effectiveTurns.length > 0) ? (
           <div
             className="fd-card"
             data-testid="chat-empty-state"
@@ -5126,7 +5478,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                 if (item.kind === "work-run") {
                   return (
                     <EncapsulatedWorkBlock
-                      key={`work-run-${item.groups[0].turn.index}-${item.groups[item.groups.length - 1].turn.index}`}
+                      key={`work-run-${getTranscriptTurnKey(item.groups[0].turn)}-${getTranscriptTurnKey(item.groups[item.groups.length - 1].turn)}`}
                       groups={item.groups}
                       agentDisplayName={agentDisplayName ?? agentName ?? undefined}
                       isLastActive={isActivelyWorking && isLastItem}
@@ -5137,7 +5489,7 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
                 const group = item.group;
                 return (
                   <TurnCard
-                    key={`${group.turn.index}-${group.turn.created_at ?? ""}`}
+                    key={getTranscriptTurnKey(group.turn)}
                     turn={group.turn}
                     attachedToolOutputs={group.attachedToolOutputs}
                     agentDisplayName={agentDisplayName ?? agentName ?? undefined}
@@ -5276,6 +5628,58 @@ export const ChatPane: React.FC<ChatPaneProps> = ({
 
         {effectiveInFlightUnconfirmed && (
           <div role="status" className="fd-composer-unconfirmed-warning">Previous send could not be confirmed. Check the session before sending queued messages.{effectiveQueue.some((item) => !item.delivery_state || item.delivery_state === "pending") && (onSendQueuedNow || apiClient) && " Send Now sends that item immediately and may overlap the previous turn."}</div>
+        )}
+
+        {effectiveUncertainPermissionFencesCount > 0 && (
+          <div
+            role="status"
+            data-testid="acp-uncertain-permission-fence-banner"
+            data-fence-count={effectiveUncertainPermissionFencesCount}
+            className="fd-card"
+            style={{
+              padding: "8px 10px",
+              display: "flex",
+              flexDirection: "column",
+              gap: "4px",
+              backgroundColor: "rgba(245, 158, 11, 0.12)",
+              borderColor: "rgba(245, 158, 11, 0.45)",
+              color: "var(--text-primary)",
+              fontSize: "11.5px",
+            }}
+          >
+            <div style={{ fontWeight: 600 }}>
+              Uncertain permission outcome fence ({effectiveUncertainPermissionFencesCount} active) — automatic queue dispatch is paused until verified or the session restarts.
+            </div>
+            {effectiveUncertainPermissionFences.map((fence) => (
+              <div
+                key={`${fence.key.permission_id}:${fence.key.attempt_id}:${fence.latched_at_ms}`}
+                data-testid={`acp-uncertain-fence-${fence.key.permission_id}`}
+                className="fd-mono"
+                style={{ fontSize: "11px", color: "var(--text-secondary)" }}
+              >
+                {fence.key.permission_id}
+                {fence.decision ? ` (${fence.decision})` : ""}
+                {fence.detail ? ` — ${fence.detail}` : ""}
+              </div>
+            ))}
+          </div>
+        )}
+
+        {effectiveQueueUnavailable && (
+          <div
+            role="status"
+            data-testid="queue-unavailable-banner"
+            className="fd-card"
+            style={{
+              padding: "8px 10px",
+              backgroundColor: "rgba(245, 158, 11, 0.1)",
+              borderColor: "rgba(245, 158, 11, 0.4)",
+              color: "var(--text-primary)",
+              fontSize: "11.5px",
+            }}
+          >
+            Prompt queue status unavailable — the Hub cannot verify pending or unconfirmed queued prompts right now.
+          </div>
         )}
 
         {effectiveQueue.length > 0 && (

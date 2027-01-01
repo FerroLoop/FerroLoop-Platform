@@ -9,7 +9,31 @@ import "./styles/tokens.css";
 import { HubApiClient, HubApiError, normalizeHubSettings } from "./api/client";
 import { HubWsClient } from "./api/ws";
 import { clearParkedPromptDrafts } from "./lib/parkedPromptDrafts";
-import { createTranscriptReadGuard, isObservedTranscriptTurns, isTransientTranscriptReadError, type TranscriptReadOwner, type TranscriptReadTicket } from "./lib/transcriptReadGuard";
+import {
+  createTranscriptReadGuard,
+  extractTranscriptUnavailableReason,
+  isNonRetainableTranscriptUnavailableError,
+  isObservedTranscriptTurns,
+  isTransientTranscriptReadError,
+  type TranscriptReadOwner,
+  type TranscriptReadTicket,
+} from "./lib/transcriptReadGuard";
+import {
+  createAcpIncarnationTracker,
+  evaluateAcpTranscriptError,
+  evaluateAcpTranscriptResponse,
+  extractUncertainPermissionFencesCount,
+  getUnseenAcpAssistantTurns,
+  hasAcpEntryKeys,
+  markAcpTurnsSeen,
+  observeSessionIncarnation,
+  parseUncertainPermissionFences,
+  resetAcpIncarnationTracker,
+  sameAcpSeenIdentity,
+  type AcpIncarnationTracker,
+  type AcpSeenCursor,
+  type AcpSeenIdentity,
+} from "./lib/acpTranscriptState";
 import { ArtifactPreviewPane } from "./components/ArtifactPreviewPane";
 import { ChatPane, allocateQueueTimelineSeq, canonicalAdapter, coalesceTurnsWithToolOutputs, isAntigravityAdapter } from "./components/ChatPane";
 import { ContextHeader, RightPanelHeader } from "./components/ContextHeader";
@@ -86,6 +110,8 @@ import {
 import {
   normalizeHydrationStatus,
   normalizeHydrationWarnings,
+  type AcpTranscriptAvailability,
+  type AcpUncertainPermissionFence,
   type AgentLivenessItem,
   type AgentsResponse,
   type LivenessResponse,
@@ -131,7 +157,10 @@ import {
 
 const sameTranscriptOwner = (a: TranscriptReadOwner, b: TranscriptReadOwner) =>
   a.authEpoch === b.authEpoch && a.selectionEpoch === b.selectionEpoch &&
-  a.agentKey === b.agentKey && a.sessionId === b.sessionId && a.resetEpoch === b.resetEpoch;
+  a.agentKey === b.agentKey && a.sessionId === b.sessionId && a.resetEpoch === b.resetEpoch &&
+  (a.sessionProtocol ?? null) === (b.sessionProtocol ?? null) &&
+  (a.acpSessionId ?? null) === (b.acpSessionId ?? null) &&
+  (a.acpTranscriptEpoch ?? null) === (b.acpTranscriptEpoch ?? null);
 const sameTranscriptTarget = (a: TranscriptReadOwner, b: TranscriptReadOwner) =>
   a.authEpoch === b.authEpoch && a.agentKey === b.agentKey && a.sessionId === b.sessionId;
 // Discovery can promote an unresolved persona to the exact target confirmed by its mutation.
@@ -142,6 +171,7 @@ const ownsQueueRefreshSelection = (submitted: TranscriptReadOwner, current: Tran
     current.resetEpoch === submitted.resetEpoch && current.selectionEpoch === submitted.selectionEpoch + 1);
 type TranscriptRefreshState = "loading" | "ready" | "stale" | "unavailable" | "denied";
 const CODEX_ADAPTER = "codex";
+const BACKGROUND_ACP_ACTIVE_POLL_MS = 4_000;
 
 export interface AppProps {
   apiClient?: HubApiClient;
@@ -330,6 +360,7 @@ export const OPTIMISTIC_PROMPT_BUSY_MAX_MS = 1_800_000;
 
 function transcriptShowsWork({ is_working, is_busy, turns }: SessionTranscriptResponse): boolean {
   if (typeof is_working === "boolean") return is_working;
+  if (turns.some((turn) => turn.streaming === true)) return true;
   return is_busy !== false && hasTrailingIncompleteWork(turns);
 }
 
@@ -358,10 +389,14 @@ export function activeSessionStillCurrent(
 
 export interface ActiveSessionAcpProps {
   sessionProtocol: SessionProtocolKind | null;
+  acpSessionId: string | null;
+  acpTranscriptEpoch: string | null | undefined;
   acpConfig: InteractiveSessionConfig | null;
   acpOperationSupport: InteractiveOperationSupport | null;
   acpUsage: InteractiveUsageSnapshot | null;
   acpPendingPermissions: InteractivePendingPermission[] | undefined;
+  acpUncertainPermissionFences: AcpUncertainPermissionFence[];
+  acpUncertainPermissionFencesCount: number;
 }
 
 /**
@@ -383,6 +418,13 @@ export function resolveActiveSessionAcpProps(
 
   const matchedRoute = routeMatchesActiveSession ? activeRoute : null;
   const matchedHosted = hostedMatchesActiveSession ? activeHostedSession : null;
+  const rawFences =
+    activeSession?.acp_uncertain_permission_fences ??
+    matchedRoute?.acp_uncertain_permission_fences;
+  const fences = parseUncertainPermissionFences(rawFences);
+  const rawFenceCount =
+    activeSession?.uncertain_permission_fences_count ??
+    matchedRoute?.uncertain_permission_fences_count;
 
   return {
     sessionProtocol:
@@ -390,6 +432,14 @@ export function resolveActiveSessionAcpProps(
       matchedRoute?.session_protocol ??
       matchedHosted?.session_protocol ??
       null,
+    acpSessionId:
+      activeSession?.acp_session_id ??
+      matchedRoute?.acp_session_id ??
+      null,
+    acpTranscriptEpoch:
+      activeSession?.acp_transcript_epoch !== undefined
+        ? activeSession.acp_transcript_epoch
+        : matchedRoute?.acp_transcript_epoch,
     acpConfig: activeSession?.acp_config ?? matchedRoute?.acp_config ?? null,
     acpOperationSupport:
       activeSession?.acp_operation_support ??
@@ -399,6 +449,11 @@ export function resolveActiveSessionAcpProps(
     acpPendingPermissions:
       activeSession?.acp_pending_permissions ??
       matchedRoute?.acp_pending_permissions,
+    acpUncertainPermissionFences: fences,
+    acpUncertainPermissionFencesCount: extractUncertainPermissionFencesCount(
+      rawFenceCount,
+      fences,
+    ),
   };
 }
 
@@ -667,13 +722,15 @@ export function countUnseenAssistantTurns(
 export function computeUnreadByAgent(
   transcriptsByAgent: Record<string, TranscriptTurn[]>,
   lastSeenAssistantTurnIndex: Record<string, number>,
+  acpSeenCursors?: Record<string, AcpSeenCursor>,
 ): Record<string, number> {
   const counts: Record<string, number> = {};
   for (const [agentKey, turns] of Object.entries(transcriptsByAgent)) {
-    const count = countUnseenAssistantTurns(
-      turns,
-      lastSeenAssistantTurnIndex[agentKey],
-    );
+    const acpCursor = acpSeenCursors?.[agentKey];
+    const count =
+      acpCursor !== undefined || hasAcpEntryKeys(turns)
+        ? getUnseenAcpAssistantTurns(turns, acpCursor, isUserDirectedAssistantTurn).length
+        : countUnseenAssistantTurns(turns, lastSeenAssistantTurnIndex[agentKey]);
     if (count > 0) {
       counts[agentKey] = count;
     }
@@ -685,14 +742,21 @@ export function computeUnreadSeverityByAgent(
   transcriptsByAgent: Record<string, TranscriptTurn[]>,
   lastSeenAssistantTurnIndex: Record<string, number>,
   wireMessages?: WireInboxItem[],
+  acpSeenCursors?: Record<string, AcpSeenCursor>,
 ): Record<string, UnreadSeverity> {
   const severities: Record<string, UnreadSeverity> = {};
   for (const [agentKey, turns] of Object.entries(transcriptsByAgent)) {
-    const lastSeen = lastSeenAssistantTurnIndex[agentKey];
-    if (lastSeen === undefined) continue;
-    const unseen = turns.filter(
-      (turn) => isUserDirectedAssistantTurn(turn) && turn.index > lastSeen,
-    );
+    const acpCursor = acpSeenCursors?.[agentKey];
+    let unseen: TranscriptTurn[];
+    if (acpCursor !== undefined || hasAcpEntryKeys(turns)) {
+      unseen = getUnseenAcpAssistantTurns(turns, acpCursor, isUserDirectedAssistantTurn);
+    } else {
+      const lastSeen = lastSeenAssistantTurnIndex[agentKey];
+      if (lastSeen === undefined) continue;
+      unseen = turns.filter(
+        (turn) => isUserDirectedAssistantTurn(turn) && turn.index > lastSeen,
+      );
+    }
     if (unseen.length > 0) {
       let sev: UnreadSeverity = "normal";
       for (const turn of unseen) {
@@ -1282,8 +1346,20 @@ export const App: React.FC<AppProps> = ({
   const selectedSessionIdRef = useRef<string | null>(selectedSessionId);
   selectedSessionIdRef.current = selectedSessionId;
   const transcriptGuard = useRef(createTranscriptReadGuard()).current;
-  const ownerRef = useRef<TranscriptReadOwner>({ authEpoch: 0, selectionEpoch: 0,
-    agentKey: selectedAgentName.trim().toLowerCase(), sessionId: null, resetEpoch: 0 });
+  const selectedAcpTrackerRef = useRef<AcpIncarnationTracker>(createAcpIncarnationTracker());
+  const backgroundAcpTrackersRef = useRef<Record<string, AcpIncarnationTracker>>({});
+  const backgroundAcpActivityRef = useRef<Record<string, { isBusy?: boolean; isWorking?: boolean }>>({});
+  const backgroundTranscriptIdentitiesRef = useRef<Record<string, AcpSeenIdentity>>({});
+  const ownerRef = useRef<TranscriptReadOwner>({
+    authEpoch: 0,
+    selectionEpoch: 0,
+    agentKey: selectedAgentName.trim().toLowerCase(),
+    sessionId: null,
+    resetEpoch: 0,
+    sessionProtocol: null,
+    acpSessionId: null,
+    acpTranscriptEpoch: null,
+  });
   // A successful persona read can identify the session before roster discovery.
   const resolvedPersonaTranscriptRef = useRef<{ owner: TranscriptReadOwner; sessionId: string } | null>(null);
   const mountedRef = useRef(true);
@@ -1292,7 +1368,14 @@ export const App: React.FC<AppProps> = ({
   const isTranscriptResetPending = useCallback((owner: TranscriptReadOwner) =>
     Array.from(pendingTranscriptResetsRef.current).some((reset) => sameTranscriptTarget(reset, owner)), []);
   const [transcriptSnapshot, setTranscriptSnapshot] = useState<{
-    owner: TranscriptReadOwner; turns: TranscriptTurn[]; status: TranscriptRefreshState; isWorking?: boolean;
+    owner: TranscriptReadOwner;
+    turns: TranscriptTurn[];
+    status: TranscriptRefreshState;
+    isWorking?: boolean;
+    availability?: AcpTranscriptAvailability | null;
+    truncated?: boolean;
+    totalTurns?: number | null;
+    unavailableReason?: string | null;
   } | null>(null);
   const snapshotRef = useRef(transcriptSnapshot);
   snapshotRef.current = transcriptSnapshot;
@@ -1311,25 +1394,86 @@ export const App: React.FC<AppProps> = ({
       status: previous && sameTranscriptOwner(previous.owner, owner) ? previous.status : "loading",
     }));
   }, []);
-  const advanceTranscriptSelection = useCallback((agentKey: string, sessionId: string | null) => {
+  const advanceTranscriptSelection = useCallback((
+    agentKey: string,
+    sessionId: string | null,
+    incarnation?: {
+      sessionProtocol?: SessionProtocolKind | null;
+      acpSessionId?: string | null;
+      acpTranscriptEpoch?: string | null;
+    },
+  ) => {
     const previousOwner = ownerRef.current;
-    const nextOwner = { ...previousOwner, agentKey: agentKey.trim().toLowerCase(), sessionId,
-      selectionEpoch: previousOwner.selectionEpoch + 1 };
+    const normalizedKey = agentKey.trim().toLowerCase();
+    const sameAgentAndSession =
+      previousOwner.agentKey === normalizedKey && previousOwner.sessionId === sessionId;
+    const nextProtocol =
+      incarnation !== undefined
+        ? (incarnation.sessionProtocol ?? null)
+        : sameAgentAndSession
+          ? (previousOwner.sessionProtocol ?? null)
+          : null;
+    const nextAcpSessionId =
+      incarnation !== undefined
+        ? (incarnation.acpSessionId ?? null)
+        : sameAgentAndSession
+          ? (previousOwner.acpSessionId ?? null)
+          : null;
+    const nextAcpEpoch =
+      incarnation !== undefined
+        ? (incarnation.acpTranscriptEpoch ?? null)
+        : sameAgentAndSession
+          ? (previousOwner.acpTranscriptEpoch ?? null)
+          : null;
+    const nextOwner: TranscriptReadOwner = {
+      ...previousOwner,
+      agentKey: normalizedKey,
+      sessionId,
+      sessionProtocol: nextProtocol,
+      acpSessionId: nextAcpSessionId,
+      acpTranscriptEpoch: nextAcpEpoch,
+      selectionEpoch: previousOwner.selectionEpoch + 1,
+    };
+    const sameIncarnation =
+      previousOwner.agentKey === nextOwner.agentKey &&
+      previousOwner.sessionId === sessionId &&
+      (previousOwner.sessionProtocol ?? null) === nextProtocol &&
+      (previousOwner.acpSessionId ?? null) === nextAcpSessionId &&
+      (previousOwner.acpTranscriptEpoch ?? null) === nextAcpEpoch;
+    if (!sameIncarnation && previousOwner.agentKey === normalizedKey) {
+      // Never leak optimistic prompts across a Resume/restart or replacement.
+      optimisticPromptRef.current = optimisticPromptRef.current.filter(
+        (item) => (item.agentKey ?? "").trim().toLowerCase() !== normalizedKey,
+      );
+    }
     ownerRef.current = nextOwner;
     transcriptGuard.invalidate();
     setSessionMetadataOwner((previous) => previous && sameTranscriptOwner(previous, previousOwner) &&
-      previousOwner.agentKey === nextOwner.agentKey && previousOwner.sessionId === sessionId
+      sameIncarnation
       ? nextOwner : null);
     // A triage click can advance the same target twice before the next render.
+    // Never carry forward prior turns across a Resume/restart or replacement.
     setTranscriptSnapshot((previous) => sessionId && previous && sameTranscriptOwner(previous.owner, previousOwner) &&
-      previousOwner.agentKey === nextOwner.agentKey && previousOwner.sessionId === sessionId
+      sameIncarnation
       ? { ...previous, owner: nextOwner } : previous);
   }, [transcriptGuard]);
   const selectTranscriptAgent = useCallback((nameKey: string) => {
     const key = nameKey.trim().toLowerCase();
-    const concrete = sessions.find((session) => (session.persona ?? "").toLowerCase() === key)?.id ??
-      routes.find((route) => (route.persona ?? "").toLowerCase() === key)?.id ?? null;
-    advanceTranscriptSelection(key, concrete);
+    const matched =
+      sessions.find((session) => (session.persona ?? "").toLowerCase() === key) ??
+      routes.find((route) => (route.persona ?? "").toLowerCase() === key) ??
+      null;
+    const incarnationObs = observeSessionIncarnation(selectedAcpTrackerRef.current, {
+      sessionId: matched?.id ?? null,
+      sessionProtocol: matched?.session_protocol ?? null,
+      acpSessionId: matched?.acp_session_id ?? null,
+      acpTranscriptEpoch: matched?.acp_transcript_epoch,
+    });
+    advanceTranscriptSelection(key, matched?.id ?? null, {
+      sessionProtocol: matched?.session_protocol ?? null,
+      acpSessionId: matched?.acp_session_id ?? null,
+      acpTranscriptEpoch: incarnationObs.effectiveEpoch,
+    });
   }, [sessions, routes, advanceTranscriptSelection]);
   useEffect(() => { mountedRef.current = true; return () => {
     mountedRef.current = false; transcriptGuard.invalidate();
@@ -1346,6 +1490,11 @@ export const App: React.FC<AppProps> = ({
     return !observedSessionId || !queueSessionId || observedSessionId === queueSessionId;
   }, []);
   const [sessionQueueEpoch, setSessionQueueEpoch] = useState<string>();
+  const [rawSessionQueueUnavailable, setSessionQueueUnavailable] = useState<boolean>(false);
+  const [rawUncertainPermissionFences, setUncertainPermissionFences] =
+    useState<AcpUncertainPermissionFence[]>([]);
+  const [rawUncertainPermissionFencesCount, setUncertainPermissionFencesCount] =
+    useState<number>(0);
   const queueDiagnosticRouteRef = useRef<{ sessionId: string | null; generation: string | null } | null>(null);
   const [queueObservation, setQueueObservation] = useState<{
     sessionId: string | null;
@@ -1376,6 +1525,7 @@ export const App: React.FC<AppProps> = ({
   const pairInFlightRef = useRef<Promise<AuthSessionResponse> | null>(null);
   const [lastSeenAssistantTurnIndex, setLastSeenAssistantTurnIndex] =
     useState<Record<string, number>>(readInitialLastSeenAssistantTurn);
+  const [acpSeenCursors, setAcpSeenCursors] = useState<Record<string, AcpSeenCursor>>({});
   const [backgroundTranscripts, setBackgroundTranscripts] = useState<
     Record<string, TranscriptTurn[]>
   >({});
@@ -1431,6 +1581,10 @@ export const App: React.FC<AppProps> = ({
     ownerRef.current = { ...ownerRef.current, authEpoch: ownerRef.current.authEpoch + 1 };
     confirmedAuthEpochRef.current = null;
     transcriptGuard.invalidate();
+    resetAcpIncarnationTracker(selectedAcpTrackerRef.current);
+    backgroundAcpTrackersRef.current = {};
+    backgroundAcpActivityRef.current = {};
+    backgroundTranscriptIdentitiesRef.current = {};
     pendingTranscriptResetsRef.current.clear();
     refreshInFlightRef.current = false;
     refreshQueuedRef.current = null;
@@ -1443,8 +1597,12 @@ export const App: React.FC<AppProps> = ({
     setTranscriptSnapshot(null);
     setSessionMetadataOwner(null);
     setBackgroundTranscripts({});
+    setAcpSeenCursors({});
     setBusyByAgent({}); setContextUsageByAgent({}); setQuotaUsageByAgent({});
     setSessionQueue([]); setIsSessionBusy(false);
+    setSessionQueueUnavailable(false);
+    setUncertainPermissionFences([]);
+    setUncertainPermissionFencesCount(0);
     setSessionContextUsage(null); setSessionQuotaUsage(null);
     setUnconfirmedBySession({});
   };
@@ -1585,7 +1743,16 @@ export const App: React.FC<AppProps> = ({
   );
 
   /** Apply a disk transcript without wiping just-sent optimistic turns. */
-  const applyTranscriptTurns = useCallback((owner: TranscriptReadOwner, turns: TranscriptTurn[], isWorking: boolean) => {
+  const applyTranscriptTurns = useCallback((
+    owner: TranscriptReadOwner,
+    turns: TranscriptTurn[],
+    isWorking: boolean,
+    meta?: {
+      availability?: AcpTranscriptAvailability | null;
+      truncated?: boolean;
+      totalTurns?: number | null;
+    },
+  ) => {
     const nowMs = Date.now();
     const activeKey = selectedAgentNameRef.current;
     optimisticPromptRef.current = pruneOptimisticPrompts(
@@ -1596,34 +1763,73 @@ export const App: React.FC<AppProps> = ({
       activeSessionIdRef.current,
       sessionBusyRef.current,
     );
-    setTranscriptSnapshot({ owner, turns, status: "ready", isWorking });
+    setTranscriptSnapshot({
+      owner,
+      turns,
+      status: "ready",
+      isWorking,
+      availability: meta?.availability ?? null,
+      truncated: meta?.truncated ?? false,
+      totalTurns: meta?.totalTurns ?? null,
+      unavailableReason: null,
+    });
   }, []);
 
   // Independent queue observations supersede older reads, but can only adopt their dispatch owner.
   const adoptPromptMetadata = useCallback((
-    response: { queue?: unknown; is_busy?: unknown; queue_epoch?: unknown },
+    response: {
+      queue?: unknown;
+      is_busy?: unknown;
+      is_working?: unknown;
+      queue_epoch?: unknown;
+      queue_unavailable?: unknown;
+      uncertain_permission_fences?: unknown;
+      uncertain_permission_fences_count?: unknown;
+    },
     owner: TranscriptReadOwner,
     observedRoute: typeof queueDiagnosticRouteRef.current = null,
     observationStartedSeq?: number,
   ) => {
+    const hasQueueUnavailable = response.queue_unavailable === true;
+    const hasFences =
+      response.uncertain_permission_fences !== undefined ||
+      response.uncertain_permission_fences_count !== undefined;
     if (!mountedRef.current || loggedOutRef.current || isTranscriptResetPending(ownerRef.current) ||
       !sameTranscriptOwner(owner, ownerRef.current) || queueRefreshPending(owner) ||
-      (!Array.isArray(response.queue) && typeof response.is_busy !== "boolean")) return;
+      (!hasQueueUnavailable && !hasFences && !Array.isArray(response.queue) && typeof response.is_busy !== "boolean" && typeof response.is_working !== "boolean")) return;
     transcriptGuard.invalidate();
     setTranscriptSnapshot((previous) => {
       if (previous && sameTranscriptOwner(previous.owner, owner)) {
-        return previous.status === "loading" ? { ...previous, status: "unavailable" } : previous;
+        if (previous.status === "loading") {
+          return { ...previous, status: "unavailable" };
+        }
+        if (typeof response.is_working === "boolean" && previous.status === "ready") {
+          return { ...previous, isWorking: response.is_working };
+        }
+        return previous;
       }
       return { owner: { ...owner }, turns: [], status: "unavailable" };
     });
-    if (!sessionMetadataOwnerRef.current || !sameTranscriptOwner(sessionMetadataOwnerRef.current, owner)) {
+    const prevMetaMatches = Boolean(
+      sessionMetadataOwnerRef.current && sameTranscriptOwner(sessionMetadataOwnerRef.current, owner),
+    );
+    if (!prevMetaMatches) {
       setSessionQueue([]);
       setSessionQueueEpoch(undefined);
+      setSessionQueueUnavailable(false);
+      setUncertainPermissionFences([]);
+      setUncertainPermissionFencesCount(0);
       setIsSessionBusy(false);
       setSessionContextUsage(null);
       setSessionQuotaUsage(null);
     }
     setSessionMetadataOwner({ ...owner });
+    if (hasQueueUnavailable) {
+      setSessionQueueUnavailable(true);
+      setQueueObservation(null);
+      return;
+    }
+    setSessionQueueUnavailable(false);
     setQueueObservation(
       Array.isArray(response.queue) && observedRoute
         ? { ...observedRoute, startedSeq: observationStartedSeq ?? allocateQueueTimelineSeq() }
@@ -1632,6 +1838,13 @@ export const App: React.FC<AppProps> = ({
     if (Array.isArray(response.queue)) setSessionQueue(response.queue as QueuedOperatorPrompt[]);
     if (typeof response.queue_epoch === "string") setSessionQueueEpoch(response.queue_epoch);
     if (typeof response.is_busy === "boolean") setIsSessionBusy(response.is_busy);
+    if (hasFences) {
+      const fences = parseUncertainPermissionFences(response.uncertain_permission_fences);
+      setUncertainPermissionFences(fences);
+      setUncertainPermissionFencesCount(
+        extractUncertainPermissionFencesCount(response.uncertain_permission_fences_count, fences),
+      );
+    }
   }, [transcriptGuard, setSessionMetadataOwner, isTranscriptResetPending, queueRefreshPending]);
 
   const passiveTranscriptReadRef = useRef<{ targetId: string; ticket: TranscriptReadTicket; promise: Promise<void> } | null>(null);
@@ -1655,16 +1868,52 @@ export const App: React.FC<AppProps> = ({
         if (result.resolved_session_id && owner.sessionId && result.resolved_session_id !== owner.sessionId) {
           throw new Error("Transcript session changed");
         }
+        const acpEval = evaluateAcpTranscriptResponse(
+          selectedAcpTrackerRef.current,
+          {
+            sessionId: owner.sessionId,
+            sessionProtocol: owner.sessionProtocol,
+            acpSessionId: owner.acpSessionId,
+            acpTranscriptEpoch: owner.acpTranscriptEpoch ?? undefined,
+          },
+          result,
+        );
+        if (!acpEval.accepted) return;
+        if (acpEval.isAcpResponse && acpEval.epochChanged) {
+          optimisticPromptRef.current = optimisticPromptRef.current.filter(
+            (item) => (item.agentKey ?? "").trim().toLowerCase() !== owner.agentKey,
+          );
+        }
         const observedSessionId = typeof result.resolved_session_id === "string"
           ? result.resolved_session_id.trim() : undefined;
         if (owner.sessionId === null && observedSessionId) {
           resolvedPersonaTranscriptRef.current = { owner, sessionId: observedSessionId };
         }
         const isWorking = transcriptShowsWork(result);
+        if (acpEval.isAcpResponse) {
+          backgroundTranscriptIdentitiesRef.current[owner.agentKey] = {
+            sessionId: acpEval.resolvedSessionId ?? owner.sessionId,
+            acpSessionId: acpEval.acpSessionId,
+            transcriptEpoch: acpEval.transcriptEpoch,
+          };
+        } else {
+          delete backgroundTranscriptIdentitiesRef.current[owner.agentKey];
+        }
         recordTranscript(owner, result.turns);
-        applyTranscriptTurns(owner, result.turns, isWorking);
-        if (!sessionMetadataOwnerRef.current || !sameTranscriptOwner(sessionMetadataOwnerRef.current, owner)) {
+        applyTranscriptTurns(owner, result.turns, isWorking, {
+          availability: acpEval.availability,
+          truncated: acpEval.truncated,
+          totalTurns: acpEval.totalTurns,
+        });
+        const prevMetaMatches = Boolean(
+          sessionMetadataOwnerRef.current && sameTranscriptOwner(sessionMetadataOwnerRef.current, owner),
+        );
+        if (!prevMetaMatches) {
           setSessionQueue([]);
+          setSessionQueueEpoch(undefined);
+          setSessionQueueUnavailable(false);
+          setUncertainPermissionFences([]);
+          setUncertainPermissionFencesCount(0);
           setIsSessionBusy(false);
           setSessionContextUsage(null);
           setSessionQuotaUsage(null);
@@ -1676,37 +1925,99 @@ export const App: React.FC<AppProps> = ({
         recordAgentQuotaUsage(owner.agentKey, result.quota_usage);
         recordAgentBusy(owner.agentKey, isWorking);
         if (!queueRefreshPending(owner, observedSessionId)) {
-          const sessionId = owner.sessionId ?? observedSessionId ?? null;
-          setQueueObservation(Array.isArray(result.queue) ? {
-            sessionId,
-            generation: routeAtRead?.sessionId === sessionId ? routeAtRead.generation : null,
-            startedSeq,
-          } : null);
-          if (Array.isArray(result.queue)) setSessionQueue(result.queue);
-          setSessionQueueEpoch(result.queue_epoch);
-          if (typeof result.is_busy === "boolean") setIsSessionBusy(result.is_busy);
-          setUnconfirmedBySession((previous) => ({ ...previous, [targetId]: Boolean(result.in_flight_unconfirmed) }));
+          if (result.queue_unavailable === true) {
+            setSessionQueueUnavailable(true);
+            setQueueObservation(null);
+          } else {
+            setSessionQueueUnavailable(false);
+            const sessionId = owner.sessionId ?? observedSessionId ?? null;
+            setQueueObservation(Array.isArray(result.queue) ? {
+              sessionId,
+              generation: routeAtRead?.sessionId === sessionId ? routeAtRead.generation : null,
+              startedSeq,
+            } : null);
+            if (Array.isArray(result.queue)) setSessionQueue(result.queue);
+            setSessionQueueEpoch(result.queue_epoch);
+            if (typeof result.is_busy === "boolean") setIsSessionBusy(result.is_busy);
+            if (typeof result.in_flight_unconfirmed === "boolean" || !prevMetaMatches) {
+              setUnconfirmedBySession((previous) => ({
+                ...previous,
+                [targetId]: Boolean(result.in_flight_unconfirmed),
+              }));
+            }
+            const fences = parseUncertainPermissionFences(result.uncertain_permission_fences);
+            const fenceCount = extractUncertainPermissionFencesCount(
+              result.uncertain_permission_fences_count,
+              fences,
+            );
+            if (
+              result.uncertain_permission_fences !== undefined ||
+              result.uncertain_permission_fences_count !== undefined
+            ) {
+              setUncertainPermissionFences(fences);
+              setUncertainPermissionFencesCount(fenceCount);
+            } else if (!prevMetaMatches) {
+              setUncertainPermissionFences([]);
+              setUncertainPermissionFencesCount(0);
+            }
+          }
         }
         setSessionContextUsage(result.context_usage ?? null);
         setSessionQuotaUsage(result.quota_usage ?? null);
       } catch (error) {
         if (!accepts()) return;
+        let errEpochChanged = false;
+        if (error instanceof HubApiError && error.details?.code === "transcript_unavailable") {
+          const errEval = evaluateAcpTranscriptError(
+            selectedAcpTrackerRef.current,
+            {
+              sessionId: owner.sessionId,
+              sessionProtocol: owner.sessionProtocol,
+              acpSessionId: owner.acpSessionId,
+              acpTranscriptEpoch: owner.acpTranscriptEpoch ?? undefined,
+            },
+            error.details,
+          );
+          if (!errEval.accepted) return;
+          errEpochChanged = errEval.epochChanged;
+        }
         setQueueObservation(null);
         recordAgentBusy(owner.agentKey, false);
         const transient = isTransientTranscriptReadError(error);
+        const nonRetainable =
+          errEpochChanged ||
+          isNonRetainableTranscriptUnavailableError(
+            error,
+            owner.sessionProtocol === "acp_v1_stdio",
+          );
         const denied = error instanceof HubApiError && (error.status === 401 || error.status === 403);
         if (denied) {
           recordAgentContextUsage(owner.agentKey, null);
           recordAgentQuotaUsage(owner.agentKey, null);
         }
+        const unavailableReason = extractTranscriptUnavailableReason(error);
         setTranscriptSnapshot((previous) => {
-          const retain = transient && owner.sessionId && previous && sameTranscriptOwner(previous.owner, owner) && (previous.status === "ready" || previous.status === "stale");
-          return { owner, turns: retain ? previous.turns : [], status: retain ? "stale" : denied ? "denied" : "unavailable" };
+          const retain =
+            transient &&
+            !nonRetainable &&
+            owner.sessionId &&
+            previous &&
+            sameTranscriptOwner(previous.owner, owner) &&
+            (previous.status === "ready" || previous.status === "stale");
+          return {
+            owner,
+            turns: retain ? previous.turns : [],
+            status: retain ? "stale" : denied ? "denied" : "unavailable",
+            availability: retain ? previous.availability : null,
+            truncated: retain ? previous.truncated : false,
+            totalTurns: retain ? previous.totalTurns : null,
+            unavailableReason: retain ? null : unavailableReason,
+          };
         });
         if (error instanceof HubApiError && error.details?.code === "transcript_unavailable" && !queueRefreshPending(owner)) {
           adoptPromptMetadata(error.details, owner, routeAtRead, startedSeq);
           const unconfirmed = error.details.in_flight_unconfirmed;
-          if (typeof unconfirmed === "boolean") {
+          if (error.details.queue_unavailable !== true && typeof unconfirmed === "boolean") {
             setUnconfirmedBySession((previous) => ({ ...previous, [targetId]: unconfirmed }));
           }
         }
@@ -1869,57 +2180,143 @@ export const App: React.FC<AppProps> = ({
     await Promise.all([refreshRosterAndLiveness(false), refreshWireSnapshot()]);
   }, [refreshRosterAndLiveness, refreshWireSnapshot]);
 
-  // A changed session stamp refreshes history. Codex activity can also
-  // start or expire while the registration and transcript stay unchanged.
+  // A changed session stamp refreshes history. Codex activity and live ACP
+  // transcripts can also advance while session metadata stays unchanged.
   const scanBackgroundTranscripts = useCallback(
     async (list: DiscoveredSessionSummary[], activityOnly = false) => {
       // Read through the ref so this callback stays referentially stable;
       // see the WebSocket effect, which depends on it.
-      const selectedKey = selectedAgentNameRef.current.trim().toLowerCase();
+      const selectedKey = (ownerRef.current.agentKey || selectedAgentNameRef.current)
+        .trim()
+        .toLowerCase();
       const scannedPersonas = new Set<string>();
       for (const session of list) {
         const persona = (session.persona ?? "").trim().toLowerCase();
         if (!persona || persona === selectedKey || scannedPersonas.has(persona)) {
           continue;
         }
-        const stamp = `${session.id}:${session.updated_at ?? ""}`;
-        const stampChanged = backgroundStampRef.current[persona] !== stamp;
-        const tracksNativeActivity = session.adapter === CODEX_ADAPTER;
-        // Roster polls can recheck activity for a known route. Only the
-        // normal session scan may promote a changed stamp or replacement.
-        if (activityOnly && (stampChanged || backgroundOwnersRef.current[persona]?.sessionId !== session.id)) {
+        const isAcp = session.session_protocol === "acp_v1_stdio";
+        // Roster polls can recheck activity only for an already-proven session ID.
+        // Check this BEFORE mutating per-persona incarnation trackers so an earlier
+        // alternate route in `/api/v1/agents` cannot perturb the proven route's state.
+        if (activityOnly && backgroundOwnersRef.current[persona]?.sessionId !== session.id) {
           continue;
         }
+        let bgTracker = backgroundAcpTrackersRef.current[persona];
+        if (!bgTracker) {
+          bgTracker = createAcpIncarnationTracker();
+          backgroundAcpTrackersRef.current[persona] = bgTracker;
+        }
+        const incarnationObs = isAcp || bgTracker.sessionProtocol === "acp_v1_stdio"
+          ? observeSessionIncarnation(bgTracker, {
+              sessionId: session.id,
+              sessionProtocol: session.session_protocol ?? null,
+              acpSessionId: session.acp_session_id ?? null,
+              acpTranscriptEpoch: session.acp_transcript_epoch,
+            })
+          : { changed: false, effectiveEpoch: null };
+        const effectiveEpoch = incarnationObs.effectiveEpoch;
+        if (isAcp && typeof session.is_working === "boolean") {
+          recordAgentBusy(persona, session.is_working);
+        }
+        const stamp = isAcp
+          ? `${session.id}:${session.session_protocol}:${session.acp_session_id ?? ""}:${session.acp_generation ?? ""}:${effectiveEpoch ?? ""}:${session.updated_at ?? ""}`
+          : `${session.id}:${session.updated_at ?? ""}`;
+        const stampChanged = backgroundStampRef.current[persona] !== stamp || incarnationObs.changed;
+        // Roster polls cannot promote a changed stamp or replacement.
+        if (activityOnly && stampChanged) {
+          continue;
+        }
+        const prevAcpActivity = backgroundAcpActivityRef.current[persona];
+        const acpActivityChanged =
+          isAcp &&
+          prevAcpActivity !== undefined &&
+          (prevAcpActivity.isBusy !== session.is_busy ||
+            prevAcpActivity.isWorking !== session.is_working);
+        if (isAcp) {
+          backgroundAcpActivityRef.current[persona] = {
+            isBusy: session.is_busy,
+            isWorking: session.is_working,
+          };
+        }
+        const isStoppedAcp =
+          isAcp && session.acp_transcript_epoch === null && session.status !== "active";
+        if (isStoppedAcp) {
+          scannedPersonas.add(persona);
+          backgroundStampRef.current[persona] = stamp;
+          recordAgentBusy(persona, false);
+          continue;
+        }
+        const tracksPeriodicPoll = session.adapter === CODEX_ADAPTER || isAcp;
         scannedPersonas.add(persona);
-        if (!stampChanged && (!tracksNativeActivity || document.hidden)) continue;
+        if (!stampChanged && !acpActivityChanged && (!tracksPeriodicPoll || document.hidden)) continue;
 
         const viewOwner = { ...ownerRef.current };
-        const bgOwner = { ...viewOwner, agentKey: persona, sessionId: session.id };
+        const bgOwner: TranscriptReadOwner = {
+          ...viewOwner,
+          agentKey: persona,
+          sessionId: session.id,
+          sessionProtocol: session.session_protocol ?? null,
+          acpSessionId: session.acp_session_id ?? null,
+          acpTranscriptEpoch: effectiveEpoch,
+        };
         if (isTranscriptResetPending(bgOwner)) continue;
 
         const previousRead = backgroundActivityReadsRef.current[persona];
         const startedAt = Date.now();
-        if (tracksNativeActivity && previousRead && sameTranscriptTarget(previousRead.owner, bgOwner)) {
+        const pollCadenceMs =
+          isAcp && (session.is_busy || session.is_working)
+            ? BACKGROUND_ACP_ACTIVE_POLL_MS
+            : ROSTER_POLL_INTERVAL_MS;
+        if (tracksPeriodicPoll && previousRead && sameTranscriptTarget(previousRead.owner, bgOwner)) {
           // A cached-stamp recheck must not supersede a pending history refresh.
           if (previousRead.pending && sameTranscriptOwner(previousRead.owner, bgOwner) &&
-            (!stampChanged || previousRead.stamp === stamp)) continue;
-          if (!stampChanged && startedAt - previousRead.startedAt < ROSTER_POLL_INTERVAL_MS) continue;
+            (!stampChanged || previousRead.stamp === stamp) && !acpActivityChanged) continue;
+          if (!stampChanged && !acpActivityChanged && startedAt - previousRead.startedAt < pollCadenceMs) continue;
         }
-        const activityRead = tracksNativeActivity ? { stamp, owner: bgOwner, startedAt, pending: true } : null;
+        const activityRead = tracksPeriodicPoll ? { stamp, owner: bgOwner, startedAt, pending: true } : null;
         if (activityRead) backgroundActivityReadsRef.current[persona] = activityRead;
 
         backgroundOwnersRef.current[persona] = bgOwner;
         const ticket = transcriptGuard.begin(bgOwner);
         const bgRes = await apiClient.getSessionTranscript(session.id).catch(() => null);
         if (activityRead) activityRead.pending = false;
-        if (!mountedRef.current || loggedOutRef.current || isTranscriptResetPending(bgOwner) ||
-          !sameTranscriptOwner(viewOwner, ownerRef.current) || !transcriptGuard.accepts(ticket, backgroundOwnersRef.current[persona] ?? bgOwner)) return;
+        if (!mountedRef.current || loggedOutRef.current || !sameTranscriptOwner(viewOwner, ownerRef.current)) return;
+        if (isTranscriptResetPending(bgOwner) || !transcriptGuard.accepts(ticket, backgroundOwnersRef.current[persona] ?? bgOwner)) continue;
         if (bgRes && isObservedTranscriptTurns(bgRes.turns) && (!bgRes.resolved_session_id || bgRes.resolved_session_id === session.id)) {
+          const bgEval = evaluateAcpTranscriptResponse(
+            bgTracker,
+            {
+              sessionId: session.id,
+              sessionProtocol: session.session_protocol ?? null,
+              acpSessionId: session.acp_session_id ?? null,
+              acpTranscriptEpoch: effectiveEpoch ?? undefined,
+            },
+            bgRes,
+          );
+          if (!bgEval.accepted) continue;
           recordAgentBusy(persona, transcriptShowsWork(bgRes));
-          if (!stampChanged) continue;
+          if (!stampChanged && !isAcp) continue;
           if (bgRes.turns) {
+            const finalBgOwner: TranscriptReadOwner =
+              bgEval.isAcpResponse && bgEval.transcriptEpoch
+                ? {
+                    ...bgOwner,
+                    acpSessionId: bgEval.acpSessionId ?? bgOwner.acpSessionId ?? null,
+                    acpTranscriptEpoch: bgEval.transcriptEpoch,
+                  }
+                : bgOwner;
+            if (bgEval.isAcpResponse) {
+              backgroundTranscriptIdentitiesRef.current[persona] = {
+                sessionId: bgEval.resolvedSessionId ?? session.id,
+                acpSessionId: bgEval.acpSessionId,
+                transcriptEpoch: bgEval.transcriptEpoch,
+              };
+            } else {
+              delete backgroundTranscriptIdentitiesRef.current[persona];
+            }
             backgroundStampRef.current[persona] = stamp;
-            recordTranscript(bgOwner, bgRes.turns);
+            recordTranscript(finalBgOwner, bgRes.turns);
           }
           if (bgRes.context_usage !== undefined) {
             recordAgentContextUsage(persona, bgRes.context_usage);
@@ -2009,10 +2406,48 @@ export const App: React.FC<AppProps> = ({
         // A torn-down persona alias fences unresolved reads, not a successor's concrete session.
         const list = (sessRes?.sessions ?? []).filter((session) =>
           !tornDownTargetsRef.current.has(session.id.toLowerCase()));
-        const concrete = selectedSessionIdRef.current ?? list.find((session) =>
-          (session.persona ?? "").toLowerCase() === viewOwner.agentKey)?.id ?? activeSessionIdRef.current;
+        const explicitSelected = selectedSessionIdRef.current
+          ? list.find(
+              (session) =>
+                session.id === selectedSessionIdRef.current &&
+                (!viewOwner.agentKey ||
+                  !session.persona ||
+                  session.persona.toLowerCase() === viewOwner.agentKey),
+            ) ?? null
+          : null;
+        const matchedSession =
+          explicitSelected ??
+          list.find((session) => (session.persona ?? "").toLowerCase() === viewOwner.agentKey) ??
+          null;
+        const concrete =
+          matchedSession?.id ??
+          (sessRes ? null : (selectedSessionIdRef.current ?? activeSessionIdRef.current));
         if (sessRes) {
-          if (concrete !== ownerRef.current.sessionId) advanceTranscriptSelection(viewOwner.agentKey, concrete);
+          if (selectedSessionIdRef.current && !explicitSelected && matchedSession) {
+            selectedSessionIdRef.current = null;
+            setSelectedSessionId(null);
+          }
+          const incarnationObs = observeSessionIncarnation(selectedAcpTrackerRef.current, {
+            sessionId: concrete,
+            sessionProtocol: matchedSession?.session_protocol ?? null,
+            acpSessionId: matchedSession?.acp_session_id ?? null,
+            acpTranscriptEpoch: matchedSession?.acp_transcript_epoch,
+          });
+          const nextProtocol = matchedSession?.session_protocol ?? null;
+          const nextAcpSessionId = matchedSession?.acp_session_id ?? null;
+          const nextAcpEpoch = incarnationObs.effectiveEpoch;
+          if (
+            concrete !== ownerRef.current.sessionId ||
+            (ownerRef.current.sessionProtocol ?? null) !== nextProtocol ||
+            (ownerRef.current.acpSessionId ?? null) !== nextAcpSessionId ||
+            (ownerRef.current.acpTranscriptEpoch ?? null) !== nextAcpEpoch
+          ) {
+            advanceTranscriptSelection(viewOwner.agentKey, concrete, {
+              sessionProtocol: nextProtocol,
+              acpSessionId: nextAcpSessionId,
+              acpTranscriptEpoch: nextAcpEpoch,
+            });
+          }
           activeSessionIdRef.current = concrete;
           setSessions(list);
         }
@@ -2163,10 +2598,32 @@ export const App: React.FC<AppProps> = ({
       }
 
       if (initialOwner.selectionEpoch === ownerRef.current.selectionEpoch && initialOwner.resetEpoch === ownerRef.current.resetEpoch) {
-        const concrete = selectedSessionIdRef.current ??
-          sessionsRes?.sessions?.find((session) => (session.persona ?? "").toLowerCase() === initialOwner.agentKey)?.id ??
-          agentsRes?.routes?.find((session) => (session.persona ?? "").toLowerCase() === initialOwner.agentKey)?.id ?? null;
-        if (concrete !== ownerRef.current.sessionId) advanceTranscriptSelection(initialOwner.agentKey, concrete);
+        const matchedInitial =
+          (selectedSessionIdRef.current
+            ? sessionsRes?.sessions?.find((session) => session.id === selectedSessionIdRef.current)
+            : undefined) ??
+          sessionsRes?.sessions?.find((session) => (session.persona ?? "").toLowerCase() === initialOwner.agentKey) ??
+          agentsRes?.routes?.find((session) => (session.persona ?? "").toLowerCase() === initialOwner.agentKey) ??
+          null;
+        const concrete = matchedInitial?.id ?? selectedSessionIdRef.current ?? null;
+        const incarnationObs = observeSessionIncarnation(selectedAcpTrackerRef.current, {
+          sessionId: concrete,
+          sessionProtocol: matchedInitial?.session_protocol ?? null,
+          acpSessionId: matchedInitial?.acp_session_id ?? null,
+          acpTranscriptEpoch: matchedInitial?.acp_transcript_epoch,
+        });
+        if (
+          concrete !== ownerRef.current.sessionId ||
+          (ownerRef.current.sessionProtocol ?? null) !== (matchedInitial?.session_protocol ?? null) ||
+          (ownerRef.current.acpSessionId ?? null) !== (matchedInitial?.acp_session_id ?? null) ||
+          (ownerRef.current.acpTranscriptEpoch ?? null) !== incarnationObs.effectiveEpoch
+        ) {
+          advanceTranscriptSelection(initialOwner.agentKey, concrete, {
+            sessionProtocol: matchedInitial?.session_protocol ?? null,
+            acpSessionId: matchedInitial?.acp_session_id ?? null,
+            acpTranscriptEpoch: incarnationObs.effectiveEpoch,
+          });
+        }
         activeSessionIdRef.current = concrete;
         void scanBackgroundTranscripts(sessionsRes?.sessions ?? []);
         const target = concrete ?? initialOwner.agentKey;
@@ -2293,7 +2750,9 @@ export const App: React.FC<AppProps> = ({
       if (!reopened) return;
       if (pairingInProgress) pairing.refreshWire = true;
       else if (confirmedAuthEpochRef.current === authEpoch) {
+        transcriptGuard.invalidate();
         void refreshWireSnapshot();
+        void refreshSessionsAndTranscript();
         setWireStatusRefresh((value) => value + 1);
       }
     });
@@ -2662,8 +3121,27 @@ export const App: React.FC<AppProps> = ({
 
   const concreteSessionId = activeSession?.id ?? null;
   const derivedAgentKey = (selectedAgent?.name_key ?? "").trim().toLowerCase();
-  if (ownerRef.current.agentKey !== derivedAgentKey || ownerRef.current.sessionId !== concreteSessionId) {
-    advanceTranscriptSelection(derivedAgentKey, concreteSessionId);
+  const activeIncarnationObs = observeSessionIncarnation(selectedAcpTrackerRef.current, {
+    sessionId: concreteSessionId,
+    sessionProtocol: activeSession?.session_protocol ?? null,
+    acpSessionId: activeSession?.acp_session_id ?? null,
+    acpTranscriptEpoch: activeSession?.acp_transcript_epoch,
+  });
+  const derivedSessionProtocol = activeSession?.session_protocol ?? null;
+  const derivedAcpSessionId = activeSession?.acp_session_id ?? null;
+  const derivedAcpEpoch = activeIncarnationObs.effectiveEpoch;
+  if (
+    ownerRef.current.agentKey !== derivedAgentKey ||
+    ownerRef.current.sessionId !== concreteSessionId ||
+    (ownerRef.current.sessionProtocol ?? null) !== derivedSessionProtocol ||
+    (ownerRef.current.acpSessionId ?? null) !== derivedAcpSessionId ||
+    (ownerRef.current.acpTranscriptEpoch ?? null) !== derivedAcpEpoch
+  ) {
+    advanceTranscriptSelection(derivedAgentKey, concreteSessionId, {
+      sessionProtocol: derivedSessionProtocol,
+      acpSessionId: derivedAcpSessionId,
+      acpTranscriptEpoch: derivedAcpEpoch,
+    });
   }
   activeSessionIdRef.current = concreteSessionId;
   const snapshotMatches = transcriptSnapshot && sameTranscriptOwner(transcriptSnapshot.owner, ownerRef.current);
@@ -2671,10 +3149,21 @@ export const App: React.FC<AppProps> = ({
   const metadataMatches = sessionMetadataOwner && sameTranscriptOwner(sessionMetadataOwner, ownerRef.current) &&
     transcriptRefreshState !== "denied";
   const sessionQueue = metadataMatches ? rawSessionQueue : [];
-  const isSessionBusy = metadataMatches ? rawIsSessionBusy : false;
-  const inFlightUnconfirmed = unconfirmedBySession[activeSession?.id ?? selectedAgent?.name_key ?? ""] ?? false;
-  // Send receipts can set the queue gate. Only an accepted transcript read supplies working evidence.
-  const isSessionWorking = transcriptRefreshState === "ready" && transcriptSnapshot?.isWorking === true;
+  const sessionQueueUnavailable = metadataMatches ? rawSessionQueueUnavailable : false;
+  const isSessionBusy = metadataMatches
+    ? rawIsSessionBusy
+    : Boolean(activeSession?.session_protocol === "acp_v1_stdio" && activeSession.is_busy);
+  const inFlightUnconfirmed =
+    unconfirmedBySession[activeSession?.id ?? selectedAgent?.name_key ?? ""] ??
+    Boolean(activeSession?.session_protocol === "acp_v1_stdio" && activeSession.in_flight_unconfirmed);
+  // Send receipts can set the queue gate. Only an accepted transcript read supplies working evidence,
+  // except while an ACP session's initial transcript read is still loading and /api/v1/sessions
+  // already reported live AdapterReadiness::Busy (`is_working: true`).
+  const isSessionWorking =
+    (transcriptRefreshState === "ready" && transcriptSnapshot?.isWorking === true) ||
+    (transcriptRefreshState === "loading" &&
+      activeSession?.session_protocol === "acp_v1_stdio" &&
+      activeSession.is_working === true);
   const activeSessionBusy = isSessionBusy ||
     (!!ownerRef.current.sessionId && !!unconfirmedBySession[ownerRef.current.sessionId]);
   useEffect(() => {
@@ -2834,7 +3323,7 @@ export const App: React.FC<AppProps> = ({
     const target = activeSession?.id ?? selectedAgent?.name_key;
     if (!target || loggedOutRef.current || tornDownTargetsRef.current.has(target.toLowerCase())) return;
     void readSelectedTranscript(target, true);
-  }, [activeSession?.id, selectedAgent?.name_key, authority, readSelectedTranscript]);
+  }, [activeSession?.id, activeSession?.acp_session_id, activeSession?.acp_transcript_epoch, selectedAgent?.name_key, authority, readSelectedTranscript]);
 
   // The hub emits no WebSocket event for raw transcript.jsonl appends, so
   // poll the active transcript while the chat is on screen.
@@ -2936,6 +3425,9 @@ export const App: React.FC<AppProps> = ({
     setLastSeenAssistantTurnIndex((prev) => {
       let next: Record<string, number> | null = null;
       for (const [agentKey, turns] of Object.entries(transcriptsByAgent)) {
+        if (hasAcpEntryKeys(turns) || backgroundTranscriptIdentitiesRef.current[agentKey]) {
+          continue;
+        }
         const maxIndex = maxUserDirectedTurnIndex(turns);
         if (maxIndex < 0) {
           continue;
@@ -2950,12 +3442,54 @@ export const App: React.FC<AppProps> = ({
       }
       return next ?? prev;
     });
+    setAcpSeenCursors((prev) => {
+      let next: Record<string, AcpSeenCursor> | null = null;
+      for (const [agentKey, turns] of Object.entries(transcriptsByAgent)) {
+        const identity = backgroundTranscriptIdentitiesRef.current[agentKey];
+        if (!identity && !hasAcpEntryKeys(turns)) {
+          continue;
+        }
+        const resolvedIdentity: AcpSeenIdentity = identity ?? {
+          sessionId: cachedTranscriptOwnersRef.current[agentKey]?.sessionId ?? null,
+          acpSessionId: cachedTranscriptOwnersRef.current[agentKey]?.acpSessionId ?? null,
+          transcriptEpoch: cachedTranscriptOwnersRef.current[agentKey]?.acpTranscriptEpoch ?? null,
+        };
+        const existing = prev[agentKey];
+        const isViewed = viewingChat && agentKey === selectedKey;
+        const needsBaseline = !existing || !sameAcpSeenIdentity(existing, resolvedIdentity);
+        if (needsBaseline || isViewed) {
+          const updated = markAcpTurnsSeen(
+            resolvedIdentity,
+            turns,
+            existing,
+            isUserDirectedAssistantTurn,
+          );
+          const changed =
+            !existing ||
+            !sameAcpSeenIdentity(existing, updated) ||
+            existing.lastSeenEntryKey !== updated.lastSeenEntryKey ||
+            existing.seenEntryKeys.length !== updated.seenEntryKeys.length;
+          if (changed) {
+            if (!next) {
+              next = { ...prev };
+            }
+            next[agentKey] = updated;
+          }
+        }
+      }
+      return next ?? prev;
+    });
   }, [transcriptsByAgent, selectedAgent, selectedAgentName, activeTab, splitView, deviceLayout, phoneView]);
 
   // Compute unread user-directed assistant counts per agent
   const unreadByAgent = useMemo<Record<string, number>>(
-    () => computeUnreadByAgent(transcriptsByAgent, lastSeenAssistantTurnIndex),
-    [transcriptsByAgent, lastSeenAssistantTurnIndex],
+    () =>
+      computeUnreadByAgent(
+        transcriptsByAgent,
+        lastSeenAssistantTurnIndex,
+        acpSeenCursors,
+      ),
+    [transcriptsByAgent, lastSeenAssistantTurnIndex, acpSeenCursors],
   );
 
   const unreadSeverityByAgent = useMemo<Record<string, UnreadSeverity>>(
@@ -2964,8 +3498,9 @@ export const App: React.FC<AppProps> = ({
         transcriptsByAgent,
         lastSeenAssistantTurnIndex,
         wireMessages,
+        acpSeenCursors,
       ),
-    [transcriptsByAgent, lastSeenAssistantTurnIndex, wireMessages],
+    [transcriptsByAgent, lastSeenAssistantTurnIndex, wireMessages, acpSeenCursors],
   );
 
   const handlePair = async (credential: Parameters<HubApiClient["pair"]>[0]) => {
@@ -3021,15 +3556,23 @@ export const App: React.FC<AppProps> = ({
     // Drop everything fetched under the old identity so the next principal
     // to pair on this browser never sees (or polls against) it.
     optimisticPromptRef.current = [];
+    resetAcpIncarnationTracker(selectedAcpTrackerRef.current);
+    backgroundAcpTrackersRef.current = {};
+    backgroundAcpActivityRef.current = {};
+    backgroundTranscriptIdentitiesRef.current = {};
     backgroundTranscriptsRef.current = {};
     backgroundStampRef.current = {};
     backgroundActivityReadsRef.current = {};
     setBackgroundTranscripts({});
+    setAcpSeenCursors({});
     setBusyByAgent({});
     setContextUsageByAgent({});
     setQuotaUsageByAgent({});
     setTranscriptTurns([]);
     setSessionQueue([]);
+    setSessionQueueUnavailable(false);
+    setUncertainPermissionFences([]);
+    setUncertainPermissionFencesCount(0);
     setIsSessionBusy(false);
     setUnconfirmedBySession({});
     setSessionContextUsage(null);
@@ -3175,9 +3718,11 @@ export const App: React.FC<AppProps> = ({
       sessionId: diagnosticSessionId,
       generation: routeAtRead?.sessionId === diagnosticSessionId ? routeAtRead.generation : null,
     }, startedSeq);
-    setUnconfirmedBySession((previous) => ({
-      ...previous, [currentOwner.sessionId ?? targetId]: Boolean(observation.in_flight_unconfirmed),
-    }));
+    if (observation.queue_unavailable !== true && typeof observation.in_flight_unconfirmed === "boolean") {
+      setUnconfirmedBySession((previous) => ({
+        ...previous, [currentOwner.sessionId ?? targetId]: Boolean(observation.in_flight_unconfirmed),
+      }));
+    }
   };
 
   const handleCancelQueued = async (promptId: string) => {
@@ -3422,9 +3967,12 @@ export const App: React.FC<AppProps> = ({
     if (!targetId) {
       throw new Error("No active session selected to interrupt.");
     }
+    const isAcp = activeSession?.session_protocol === "acp_v1_stdio";
     const res = await apiClient.interruptSession(targetId);
-    setIsSessionBusy(false);
-    recordAgentBusy(selectedAgent?.name_key, false);
+    if (!isAcp) {
+      setIsSessionBusy(false);
+      recordAgentBusy(selectedAgent?.name_key, false);
+    }
     await refreshSessionsAndTranscript(targetId);
     return res;
   };
@@ -4029,8 +4577,22 @@ export const App: React.FC<AppProps> = ({
   const selectConcreteTranscriptSession = (sessionId: string) => {
     const agentKey = selectedAgentNameRef.current.trim().toLowerCase();
     const previousOwner = ownerRef.current;
-    const targetChanged = previousOwner.agentKey !== agentKey || previousOwner.sessionId !== sessionId;
-    advanceTranscriptSelection(agentKey, sessionId);
+    const matched = sessions.find((s) => s.id === sessionId) ?? routes.find((r) => r.id === sessionId) ?? null;
+    const incarnationObs = observeSessionIncarnation(selectedAcpTrackerRef.current, {
+      sessionId,
+      sessionProtocol: matched?.session_protocol ?? null,
+      acpSessionId: matched?.acp_session_id ?? null,
+      acpTranscriptEpoch: matched?.acp_transcript_epoch,
+    });
+    const targetChanged =
+      previousOwner.agentKey !== agentKey ||
+      previousOwner.sessionId !== sessionId ||
+      incarnationObs.changed;
+    advanceTranscriptSelection(agentKey, sessionId, {
+      sessionProtocol: matched?.session_protocol ?? null,
+      acpSessionId: matched?.acp_session_id ?? null,
+      acpTranscriptEpoch: incarnationObs.effectiveEpoch,
+    });
     selectedSessionIdRef.current = sessionId;
     activeSessionIdRef.current = sessionId;
     if (targetChanged) {
@@ -4074,6 +4636,19 @@ export const App: React.FC<AppProps> = ({
     activeRoute,
     activeHostedSession,
   );
+  const effectiveUncertainPermissionFences =
+    metadataMatches && !sessionQueueUnavailable
+      ? rawUncertainPermissionFences
+      : rawUncertainPermissionFences.length > 0 && metadataMatches
+        ? rawUncertainPermissionFences
+        : activeAcpProps.acpUncertainPermissionFences;
+  const effectiveUncertainPermissionFencesCount =
+    metadataMatches && !sessionQueueUnavailable
+      ? rawUncertainPermissionFencesCount
+      : Math.max(
+          metadataMatches ? rawUncertainPermissionFencesCount : 0,
+          activeAcpProps.acpUncertainPermissionFencesCount,
+        );
   const chatPaneElement = (
     <ChatPane
       projects={projects}
@@ -4102,6 +4677,10 @@ export const App: React.FC<AppProps> = ({
       sessionId={activeSession?.id ?? activeSpunUp?.sessionId ?? null}
       turns={transcriptTurns}
       transcriptRefreshState={transcriptRefreshState}
+      transcriptAvailability={snapshotMatches ? (transcriptSnapshot?.availability ?? null) : null}
+      transcriptTruncated={snapshotMatches ? Boolean(transcriptSnapshot?.truncated) : false}
+      transcriptTotalTurns={snapshotMatches ? (transcriptSnapshot?.totalTurns ?? null) : null}
+      transcriptUnavailableReason={snapshotMatches ? (transcriptSnapshot?.unavailableReason ?? null) : null}
       onResetSession={handleResetSession}
       contextUsage={metadataMatches ? sessionContextUsage : null}
       quotaUsage={
@@ -4115,11 +4694,14 @@ export const App: React.FC<AppProps> = ({
               null)
       }
       livenessState={activeLivenessState}
-      isBusy={metadataMatches ? isSessionBusy : false}
+      isBusy={isSessionBusy}
       isWorking={isSessionWorking}
       inFlightUnconfirmed={inFlightUnconfirmed}
-      queue={metadataMatches ? sessionQueue : []}
+      queue={sessionQueue}
       queueEpoch={metadataMatches ? sessionQueueEpoch : undefined}
+      queueUnavailable={sessionQueueUnavailable}
+      uncertainPermissionFences={effectiveUncertainPermissionFences}
+      uncertainPermissionFencesCount={effectiveUncertainPermissionFencesCount}
       queueObservationCurrent={queueObservationCurrent}
       queueObservationStartedSeq={queueObservationCurrent ? queueObservation?.startedSeq : undefined}
       queueDiagnosticScope={JSON.stringify([ownerRef.current, queueDiagnosticSession, queueDiagnosticGeneration])}
@@ -4160,6 +4742,8 @@ export const App: React.FC<AppProps> = ({
         setHelpDrawerOpen(true);
       }}
       sessionProtocol={activeAcpProps.sessionProtocol}
+      acpSessionId={activeAcpProps.acpSessionId}
+      acpTranscriptEpoch={activeAcpProps.acpTranscriptEpoch}
       acpConfig={activeAcpProps.acpConfig}
       acpOperationSupport={activeAcpProps.acpOperationSupport}
       acpUsage={activeAcpProps.acpUsage}

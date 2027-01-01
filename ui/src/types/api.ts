@@ -666,6 +666,25 @@ export interface AcpSetModeRequest {
   confirm_escalation?: boolean;
 }
 
+export type AcpTranscriptAvailability = "available" | "partial";
+
+export interface AcpPermissionFenceKey {
+  hosted_session_id: string;
+  vendor_session_id: string;
+  agent_id: string;
+  generation: number;
+  turn_id: string;
+  permission_id: string;
+  attempt_id: string;
+}
+
+export interface AcpUncertainPermissionFence {
+  key: AcpPermissionFenceKey;
+  decision: string;
+  detail: string;
+  latched_at_ms: number;
+}
+
 export interface AcpConfigMutationResponse {
   session_id: string;
   config: InteractiveSessionConfig;
@@ -699,14 +718,32 @@ export interface DiscoveredSessionSummary {
   hydration_status?: HydrationStatus;
   /** Underlying hosted session protocol (`native` direct PTY by default; `acp_v1_stdio` opt-in). */
   session_protocol?: SessionProtocolKind | null;
+  /** Concrete vendor ACP session identifier when `session_protocol === "acp_v1_stdio"`. */
+  acp_session_id?: string | null;
+  /** Hosted ACP session generation counter when `session_protocol === "acp_v1_stdio"`. */
+  acp_generation?: number | null;
+  /** Per-LiveDriver opaque UUIDv7 transcript epoch; `null` for native or stopped sessions. */
+  acp_transcript_epoch?: string | null;
   /** Live ACP configuration axes when `session_protocol === "acp_v1_stdio"`. */
   acp_config?: InteractiveSessionConfig | null;
   /** Explicit ACP operation support matrix when `session_protocol === "acp_v1_stdio"`. */
   acp_operation_support?: InteractiveOperationSupport | null;
   /** Live ACP context/turn usage snapshot when `session_protocol === "acp_v1_stdio"`. */
   acp_usage?: InteractiveUsageSnapshot | null;
+  /** Operational dispatch gate reported on ACP rows in `/api/v1/sessions`. */
+  is_busy?: boolean;
+  /** Observed agent activity independent of the dispatch gate on ACP rows in `/api/v1/sessions`. */
+  is_working?: boolean;
+  /** Whether an in-flight ACP prompt delivery is unconfirmed on `/api/v1/sessions`. */
+  in_flight_unconfirmed?: boolean;
   /** Actionable pending ACP permission prompts when `session_protocol === "acp_v1_stdio"`. */
   acp_pending_permissions?: InteractivePendingPermission[];
+  /** Whether uncertain permission fences are latched for this ACP session. */
+  acp_permission_fenced?: boolean;
+  /** Count of latched uncertain permission fences on `/api/v1/sessions`. */
+  uncertain_permission_fences_count?: number;
+  /** Latched uncertain permission fences on `/api/v1/sessions`. */
+  acp_uncertain_permission_fences?: AcpUncertainPermissionFence[];
 }
 
 export type DiscoveredSession = DiscoveredSessionSummary;
@@ -777,6 +814,10 @@ export interface TranscriptTurn {
   index: number;
   /** Local placeholder awaiting its persisted transcript turn. */
   optimistic?: boolean;
+  /** Stable opaque display key within one ACP `transcript_epoch`; omitted on native responses. */
+  entry_key?: string | null;
+  /** Whether this ACP turn is actively streaming (`true`) or settled (`false`); omitted on native responses. */
+  streaming?: boolean;
   role: "user" | "assistant" | "system" | string;
   content: string;
   thinking?: string | null;
@@ -804,6 +845,18 @@ export interface SessionTranscriptResponse {
   session_id: string;
   /** Concrete discovered session identity; absent on older servers or unresolved requests. */
   resolved_session_id?: string | null;
+  /** Concrete vendor ACP session identity for ACP transcripts; absent on native responses. */
+  acp_session_id?: string | null;
+  /** Per-LiveDriver opaque UUIDv7 epoch; changes on every driver install/Resume/replacement. */
+  transcript_epoch?: string | null;
+  /** Completeness of the ACP transcript projection (`"available"` | `"partial"`). */
+  transcript_availability?: AcpTranscriptAvailability | null;
+  /** True when older turns were evicted from the bounded ACP transcript buffer. */
+  transcript_truncated?: boolean;
+  /** Monotonic revision within a single `transcript_epoch` (never globally monotonic across restarts). */
+  transcript_revision?: number | null;
+  /** Total turns retained in the buffer before any HTTP `limit` slicing. */
+  total_turns?: number;
   turns: TranscriptTurn[];
   /** Operational gate for prompt dispatch. */
   is_busy?: boolean;
@@ -812,6 +865,12 @@ export interface SessionTranscriptResponse {
   in_flight_unconfirmed?: boolean;
   queue?: QueuedOperatorPrompt[];
   queue_epoch?: string;
+  /** True when the Hub store/queue is stale or unreadable and cannot attest to queue state. */
+  queue_unavailable?: boolean;
+  /** Active S5 uncertain permission outcome fences blocking queue dispatch. */
+  uncertain_permission_fences?: AcpUncertainPermissionFence[];
+  /** Count of active S5 uncertain permission outcome fences. */
+  uncertain_permission_fences_count?: number;
   /** Server-measured context usage when the hub reports it. */
   context_usage?: SessionContextUsage | null;
   /** Vendor account quota/allowance usage when reported by the adapter/hub. */
@@ -862,10 +921,14 @@ export interface QueuedOperatorPrompt {
 
 export interface SessionQueueResponse {
   session_id: string;
-  is_busy: boolean;
+  is_busy?: boolean;
+  is_working?: boolean;
   in_flight_unconfirmed?: boolean;
   queue: QueuedOperatorPrompt[];
   queue_epoch?: string;
+  queue_unavailable?: boolean;
+  uncertain_permission_fences?: AcpUncertainPermissionFence[];
+  uncertain_permission_fences_count?: number;
 }
 
 export type ClearSessionMode = "clear" | "reforge";

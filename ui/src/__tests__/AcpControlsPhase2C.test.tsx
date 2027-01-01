@@ -916,10 +916,14 @@ describe("Phase 2C: Opt-in ACP controls, permissions, usage, and Native PTY pres
       resolveActiveSessionAcpProps(nativeOmitted, siblingAcpRoute, siblingAcpHosted),
     ).toEqual({
       sessionProtocol: null,
+      acpSessionId: null,
+      acpTranscriptEpoch: undefined,
       acpConfig: null,
       acpOperationSupport: null,
       acpUsage: null,
       acpPendingPermissions: undefined,
+      acpUncertainPermissionFences: [],
+      acpUncertainPermissionFencesCount: 0,
     });
 
     // (a2) Native activeSession with explicit session_protocol: "native" alongside sibling ACP route/hosted: zero leakage.
@@ -931,10 +935,14 @@ describe("Phase 2C: Opt-in ACP controls, permissions, usage, and Native PTY pres
       resolveActiveSessionAcpProps(nativeExplicit, siblingAcpRoute, siblingAcpHosted),
     ).toEqual({
       sessionProtocol: "native",
+      acpSessionId: null,
+      acpTranscriptEpoch: undefined,
       acpConfig: null,
       acpOperationSupport: null,
       acpUsage: null,
       acpPendingPermissions: undefined,
+      acpUncertainPermissionFences: [],
+      acpUncertainPermissionFencesCount: 0,
     });
 
     // (b1) Matching activeRoute.id === activeSession.id resolves all ACP metadata properly.
@@ -949,10 +957,14 @@ describe("Phase 2C: Opt-in ACP controls, permissions, usage, and Native PTY pres
       resolveActiveSessionAcpProps(matchingRouteActiveSession, siblingAcpRoute, null),
     ).toEqual({
       sessionProtocol: "acp_v1_stdio",
+      acpSessionId: null,
+      acpTranscriptEpoch: undefined,
       acpConfig: ACP_CONFIG,
       acpOperationSupport: ACP_SUPPORT_EXPERIMENTAL,
       acpUsage: acpUsage,
       acpPendingPermissions: [PENDING_PERM],
+      acpUncertainPermissionFences: [],
+      acpUncertainPermissionFencesCount: 0,
     });
 
     // (b2) Matching activeHostedSession.session_id === activeSession.id resolves session_protocol.
@@ -960,10 +972,14 @@ describe("Phase 2C: Opt-in ACP controls, permissions, usage, and Native PTY pres
       resolveActiveSessionAcpProps(matchingRouteActiveSession, null, siblingAcpHosted),
     ).toEqual({
       sessionProtocol: "acp_v1_stdio",
+      acpSessionId: null,
+      acpTranscriptEpoch: undefined,
       acpConfig: null,
       acpOperationSupport: null,
       acpUsage: null,
       acpPendingPermissions: undefined,
+      acpUncertainPermissionFences: [],
+      acpUncertainPermissionFencesCount: 0,
     });
 
     // (b3) Matching activeHostedSession.vendor_session_id === activeSession.id resolves session_protocol.
@@ -978,10 +994,14 @@ describe("Phase 2C: Opt-in ACP controls, permissions, usage, and Native PTY pres
       resolveActiveSessionAcpProps(vendorMatchedActiveSession, null, siblingAcpHosted),
     ).toEqual({
       sessionProtocol: "acp_v1_stdio",
+      acpSessionId: null,
+      acpTranscriptEpoch: undefined,
       acpConfig: null,
       acpOperationSupport: null,
       acpUsage: null,
       acpPendingPermissions: undefined,
+      acpUncertainPermissionFences: [],
+      acpUncertainPermissionFencesCount: 0,
     });
   });
 
