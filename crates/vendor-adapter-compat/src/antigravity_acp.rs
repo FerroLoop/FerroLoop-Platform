@@ -14,10 +14,10 @@ use fl_core::vendor_adapter::{
     InteractiveConfigAxis, InteractiveConfigOption, InteractiveLaunchRequest,
     InteractiveOperationCapability, InteractiveOperationSupport, InteractivePendingPermission,
     InteractiveResumeMode, InteractiveResumeRequest, InteractiveSessionConfig,
-    InteractiveSessionDriver, InteractiveSessionFactory, InteractiveUsageSnapshot,
-    PermissionRespondResult, PermissionResponder, PermissionResponse, SessionObserver,
-    TurnDelivery, TurnDeliveryOutcome, TurnInterrupt, TurnReconciliation, TurnRequest,
-    VendorAdapterError,
+    InteractiveSessionDriver, InteractiveSessionFactory, InteractiveTranscriptSnapshot,
+    InteractiveUsageSnapshot, PermissionRespondResult, PermissionResponder, PermissionResponse,
+    SessionObserver, TurnDelivery, TurnDeliveryOutcome, TurnInterrupt, TurnReconciliation,
+    TurnRequest, VendorAdapterError,
 };
 
 /// Map a FerroLoop permission [`Posture`] to an [`AcpLaunchPosture`] with ZERO silent privilege
@@ -261,6 +261,10 @@ impl InteractiveSessionDriver for AntigravityAcpSessionDriver {
 
     fn usage_snapshot(&self) -> Option<InteractiveUsageSnapshot> {
         self.session.usage_snapshot()
+    }
+
+    fn transcript_snapshot(&self) -> InteractiveTranscriptSnapshot {
+        self.session.transcript_snapshot()
     }
 
     fn operation_support(&self) -> InteractiveOperationSupport {
@@ -1940,6 +1944,212 @@ mod tests {
             }
         );
         assert_eq!(driver.active_interrupt_target(), None);
+
+        drop(concrete);
+        drop(session);
+        server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn driver_delegates_transcript_snapshot_for_empty_streaming_settled_and_closed_session() {
+        use fl_core::vendor_adapter::{
+            InteractiveTranscriptAvailability, InteractiveTranscriptRole,
+        };
+        use std::sync::mpsc::channel;
+
+        let (chunk_sent_tx, chunk_sent_rx) = channel();
+        let (finish_turn_tx, finish_turn_rx) = channel();
+        let (c2s_reader, c2s_writer) = mem_pipe();
+        let (s2c_reader, s2c_waiter, mut s2c_writer) = mem_pipe_with_waiter();
+        let control = Arc::new(MockControl::new());
+
+        let server_thread = thread::spawn(move || {
+            let mut reader = BufReader::new(c2s_reader);
+
+            let init_req = read_json(&mut reader).expect("initialize");
+            send_json(
+                &mut s2c_writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": init_req["id"],
+                    "result": sample_initialize_result(true)
+                }),
+            );
+
+            let new_req = read_json(&mut reader).expect("session/new");
+            send_json(
+                &mut s2c_writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": new_req["id"],
+                    "result": {
+                        "sessionId": TEST_SESSION_ID,
+                        "configOptions": sample_config_options("gemini-4-carbon", "medium", "default")
+                    }
+                }),
+            );
+
+            let p1 = read_json(&mut reader).expect("prompt 1");
+            assert_eq!(p1["method"], "session/prompt");
+            // Private reasoning chunk must NEVER appear in the driver's transcript snapshot.
+            send_json(
+                &mut s2c_writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": TEST_SESSION_ID,
+                        "update": {
+                            "sessionUpdate": "agent_thought_chunk",
+                            "content": { "type": "text", "text": "PRIVATE_DRIVER_THOUGHT" }
+                        }
+                    }
+                }),
+            );
+            send_json(
+                &mut s2c_writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": TEST_SESSION_ID,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "messageId": "msg-driver-transcript-1",
+                            "content": { "type": "text", "text": "Streaming " }
+                        }
+                    }
+                }),
+            );
+            chunk_sent_tx.send(()).unwrap();
+
+            finish_turn_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            send_json(
+                &mut s2c_writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": TEST_SESSION_ID,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "messageId": "msg-driver-transcript-1",
+                            "content": { "type": "text", "text": "reply!" }
+                        }
+                    }
+                }),
+            );
+            send_json(
+                &mut s2c_writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": p1["id"],
+                    "result": { "stopReason": "end_turn" }
+                }),
+            );
+
+            let close_req = read_json(&mut reader).expect("session/close");
+            assert_eq!(close_req["method"], "session/close");
+            send_json(
+                &mut s2c_writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": close_req["id"],
+                    "result": {}
+                }),
+            );
+            assert!(read_json(&mut reader).is_none());
+        });
+
+        let transport = AcpTransport::new_nonblocking(
+            Box::new(s2c_reader),
+            s2c_waiter,
+            Box::new(c2s_writer),
+            control,
+        );
+        let seed = AdapterIdentityBinding::new("test:ferris", 13, "Ferris.test", Some((48, 105)));
+        let session = Arc::new(
+            AcpSession::launch_with_transport(
+                AcpLaunchConfig::new(test_abs_path("workspace")),
+                seed,
+                transport,
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap(),
+        );
+        let concrete = AntigravityAcpSessionDriver::new(Arc::clone(&session));
+        let driver: &dyn InteractiveSessionDriver = &concrete;
+        let bound = driver.binding();
+
+        // Verified empty `Available([])` right after `session/new`.
+        let empty = driver.transcript_snapshot();
+        assert_eq!(
+            empty.availability,
+            InteractiveTranscriptAvailability::Available
+        );
+        assert_eq!(empty.binding.as_ref(), Some(&bound));
+        assert!(empty.entries.is_empty());
+        assert_eq!(empty.revision, 0);
+
+        // Start turn and verify mid-turn streaming projection via `&dyn InteractiveSessionDriver`.
+        let handle = session
+            .start_turn(
+                TurnRequest::new(&bound, "req-driver-transcript").unwrap(),
+                "hello driver",
+            )
+            .unwrap();
+        chunk_sent_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            session
+                .wait_for_active_turn_id(Duration::from_secs(5))
+                .as_deref(),
+            Some("msg-driver-transcript-1")
+        );
+
+        let mid = driver.transcript_snapshot();
+        assert_eq!(
+            mid.availability,
+            InteractiveTranscriptAvailability::Available
+        );
+        assert_eq!(mid.entries.len(), 2);
+        assert_eq!(mid.entries[0].role, InteractiveTranscriptRole::User);
+        assert_eq!(mid.entries[0].content, "hello driver");
+        assert_eq!(mid.entries[1].role, InteractiveTranscriptRole::Assistant);
+        assert_eq!(mid.entries[1].content, "Streaming ");
+        assert!(mid.entries[1].streaming);
+
+        // Finish turn and verify settled non-streaming projection + zero thought leakage.
+        finish_turn_tx.send(()).unwrap();
+        assert!(
+            session
+                .wait_for_turn(&handle, Duration::from_secs(5))
+                .is_accepted()
+        );
+        let settled = driver.transcript_snapshot();
+        assert_eq!(settled.entries.len(), 2);
+        assert_eq!(settled.entries[1].content, "Streaming reply!");
+        assert!(!settled.entries[1].streaming);
+        assert!(settled.revision > mid.revision);
+        assert!(
+            !serde_json::to_string(&settled)
+                .unwrap()
+                .contains("PRIVATE_DRIVER_THOUGHT")
+        );
+
+        // Closing session transitions driver snapshot to Unavailable("source_not_available").
+        driver.close_session(Duration::from_secs(5)).unwrap();
+        let closed = driver.transcript_snapshot();
+        assert_eq!(
+            closed.availability,
+            InteractiveTranscriptAvailability::Unavailable
+        );
+        assert_eq!(
+            closed.unavailable_reason.as_deref(),
+            Some("source_not_available")
+        );
+        assert_eq!(closed.binding.as_ref(), Some(&bound));
+        assert!(closed.entries.is_empty());
 
         drop(concrete);
         drop(session);
