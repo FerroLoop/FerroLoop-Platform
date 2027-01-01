@@ -388,8 +388,23 @@ pub(super) fn interrupt(
     if !driver.operation_support().interrupt.is_supported() {
         return legacy_control_refused("interrupt");
     }
+    let already_in_progress = || {
+        HttpResponse::json(
+            409,
+            json!({
+                "error": "ACP interrupt is already in progress",
+                "code": "interrupt_rejected",
+            }),
+        )
+    };
+    if state.acp_interrupt_in_progress(id, &driver) {
+        return already_in_progress();
+    }
     let binding = driver.binding();
     let Some(target) = driver.active_interrupt_target() else {
+        if state.acp_interrupt_in_progress(id, &driver) {
+            return already_in_progress();
+        }
         return HttpResponse::json(
             409,
             json!({"error": "No active ACP turn", "code": "no_active_turn"}),
@@ -440,13 +455,7 @@ pub(super) fn interrupt(
             );
         }
         InterruptAttempt::AlreadyInProgress => {
-            return HttpResponse::json(
-                409,
-                json!({
-                    "error": "ACP interrupt is already in progress",
-                    "code": "interrupt_rejected",
-                }),
-            );
+            return already_in_progress();
         }
     };
     match outcome {
@@ -1787,6 +1796,8 @@ mod tests {
         active_turn: std::sync::Mutex<Option<String>>,
         active_interrupt_target_override:
             std::sync::Mutex<Option<fl_core::vendor_adapter::ActiveInterruptTarget>>,
+        hide_interrupt_target_while_in_progress: std::sync::atomic::AtomicBool,
+        interrupt_in_progress: std::sync::atomic::AtomicUsize,
         interrupt_clears_permissions: std::sync::atomic::AtomicBool,
         interrupt_outcome_override:
             std::sync::Mutex<Option<fl_core::vendor_adapter::TurnDeliveryOutcome>>,
@@ -1937,6 +1948,8 @@ mod tests {
                 set_mode_gate: std::sync::Mutex::new(None),
                 active_turn: std::sync::Mutex::new(None),
                 active_interrupt_target_override: std::sync::Mutex::new(None),
+                hide_interrupt_target_while_in_progress: std::sync::atomic::AtomicBool::new(false),
+                interrupt_in_progress: std::sync::atomic::AtomicUsize::new(0),
                 interrupt_clears_permissions: std::sync::atomic::AtomicBool::new(false),
                 interrupt_outcome_override: std::sync::Mutex::new(None),
                 interrupt_gate: std::sync::Mutex::new(None),
@@ -2065,6 +2078,15 @@ mod tests {
             &self,
             default_turn_id: Option<String>,
         ) -> fl_core::vendor_adapter::TurnDeliveryOutcome {
+            struct InProgressGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+            impl Drop for InProgressGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            self.interrupt_in_progress
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _in_progress = InProgressGuard(&self.interrupt_in_progress);
             self.interrupt_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if self
@@ -2225,6 +2247,16 @@ mod tests {
         fn active_interrupt_target(
             &self,
         ) -> Option<fl_core::vendor_adapter::ActiveInterruptTarget> {
+            if self
+                .hide_interrupt_target_while_in_progress
+                .load(std::sync::atomic::Ordering::SeqCst)
+                && self
+                    .interrupt_in_progress
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    > 0
+            {
+                return None;
+            }
             if let Some(target) = self
                 .active_interrupt_target_override
                 .lock()
@@ -9545,9 +9577,29 @@ mod tests {
         }
         *driver.active_interrupt_target_override.lock().unwrap() =
             Some(ActiveInterruptTarget::InFlightRequestId(req_id));
+        driver
+            .hide_interrupt_target_while_in_progress
+            .store(true, std::sync::atomic::Ordering::SeqCst);
 
         let interrupt_path = format!("{SESSIONS}/{id}/interrupt");
         let mut ws = state.subscribe();
+
+        // Park a racing POST /interrupt right after the pre-check and before
+        // `driver.active_interrupt_target()` so it observes `None` once the first
+        // interrupt is paused at `interrupt_gate`.
+        let (race_entered_tx, race_entered_rx) = std::sync::mpsc::channel();
+        let (race_release_tx, race_release_rx) = std::sync::mpsc::channel();
+        driver.on_binding.arm(1, move || {
+            let _ = race_entered_tx.send(());
+            let _ = race_release_rx.recv_timeout(std::time::Duration::from_secs(10));
+        });
+        let racing_state = state.clone();
+        let racing_path = interrupt_path.clone();
+        let racing_thread =
+            std::thread::spawn(move || request(&racing_state, "POST", &racing_path, None));
+        race_entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("racing POST /interrupt should pause right before active_interrupt_target");
 
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -9561,7 +9613,25 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("first POST /interrupt should pause inside driver.interrupt_target");
 
-        // Second concurrent Stop MUST fail immediately with 409 interrupt_rejected and never reach driver.
+        let dyn_driver: Arc<dyn InteractiveSessionDriver> = driver.clone();
+        assert!(
+            state.acp_interrupt_in_progress(&id, &dyn_driver),
+            "acp_interrupt_in_progress must report true while interrupt_gate is active"
+        );
+        assert!(
+            matches!(
+                state.begin_acp_interrupt(&id, &dyn_driver),
+                crate::acp_sessions::BeginAcpInterrupt::AlreadyInProgress
+            ),
+            "atomic begin_acp_interrupt gate must also return AlreadyInProgress while active"
+        );
+        assert!(
+            driver.active_interrupt_target().is_none(),
+            "driver must return None from active_interrupt_target() while interrupt_gate is active"
+        );
+
+        // Fresh concurrent Stop arriving while interrupt is in progress MUST fail immediately
+        // with 409 interrupt_rejected (not 409 no_active_turn) and never reach driver.
         let duplicate = check(request(&state, "POST", &interrupt_path, None), 409);
         assert_eq!(duplicate["code"], "interrupt_rejected");
         assert_eq!(duplicate["error"], "ACP interrupt is already in progress");
@@ -9571,6 +9641,23 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             1,
             "duplicate concurrent POST /interrupt must not invoke driver.interrupt_target twice"
+        );
+
+        // Racing Stop that already passed the pre-check before the first interrupt began now
+        // observes `active_interrupt_target() == None` and MUST also return 409 interrupt_rejected.
+        race_release_tx.send(()).unwrap();
+        let racing_duplicate = check(racing_thread.join().unwrap(), 409);
+        assert_eq!(racing_duplicate["code"], "interrupt_rejected");
+        assert_eq!(
+            racing_duplicate["error"],
+            "ACP interrupt is already in progress"
+        );
+        assert_eq!(
+            driver
+                .interrupt_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "racing concurrent POST /interrupt must not invoke driver.interrupt_target twice"
         );
 
         release_tx.send(()).unwrap();
@@ -9583,6 +9670,8 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             1
         );
+        assert!(!state.acp_interrupt_in_progress(&id, &dyn_driver));
+        assert!(driver.active_interrupt_target().is_some());
 
         let interrupted_frames: Vec<_> = std::iter::from_fn(|| ws.try_recv().ok())
             .filter(|f| f.channel == "sessions" && f.event == "session.interrupted")

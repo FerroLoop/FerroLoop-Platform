@@ -24,7 +24,7 @@ use std::process::Command;
 #[cfg(target_os = "linux")]
 use std::process::{Child, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, LazyLock, Mutex, Once};
+use std::sync::{Arc, Barrier, LazyLock, Mutex, Once, Weak};
 use std::time::{Duration, Instant};
 
 use fl_core::agent::{AgentRole, RegisterAgentArgs};
@@ -86,7 +86,7 @@ const RUNTIMES_PROBE: &str = "/api/v1/runtimes/probe";
 static GLOBAL_ADAPTERS_INIT: Once = Once::new();
 static BINARY_OVERRIDES: LazyLock<Mutex<HashMap<PathBuf, PathBuf>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-static LAUNCHED_DRIVERS: LazyLock<Mutex<HashMap<PathBuf, Arc<dyn InteractiveSessionDriver>>>> =
+static LAUNCHED_DRIVERS: LazyLock<Mutex<HashMap<PathBuf, Weak<dyn InteractiveSessionDriver>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Thin 20-line wrapper around the real `AntigravityInteractiveSessionFactory` that injects a
@@ -111,7 +111,7 @@ impl BinaryOverrideFactory {
         LAUNCHED_DRIVERS
             .lock()
             .unwrap()
-            .insert(key, Arc::clone(driver));
+            .insert(key, Arc::downgrade(driver));
     }
 }
 
@@ -1148,8 +1148,8 @@ impl QualificationFixture {
             .lock()
             .unwrap()
             .get(&self.cwd)
-            .cloned()
-            .expect("launched ACP driver recorded for fixture")
+            .and_then(Weak::upgrade)
+            .expect("live ACP driver recorded for fixture")
     }
 
     fn routes_path(&self) -> PathBuf {

@@ -1052,6 +1052,25 @@ impl HubState {
         false
     }
 
+    /// Return whether an interrupt is currently in progress for the exact live, non-closing
+    /// driver. Acquires `acp_sessions.drivers` only for the lookup (never across driver I/O).
+    pub(crate) fn acp_interrupt_in_progress(
+        &self,
+        session_id: &str,
+        driver: &Arc<dyn InteractiveSessionDriver>,
+    ) -> bool {
+        self.acp_sessions
+            .drivers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(session_id)
+            .is_some_and(|entry| {
+                !entry.closing
+                    && Arc::ptr_eq(&entry.driver, driver)
+                    && entry.interrupt_in_progress > 0
+            })
+    }
+
     /// Begin a single-flight interrupt boundary for the exact live, non-closing driver
     /// without holding `acp_sessions.drivers` across the blocking `driver.interrupt_target(...)`
     /// call.
