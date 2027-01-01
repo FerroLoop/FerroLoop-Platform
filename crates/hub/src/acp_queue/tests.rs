@@ -1289,3 +1289,96 @@ fn pre_dispatch_dispatch_authority_and_prepare_block_already_taken_claim_when_fe
         QueuedDeliveryState::Pending
     );
 }
+
+#[test]
+fn settle_rejected_fails_closed_busy_when_driver_is_closing_or_absent() {
+    let fixture = HostedQueueFixture::new();
+    let hub = &fixture.hub;
+    let driver = fixture.start();
+    let dyn_driver: Arc<dyn InteractiveSessionDriver> = driver.clone();
+    *driver.reconciliation_outcome.lock().unwrap() = TurnDeliveryOutcome::Rejected {
+        reason: "proved pre-execution rejection".into(),
+    };
+
+    // 1. Control: live non-closing driver with no permission fences -> Rejected sets is_busy=false.
+    fixture.enqueue(&driver, "control-rejected", None);
+    drain_scheduled(hub);
+    assert_eq!(
+        hub.session_queue(HOSTED_ID)[0].delivery_state,
+        QueuedDeliveryState::Unconfirmed
+    );
+    let mut ws_rx = hub.subscribe();
+    let claim = hub
+        .claim_acp_queue_head(HOSTED_ID, &driver.binding, false)
+        .expect("control unconfirmed claim");
+    claim.run_protected(Arc::clone(&dyn_driver));
+    drop(claim);
+    let control_event = std::iter::from_fn(|| ws_rx.try_recv().ok())
+        .find(|frame| frame.channel == "session" && frame.event == "queue_updated")
+        .expect("queue_updated broadcast for control reject");
+    assert_eq!(control_event.data["is_busy"], false);
+
+    // 2. Driver marked closing while reconcile is in flight (no fences latched) -> fails closed.
+    fixture.enqueue(&driver, "closing-rejected", None);
+    drain_scheduled(hub);
+    assert_eq!(
+        hub.session_queue(HOSTED_ID)[0].delivery_state,
+        QueuedDeliveryState::Unconfirmed
+    );
+    let mut ws_rx = hub.subscribe();
+    std::thread::scope(|scope| {
+        let (entered, entered_rx) = mpsc::channel();
+        let (release_tx, release) = mpsc::channel();
+        *driver.reconciliation_block.lock().unwrap() = Some(BlockedDriverCall { entered, release });
+        let claim = hub
+            .claim_acp_queue_head(HOSTED_ID, &driver.binding, false)
+            .expect("closing unconfirmed claim");
+        let worker_driver = Arc::clone(&dyn_driver);
+        scope.spawn(move || claim.run_protected(worker_driver));
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        hub.set_acp_driver_closing_for_test(HOSTED_ID, true);
+        release_tx.send(()).unwrap();
+    });
+    let closing_event = std::iter::from_fn(|| ws_rx.try_recv().ok())
+        .find(|frame| frame.channel == "session" && frame.event == "queue_updated")
+        .expect("queue_updated broadcast for closing driver reject");
+    assert_eq!(
+        closing_event.data["is_busy"], true,
+        "closing driver on Rejected settlement must fail closed to is_busy: true"
+    );
+    hub.set_acp_driver_closing_for_test(HOSTED_ID, false);
+
+    // 3. Driver removed (absent) while reconcile is in flight (no fences latched) -> fails closed.
+    fixture.enqueue(&driver, "absent-rejected", None);
+    drain_scheduled(hub);
+    assert_eq!(
+        hub.session_queue(HOSTED_ID)[0].delivery_state,
+        QueuedDeliveryState::Unconfirmed
+    );
+    let mut ws_rx = hub.subscribe();
+    std::thread::scope(|scope| {
+        let (entered, entered_rx) = mpsc::channel();
+        let (release_tx, release) = mpsc::channel();
+        *driver.reconciliation_block.lock().unwrap() = Some(BlockedDriverCall { entered, release });
+        let claim = hub
+            .claim_acp_queue_head(HOSTED_ID, &driver.binding, false)
+            .expect("absent unconfirmed claim");
+        let worker_driver = Arc::clone(&dyn_driver);
+        scope.spawn(move || claim.run_protected(worker_driver));
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        assert!(
+            hub.remove_exited_acp_driver(HOSTED_ID, &dyn_driver)
+                .is_some()
+        );
+        release_tx.send(()).unwrap();
+    });
+    let absent_event = std::iter::from_fn(|| ws_rx.try_recv().ok())
+        .find(|frame| frame.channel == "session" && frame.event == "queue_updated")
+        .expect("queue_updated broadcast for absent driver reject");
+    assert_eq!(
+        absent_event.data["is_busy"], true,
+        "absent driver on Rejected settlement must fail closed to is_busy: true"
+    );
+}

@@ -773,9 +773,13 @@ impl AcpDrainClaim {
         let permission_fenced = self
             .state
             .acp_driver(&item.session_id)
-            .is_some_and(|driver| {
+            .is_none_or(|driver| {
                 self.state
-                    .has_acp_uncertain_permission_fence(&item.session_id, &driver.binding())
+                    .acp_uncertain_permission_fences_for_binding(
+                        &item.session_id,
+                        &driver.binding(),
+                    )
+                    .is_none_or(|fences| !fences.is_empty())
             });
         self.state.broadcast(
             "session",

@@ -394,8 +394,9 @@ automatic draining of all queued follow-up prompts:
     `acp_uncertain_permission_fences` in `GET "$TARGET_HUB/api/v1/sessions"`), and queued
     `pending` Operator and Wire follow-ups stay held without auto-draining.
     - **Explicit recovery (Owner only):**
-      1. Inspect tool side effects and `uncertain_permission_fences` in
-         `GET "$TARGET_HUB/api/v1/sessions/:id/queue"` and `GET "$TARGET_HUB/api/v1/sessions"`.
+      1. Inspect tool side effects, `uncertain_permission_fences` in
+         `GET "$TARGET_HUB/api/v1/sessions/:id/queue"`, and `acp_uncertain_permission_fences` in
+         `GET "$TARGET_HUB/api/v1/sessions"`.
       2. Optionally cancel unwanted queued `pending` items via
          `DELETE "$TARGET_HUB/api/v1/sessions/:id/queue/:prompt_id"`.
       3. Either call `POST "$TARGET_HUB/api/v1/hosted-sessions/:id/restart"` (Owner only — cleanly

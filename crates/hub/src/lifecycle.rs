@@ -6606,6 +6606,9 @@ pub fn set_hosted_session_model<S: StateStore>(
     let Some(mut record) = find_hosted_session(store, keys)? else {
         return Ok(None);
     };
+    if record.session_protocol != SessionProtocolKind::Native {
+        return Err(acp_native_lifecycle_refusal());
+    }
     record.model = Some(model.to_string());
     // The API always sends the full model/level pair, so `None` means "no level": a stale one
     // (Claude `--effort high`, then a switch to `sonnet`) must not be relaunched on restart.
@@ -33276,5 +33279,61 @@ mod tests {
                 skipped.session_id
             );
         }
+    }
+
+    #[test]
+    fn set_hosted_session_model_refuses_acp_record_without_mutating_model_or_fences() {
+        let store = MemStore::default();
+        let mut rec = hosted_record("claude", "acp-model-guard", STATUS_RUNNING, true);
+        rec.session_protocol = SessionProtocolKind::AcpV1Stdio;
+        rec.acp_session_id = Some("acp-native-1".into());
+        rec.acp_generation = Some(1);
+        rec.model = Some("sonnet".into());
+        rec.thinking_level = Some("medium".into());
+        rec.acp_uncertain_permission_fences = vec![AcpUncertainPermissionFence {
+            key: AcpPermissionFenceKey {
+                hosted_session_id: rec.session_id.clone(),
+                vendor_session_id: "acp-native-1".into(),
+                agent_id: "acp-model-guard".into(),
+                generation: 1,
+                turn_id: "turn-1".into(),
+                permission_id: "perm-1".into(),
+                attempt_id: "att-1".into(),
+            },
+            decision: "allow_once".into(),
+            detail: "write-ahead fence latched".into(),
+            latched_at_ms: 1_700_000_000_000,
+        }];
+        persist_hosted_session(&store, &rec, "test").unwrap();
+
+        let err = set_hosted_session_model(
+            &store,
+            &[rec.session_id.as_str()],
+            "opus",
+            Some("high"),
+            "owner",
+        )
+        .expect_err("ACP record must refuse native set_hosted_session_model");
+        assert!(
+            matches!(
+                err,
+                LifecycleError::ProtocolConflict {
+                    code: "acp_managed_session",
+                    ..
+                }
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        let reloaded = get_hosted_session_by_id(&store, &rec.session_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reloaded.model.as_deref(), Some("sonnet"));
+        assert_eq!(reloaded.thinking_level.as_deref(), Some("medium"));
+        assert_eq!(
+            reloaded.acp_uncertain_permission_fences,
+            rec.acp_uncertain_permission_fences
+        );
+        assert_eq!(reloaded, rec);
     }
 }
