@@ -1565,15 +1565,40 @@ impl HubState {
     pub fn cached_discovery_snapshot(
         &self,
     ) -> Result<discovery::DiscoveryStoreSnapshot, StoreError> {
-        let store = self.open_store()?;
-        let mut snapshot = self.discovery_snapshots.get_or_load(
-            self.config.store_path.clone(),
-            Instant::now,
-            || Ok::<_, StoreError>(discovery::snapshot_discovery_store(&store)),
-        )?;
-        // A writer outside Hub can reserve a slot while discovery data is cached.
+        let mut opened_store = None;
+        let mut snapshot = self.cached_discovery_snapshot_with(|| {
+            let store = self.open_store()?;
+            let snapshot = discovery::snapshot_discovery_store(&store);
+            opened_store = Some(store);
+            Ok(snapshot)
+        })?;
+        // Reuse the cache loader's store on a miss. A hit still has to check for
+        // slots reserved by a writer outside Hub.
+        let store = match opened_store {
+            Some(store) => store,
+            None => self.open_store()?,
+        };
         snapshot.refresh_protocol_reservations(&store)?;
         Ok(snapshot)
+    }
+
+    /// The TTL-cached snapshot. The caller must refresh protocol reservations
+    /// with its existing store read before using this view.
+    pub(crate) fn cached_discovery_snapshot_base(
+        &self,
+    ) -> Result<discovery::DiscoveryStoreSnapshot, StoreError> {
+        self.cached_discovery_snapshot_with(|| {
+            let store = self.open_store()?;
+            Ok(discovery::snapshot_discovery_store(&store))
+        })
+    }
+
+    fn cached_discovery_snapshot_with(
+        &self,
+        load: impl FnOnce() -> Result<discovery::DiscoveryStoreSnapshot, StoreError>,
+    ) -> Result<discovery::DiscoveryStoreSnapshot, StoreError> {
+        self.discovery_snapshots
+            .get_or_load(self.config.store_path.clone(), Instant::now, load)
     }
 
     /// Remember the model an operator chose. `key` is the discovered session id when discovery

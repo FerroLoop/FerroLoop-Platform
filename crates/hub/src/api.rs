@@ -7173,6 +7173,21 @@ fn capture_codex_prompt_registration(
     }
 }
 
+fn ensure_known_prompt_route_protocol(
+    routes: &RouteTable,
+    persona: &str,
+) -> Result<(), LifecycleError> {
+    if routes.is_protocol_blocked(persona) {
+        return Err(LifecycleError::ProtocolConflict {
+            code: "unknown_session_protocol",
+            detail: format!(
+                "The route for `{persona}` uses an unsupported or invalid session protocol"
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn ensure_known_prompt_protocol(
     store: &impl fl_core::store::StateStore,
     routes: &RouteTable,
@@ -7182,18 +7197,7 @@ fn ensure_known_prompt_protocol(
 ) -> Result<(), LifecycleError> {
     let id = id.trim();
     let selector = persona.unwrap_or_else(|| id.rsplit(':').next().unwrap_or(id));
-    let check_persona = |persona: &str| {
-        if routes.is_protocol_blocked(persona) {
-            return Err(LifecycleError::ProtocolConflict {
-                code: "unknown_session_protocol",
-                detail: format!(
-                    "The route for `{persona}` uses an unsupported or invalid session protocol"
-                ),
-            });
-        }
-        Ok(())
-    };
-    check_persona(selector)?;
+    ensure_known_prompt_route_protocol(routes, selector)?;
     lifecycle::ensure_known_hosted_protocol(store, &[id], selector)?;
     // A native identifier may resolve to a hosted persona even when the reader
     // filters that persona out of the discovery results.
@@ -7202,7 +7206,7 @@ fn ensure_known_prompt_protocol(
             && (entry.route.matches_session_id(id)
                 || selected.is_some_and(|route| route == &entry.route))
         {
-            check_persona(name)?;
+            ensure_known_prompt_route_protocol(routes, name)?;
             lifecycle::ensure_known_hosted_protocol(store, &[], name)?;
         }
     }
@@ -7224,6 +7228,7 @@ fn dispatch_operator_prompt_route<T>(
     query: lifecycle::RouteQuery<'_>,
     antigravity_target: Option<&crate::PromptQueueTarget>,
     claim_owned: bool,
+    preflight: impl FnMut(Option<&fl_wire::identity::VendorRoute>) -> Result<(), LifecycleError>,
     mut send: impl FnMut(&fl_wire::identity::VendorRoute) -> Result<T, PushError>,
 ) -> Result<Option<Result<T, PushError>>, OperatorPromptError> {
     if let Some(target) = antigravity_target {
@@ -7263,11 +7268,14 @@ fn dispatch_operator_prompt_route<T>(
         )
         .map(Some)
     } else {
-        Ok(lifecycle::dispatch_with_rediscovery_typed(
+        lifecycle::dispatch_with_route_scan_checked(
             state.route_files(),
             query,
+            lifecycle::RouteScan::Persist,
+            preflight,
             send,
-        ))
+        )
+        .map_err(OperatorPromptError::Lifecycle)
     }
 }
 
@@ -7406,6 +7414,7 @@ fn dispatch_operator_prompt_with_intent_for_session(
         route_query,
         antigravity_target,
         claim.is_some(),
+        |route| recheck_prompt_protocol(state, session_id, persona, route),
         |route| {
             // A second attempt reports its own route and transport evidence.
             deferred_vendor_mismatch = false;
@@ -9400,23 +9409,16 @@ fn handle_post_session_prompt(
         .map(|(_, persona)| persona.as_str());
     let intended_vendor = hosted_identity.as_ref().map(|(vendor, _)| vendor.clone());
     let files = state.route_files();
-    let names = {
-        let Ok(store) = state.open_store() else {
-            return store_open_failure();
-        };
-        if let Err(error) = ensure_known_prompt_protocol(
-            &*store,
-            &files.load(),
-            session_id,
-            hosted_identity
-                .as_ref()
-                .map(|(_, persona)| persona.as_str()),
-            None,
-        ) {
-            return lifecycle_error_response(&error);
-        }
-        snapshot_discovery_names(&store)
-    };
+    let routes = files.load();
+    let hosted_persona = hosted_identity
+        .as_ref()
+        .map(|(_, persona)| persona.as_str());
+    let requested = session_id.trim();
+    let selector =
+        hosted_persona.unwrap_or_else(|| requested.rsplit(':').next().unwrap_or(requested));
+    if let Err(error) = ensure_known_prompt_route_protocol(&routes, selector) {
+        return lifecycle_error_response(&error);
+    }
     let source = files.primary();
     let managed_route = acp::is_managed_route(state, session_id);
     use fl_wire::vendor_adapter::{ClaudeRegistrationBinding, ClaudeRegistrationError};
@@ -9468,6 +9470,18 @@ fn handle_post_session_prompt(
         .as_ref()
         .map(|_| codex_route::VENDOR_ID.to_owned())
         .or(intended_vendor);
+
+    let names = {
+        let Ok(store) = state.open_store() else {
+            return store_open_failure();
+        };
+        if let Err(error) =
+            ensure_known_prompt_protocol(&*store, &routes, session_id, hosted_persona, None)
+        {
+            return lifecycle_error_response(&error);
+        }
+        snapshot_discovery_names(&store)
+    };
 
     let acp_record = acp::target(&names.acp_records, session_id);
     let acp_binding = if let Some(record) = acp_record {
@@ -18106,8 +18120,13 @@ default_target = "session:{native}"
             assert_eq!(admitted.route.route_pid(), Some(native_fixture.pid()));
             let query = session_route_query(Some("ferris"), native);
             let mut attempts = 0;
-            let result =
-                dispatch_operator_prompt_route(&state, query, Some(&target), false, |route| {
+            let result = dispatch_operator_prompt_route(
+                &state,
+                query,
+                Some(&target),
+                false,
+                |_| Ok(()),
+                |route| {
                     let VendorRoute::Agy {
                         conversation_id,
                         ls_address,
@@ -18140,7 +18159,8 @@ default_target = "session:{native}"
                         2 => Ok(()),
                         _ => panic!("only one pre-write retry is allowed"),
                     }
-                });
+                },
+            );
             assert_eq!(attempts, 2, "{result:?}");
             assert!(matches!(result, Ok(Some(Ok(())))), "{result:?}");
             assert_eq!(

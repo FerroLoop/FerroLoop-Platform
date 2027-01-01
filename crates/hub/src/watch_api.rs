@@ -49,7 +49,9 @@ use fl_watch::{
 use serde_json::json;
 
 use crate::auth::HubAuthority;
-use crate::discovery::{SessionQuotaUsage, TtlCache, lookup_sessions, quota_for_resolved_route};
+use crate::discovery::{
+    DiscoveryStoreSnapshot, SessionQuotaUsage, TtlCache, lookup_sessions, quota_for_resolved_route,
+};
 use crate::{DISCOVERY_SNAPSHOT_TTL, HttpRequest, HttpResponse, HubState};
 
 const SUMMARY: &str = "/api/v1/watch/summary";
@@ -278,9 +280,16 @@ pub(crate) fn discovered_quotas(state: &HubState) -> Vec<WatchQuotaWindow> {
     let Ok(snap) = state.cached_discovery_snapshot() else {
         return Vec::new();
     };
+    quotas_from_discovery_snapshot(state, &snap)
+}
+
+fn quotas_from_discovery_snapshot(
+    state: &HubState,
+    snap: &DiscoveryStoreSnapshot,
+) -> Vec<WatchQuotaWindow> {
     let home = state.config.home_override.as_deref();
     let mut out = Vec::new();
-    for s in lookup_sessions(&snap, state.route_files()) {
+    for s in lookup_sessions(snap, state.route_files()) {
         if s.source != "route" {
             continue;
         }
@@ -301,8 +310,8 @@ fn pid_is_alive(pid: u32) -> bool {
 }
 
 /// The shared `summary`/`alerts` snapshot: cached for [`WATCH_SNAPSHOT_TTL`] on `clock`, else
-/// the discovered quotas (first: discovery may open the store for its own snapshot) and one
-/// store read.
+/// the discovered quotas and one store read. A discovery cache miss opens its own store;
+/// refreshing protocol reservations shares Watch's store read.
 pub(crate) fn watch_snapshot(
     state: &HubState,
     clock: impl Fn() -> Instant,
@@ -311,12 +320,20 @@ pub(crate) fn watch_snapshot(
         .watch_caches
         .summary
         .get_or_load(state.config.store_path.clone(), clock, || {
-            let quotas = discovered_quotas(state);
+            let discovery = state.cached_discovery_snapshot_base().ok();
             let store = state
                 .open_store()
                 .map_err(|_| error(500, "failed to open store: store unavailable"))?;
+            let discovery = discovery.and_then(|mut snap| {
+                snap.refresh_protocol_reservations(&store)
+                    .ok()
+                    .map(|()| snap)
+            });
             let read = read_store_snapshot(&store, None).map_err(watch_error)?;
             drop(store);
+            let quotas = discovery
+                .as_ref()
+                .map_or_else(Vec::new, |snap| quotas_from_discovery_snapshot(state, snap));
             Ok(Arc::new(WatchSnapshot {
                 store: read,
                 quotas,

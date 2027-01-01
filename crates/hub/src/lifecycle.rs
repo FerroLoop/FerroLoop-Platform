@@ -7822,16 +7822,29 @@ pub(crate) fn lookup_saved_route(
     files: RouteFiles<'_>,
     query: RouteQuery<'_>,
 ) -> Option<VendorRoute> {
+    lookup_saved_route_checked(files, query, |_| Ok::<_, std::convert::Infallible>(()))
+        .unwrap_or_else(|error| match error {})
+}
+
+fn lookup_saved_route_checked<E>(
+    files: RouteFiles<'_>,
+    query: RouteQuery<'_>,
+    check: impl FnOnce(&VendorRoute) -> Result<(), E>,
+) -> Result<Option<VendorRoute>, E> {
     if !crate::discovery::saved_routes_fresh(files, Instant::now()) {
-        return None;
+        return Ok(None);
     }
-    route_in(&files.load(), query.persona, query.fallback_session_id)
-        .filter(|route| {
+    let Some(route) =
+        route_in(&files.load(), query.persona, query.fallback_session_id).filter(|route| {
             query
                 .session_id
                 .is_none_or(|id| route_serves_session(route, id))
         })
-        .filter(|route| route_looks_live(route, files.home_override))
+    else {
+        return Ok(None);
+    };
+    check(&route)?;
+    Ok(route_looks_live(&route, files.home_override).then_some(route))
 }
 
 /// Select a reset route without saving discovery or invalidating its cache. Unsupported saved
@@ -7997,25 +8010,51 @@ pub(crate) fn dispatch_with_route_scan<T>(
     files: RouteFiles<'_>,
     query: RouteQuery<'_>,
     scan: RouteScan,
-    mut send: impl FnMut(&VendorRoute) -> Result<T, PushError>,
+    send: impl FnMut(&VendorRoute) -> Result<T, PushError>,
 ) -> Option<Result<T, PushError>> {
-    let rescan = || scan.rescan(files, query);
-    let (route, from_saved) = match lookup_route_with_scan(files, query, scan)? {
-        RouteLookup::Saved(saved) if undeliverable(&saved).is_some() => {
-            (rescan().unwrap_or(saved), false)
-        }
-        RouteLookup::Saved(saved) => (saved, true),
-        RouteLookup::Scanned(scanned) => (scanned, false),
+    dispatch_with_route_scan_checked(
+        files,
+        query,
+        scan,
+        |_| Ok::<_, std::convert::Infallible>(()),
+        send,
+    )
+    .unwrap_or_else(|error| match error {})
+}
+
+/// Check admission before inspecting the selected saved route or scanning the host.
+/// The caller still validates any route again at the point of delivery.
+pub(crate) fn dispatch_with_route_scan_checked<T, E>(
+    files: RouteFiles<'_>,
+    query: RouteQuery<'_>,
+    scan: RouteScan,
+    mut preflight: impl FnMut(Option<&VendorRoute>) -> Result<(), E>,
+    mut send: impl FnMut(&VendorRoute) -> Result<T, PushError>,
+) -> Result<Option<Result<T, PushError>>, E> {
+    let saved = lookup_saved_route_checked(files, query, |route| preflight(Some(route)))?;
+    let mut rescan = |saved: Option<&VendorRoute>| -> Result<_, E> {
+        preflight(saved)?;
+        Ok(scan.rescan(files, query))
     };
-    Some(match send(&route) {
+    let (route, from_saved) = match saved {
+        Some(saved) if undeliverable(&saved).is_some() => {
+            (rescan(Some(&saved))?.unwrap_or(saved), false)
+        }
+        Some(saved) => (saved, true),
+        None => match rescan(None)? {
+            Some(scanned) => (scanned, false),
+            None => return Ok(None),
+        },
+    };
+    Ok(Some(match send(&route) {
         Err(PushError::NotConnected(refused)) if from_saved => {
-            match rescan().filter(|fresh| *fresh != route) {
+            match rescan(Some(&route))?.filter(|fresh| *fresh != route) {
                 Some(fresh) => send(&fresh),
                 None => Err(PushError::NotConnected(refused)),
             }
         }
         sent => sent,
-    })
+    }))
 }
 
 pub(crate) fn dispatch_with_rediscovery<T>(

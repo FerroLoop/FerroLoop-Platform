@@ -744,3 +744,94 @@ fn operator_prompt_rechecks_reservation_at_dispatch_after_admission() {
     assert!(fx.state.queued_session_keys().is_empty());
     assert_http_conflict(response);
 }
+
+#[cfg(unix)]
+#[test]
+fn operator_prompt_rechecks_reservation_before_saved_route_liveness() {
+    assert_prompt_protocol_blocks_host_preflight(true);
+}
+
+#[cfg(unix)]
+#[test]
+fn operator_prompt_rechecks_reservation_before_initial_rediscovery() {
+    assert_prompt_protocol_blocks_host_preflight(false);
+}
+
+#[cfg(unix)]
+fn assert_prompt_protocol_blocks_host_preflight(fresh: bool) {
+    use std::cell::Cell;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    use std::rc::Rc;
+
+    use crate::discovery::cost_counters::ROUTE_SCANS;
+
+    let fx = private_fixture();
+    let socket_path = fx.home.path().join("test-lifecycle-host.sock");
+    let listener = UnixListener::bind(&socket_path).unwrap();
+    std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let token_path = socket_path.with_extension("sock.token");
+    std::fs::write(&token_path, [7_u8; 32]).unwrap();
+    std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let route_path = fx.state.route_files().primary();
+    let mut routes = RouteTable::default();
+    routes.upsert_explicit(
+        PERSONA,
+        VendorRoute::Muse {
+            session_id: "preflight-session".into(),
+            cwd: None,
+            tmux_target: Some("Preflight:muse".into()),
+            tmux_pane: None,
+        },
+        fl_exec::stamp::now(),
+    );
+    routes.save(Some(&route_path)).unwrap();
+    if fresh {
+        crate::discovery::note_route_file_scan(fx.state.route_files(), std::time::Instant::now());
+    }
+    let route_bytes = std::fs::read(&route_path).unwrap();
+
+    let scans_at_dispatch = Rc::new(Cell::new(None));
+    let scans = scans_at_dispatch.clone();
+    let state = fx.state.clone();
+    crate::api::before_next_prompt_dispatch(move || {
+        assert_eq!(
+            crate::discovery::saved_routes_fresh(state.route_files(), std::time::Instant::now()),
+            fresh,
+        );
+        scans.set(Some(ROUTE_SCANS.with(Cell::get)));
+        let mut raw = hosted_value(FOREIGN_ID);
+        raw["session_protocol"] = json!("future_v2");
+        let store = state.open_store().unwrap();
+        put_row(&*store, &lifecycle::hosted_session_slug(FOREIGN_ID), raw);
+    });
+    let env = lifecycle::LifecycleEnv::new(Some(fx.home.path()));
+    let response =
+        lifecycle::with_lifecycle_fences(&env, &[PERSONA.into()], "operator-prompt-test", |_| {
+            Ok(handle_http_request(
+                &fx.state,
+                &owner_request("POST", "/api/v1/sessions/preflight-session/prompt").with_json_body(
+                    &json!({
+                        "prompt": "must not probe the saved route",
+                        "send_now": true,
+                    }),
+                ),
+            ))
+        })
+        .unwrap();
+
+    assert!(
+        scans_at_dispatch.get().is_some(),
+        "must reach the dispatch hook"
+    );
+    assert_eq!(
+        listener.accept().err().map(|e| e.kind()),
+        Some(std::io::ErrorKind::WouldBlock),
+        "the saved Native liveness check must not connect to Host"
+    );
+    assert_eq!(Some(ROUTE_SCANS.with(Cell::get)), scans_at_dispatch.get());
+    assert_eq!(std::fs::read(route_path).unwrap(), route_bytes);
+    assert!(fx.state.queued_session_keys().is_empty());
+    assert_http_conflict(response);
+}
