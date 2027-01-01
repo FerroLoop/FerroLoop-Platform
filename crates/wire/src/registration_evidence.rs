@@ -6,16 +6,15 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
 use serde_json::Value;
 
 use crate::identity::{
-    RouteEntry, RouteTable, VendorRoute, extract_unsupported_route_protocols, normalize_persona,
+    RouteEntry, RouteTable, extract_unsupported_route_protocols, normalize_persona,
     parse_hosted_identity, persisted, route_entry_proven_live, validate_typed_route_entries,
 };
 
 const INVALID_SOURCE: &str = "invalid registration source; re-register and resubmit";
-const BLOCKED_REGISTRATION: &str = "registration uses an unsupported session protocol";
+pub(crate) const BLOCKED_REGISTRATION: &str = "registration uses an unsupported session protocol";
 
 struct RegistrationSource {
     table: RouteTable,
@@ -39,19 +38,24 @@ fn strict_table(source: &Path) -> Result<RegistrationSource, &'static str> {
     // participate in registration selection.
     let mut blocked_native_ids = BTreeSet::new();
     let blocked = extract_unsupported_route_protocols(&mut value, versioned, true, |route| {
-        if versioned {
-            if let Some(id) = route["native_id"].as_str() {
-                blocked_native_ids.insert(id.trim().to_owned());
-            }
-        } else if let Ok(route) = VendorRoute::deserialize(route)
-            && let Some((_, id)) = route.session_identity()
-        {
-            blocked_native_ids.insert(id.to_owned());
-        } else if route["kind"].as_str() == Some("hub_managed")
-            && let Some(id) = route["native_session_id"].as_str()
-        {
-            blocked_native_ids.insert(id.trim().to_owned());
-        }
+        let native_fields: &[&str] = if versioned {
+            &["native_id"]
+        } else {
+            &[
+                "session_id",
+                "thread_id",
+                "conversation_id",
+                "native_session_id",
+            ]
+        };
+        blocked_native_ids.extend(
+            native_fields
+                .iter()
+                .filter_map(|field| route[*field].as_str())
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned),
+        );
     })
     .map_err(|_| INVALID_SOURCE)?;
     let table = if versioned {
@@ -72,6 +76,7 @@ fn strict_table(source: &Path) -> Result<RegistrationSource, &'static str> {
 pub enum RegistrationError {
     Source(&'static str),
     Refused(&'static str),
+    UnknownSessionProtocol,
 }
 impl From<&'static str> for RegistrationError {
     fn from(message: &'static str) -> Self {
@@ -82,6 +87,7 @@ impl fmt::Display for RegistrationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Source(message) | Self::Refused(message) => f.write_str(message),
+            Self::UnknownSessionProtocol => f.write_str(BLOCKED_REGISTRATION),
         }
     }
 }
@@ -126,7 +132,7 @@ impl RegistrationBinding {
                 .as_ref()
                 .is_some_and(|(_, persona)| table.is_protocol_blocked(persona))
         {
-            return Err(BLOCKED_REGISTRATION.into());
+            return Err(RegistrationError::UnknownSessionProtocol);
         }
         let mut found = Vec::new();
         for (key, entry) in &table.entries {
@@ -211,7 +217,7 @@ impl RegistrationBinding {
             blocked_native_ids,
         } = strict_table(source).map_err(RegistrationError::Source)?;
         if table.is_protocol_blocked(persona) || blocked_native_ids.contains(native_id) {
-            return Err(BLOCKED_REGISTRATION.into());
+            return Err(RegistrationError::UnknownSessionProtocol);
         }
         // Find every full-intent collision before checking vendor or invoking policy.
         let mut candidates = table.entries.into_iter().filter(|(key, entry)| {
@@ -364,14 +370,14 @@ mod tests {
                 assert!(
                     matches!(
                         ClaudeRegistrationBinding::from_intent(source.clone(), intent),
-                        Err(RegistrationError::Refused(_))
+                        Err(RegistrationError::UnknownSessionProtocol)
                     ),
                     "{versioned} {intent}"
                 );
             }
             assert!(matches!(
                 ClaudeRegistrationBinding::acquire(source.clone(), ada_id, "ada"),
-                Err(RegistrationError::Refused(_))
+                Err(RegistrationError::UnknownSessionProtocol)
             ));
             let healthy = ClaudeRegistrationBinding::from_intent(source.clone(), "claude:bea")
                 .unwrap()
@@ -386,14 +392,14 @@ mod tests {
                 assert!(
                     matches!(
                         ClaudeRegistrationBinding::from_intent(source.clone(), intent),
-                        Err(RegistrationError::Refused(_))
+                        Err(RegistrationError::UnknownSessionProtocol)
                     ),
                     "{versioned} alias {intent}"
                 );
             }
             assert!(matches!(
                 healthy.revalidate(),
-                Err(RegistrationError::Refused(_))
+                Err(RegistrationError::UnknownSessionProtocol)
             ));
         }
     }

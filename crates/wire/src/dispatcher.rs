@@ -7836,6 +7836,9 @@ fn check_bound_claude_registration(
     binding.revalidate().map_err(|error| match error {
         ClaudeRegistrationError::Source(reason) => BoundClaudeCheckError::Unavailable(reason),
         ClaudeRegistrationError::Refused(reason) => BoundClaudeCheckError::Refused(reason),
+        ClaudeRegistrationError::UnknownSessionProtocol => {
+            BoundClaudeCheckError::Refused(crate::registration_evidence::BLOCKED_REGISTRATION)
+        }
     })
 }
 
