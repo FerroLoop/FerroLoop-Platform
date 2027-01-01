@@ -18,6 +18,11 @@ import type {
 const MAX_TRACKED_SESSIONS = 64;
 const MAX_RETIRED_EPOCHS = 64;
 const MAX_SEEN_ENTRY_KEYS = 512;
+const MAX_SEEN_KEYLESS_SIGNATURES = 512;
+
+function keylessTurnSignature(turn: TranscriptTurn): string {
+  return `${turn.created_at ?? ""}\0${turn.role}\0${turn.content}`;
+}
 
 function trimOrNull(value: unknown): string | null {
   if (typeof value !== "string") return null;
@@ -35,8 +40,12 @@ function finiteNonNegativeIntOrNull(value: unknown): number | null {
 /**
  * Stable display key for a rendered transcript turn row.
  * Uses the Hub-issued opaque `entry_key` on ACP turns so DOM nodes remain mounted across
- * streaming chunk updates and tail eviction (where `turn.index` shifts); falls back to the
- * legacy native `${index}-${created_at}` key when `entry_key` is absent.
+ * streaming chunk updates and tail eviction (where `turn.index` shifts); falls back to
+ * `${index}-${created_at}` when `entry_key` is absent (including native turns and ACP turns
+ * whose `entry_key` was omitted due to absent/empty or ambiguous duplicate raw source keys).
+ * Because Hub assigns distinct `index` values within each snapshot and opaque keys carry the
+ * `acp-turn-` prefix, mixed keyed and keyless turns remain uniquely keyed even when
+ * `created_at` is `null`.
  */
 export function getTranscriptTurnKey(turn: TranscriptTurn): string {
   const entryKey = trimOrNull(turn.entry_key);
@@ -71,6 +80,8 @@ export interface AcpSessionIncarnationState {
   sessionProtocol: SessionProtocolKind | null;
   acpSessionId: string | null;
   currentEpoch: string | null;
+  /** Last explicit `acp_transcript_epoch` observed from `/sessions` (or props); `undefined` until explicitly observed. */
+  lastObservedSessionEpoch: string | null | undefined;
   watermark: AcpTranscriptWatermark | null;
   /** Epochs already superseded for this session; late responses carrying them are rejected. */
   retiredEpochs: Set<string>;
@@ -111,6 +122,7 @@ function getOrCreateSessionState(
     sessionProtocol: null,
     acpSessionId: null,
     currentEpoch: null,
+    lastObservedSessionEpoch: undefined,
     watermark: null,
     retiredEpochs: new Set<string>(),
   };
@@ -205,6 +217,7 @@ export function observeSessionIncarnation(
     state.sessionProtocol = nextProtocol;
     state.acpSessionId = nextAcpSessionId;
     state.currentEpoch = nextProtocol === "acp_v1_stdio" ? rawNextEpoch : null;
+    state.lastObservedSessionEpoch = hasExplicitEpoch ? rawNextEpoch : undefined;
     return { changed: true, effectiveEpoch: state.currentEpoch };
   }
 
@@ -231,6 +244,11 @@ export function observeSessionIncarnation(
     } else {
       state.currentEpoch = null;
     }
+    state.lastObservedSessionEpoch = hasExplicitEpoch
+      ? rawNextEpoch && isSessionEpochRetired(state, rawNextEpoch)
+        ? null
+        : rawNextEpoch
+      : undefined;
     return { changed: true, effectiveEpoch: state.currentEpoch };
   }
 
@@ -244,6 +262,9 @@ export function observeSessionIncarnation(
 
   if (nextProtocol !== "acp_v1_stdio" && state.sessionProtocol !== "acp_v1_stdio") {
     state.currentEpoch = null;
+    if (hasExplicitEpoch) {
+      state.lastObservedSessionEpoch = rawNextEpoch;
+    }
     return { changed: false, effectiveEpoch: null };
   }
 
@@ -252,18 +273,26 @@ export function observeSessionIncarnation(
   }
 
   if (rawNextEpoch === null) {
-    // Session explicitly reports no live ACP driver (stopped).
-    if (state.currentEpoch !== null || state.watermark !== null) {
+    const hadObservedLiveSessionEpoch =
+      typeof state.lastObservedSessionEpoch === "string" &&
+      state.lastObservedSessionEpoch.length > 0;
+    state.lastObservedSessionEpoch = null;
+    if (hadObservedLiveSessionEpoch) {
+      // `/sessions` previously observed a live epoch and now explicitly transitioned
+      // `non-null -> null` (session stopped): retire the superseded epoch and clear watermark.
       retireSessionEpoch(state, state.currentEpoch);
       retireSessionEpoch(state, state.watermark?.transcriptEpoch);
       state.currentEpoch = null;
       state.watermark = null;
       return { changed: true, effectiveEpoch: null };
     }
-    return { changed: false, effectiveEpoch: null };
+    // Unchanged stale `null` (or `undefined -> null`) while `/transcript` may have already
+    // discovered a live epoch ahead of `/sessions` — preserve `state.currentEpoch`.
+    return { changed: false, effectiveEpoch: state.currentEpoch };
   }
 
   if (rawNextEpoch === state.currentEpoch) {
+    state.lastObservedSessionEpoch = rawNextEpoch;
     return { changed: false, effectiveEpoch: state.currentEpoch };
   }
 
@@ -276,6 +305,7 @@ export function observeSessionIncarnation(
   retireSessionEpoch(state, state.currentEpoch);
   retireSessionEpoch(state, state.watermark?.transcriptEpoch);
   state.currentEpoch = rawNextEpoch;
+  state.lastObservedSessionEpoch = rawNextEpoch;
   state.watermark = null;
   return { changed: true, effectiveEpoch: rawNextEpoch };
 }
@@ -560,6 +590,16 @@ export interface AcpSeenCursor {
   lastSeenEntryKey: string | null;
   /** Bounded set of seen user-directed assistant `entry_key`s in this epoch. */
   seenEntryKeys: string[];
+  /**
+   * Count of keyless user-directed assistant turns observed strictly after `lastSeenEntryKey`
+   * when `lastSeenEntryKey` is present in the snapshot (0 otherwise).
+   */
+  seenKeylessAfterAnchor: number;
+  /**
+   * Bounded multiset counts of seen keyless user-directed assistant turn signatures observed
+   * strictly after `lastSeenEntryKey` (or across the snapshot when no anchor is present).
+   */
+  seenKeylessCounts: Record<string, number>;
 }
 
 export interface AcpSeenIdentity {
@@ -577,10 +617,32 @@ export function sameAcpSeenIdentity(a: AcpSeenIdentity | null | undefined, b: Ac
   );
 }
 
+export function sameAcpSeenCursor(
+  a: AcpSeenCursor | null | undefined,
+  b: AcpSeenCursor | null | undefined,
+): boolean {
+  if (!a || !b) return a === b;
+  if (!sameAcpSeenIdentity(a, b)) return false;
+  if (a.lastSeenEntryKey !== b.lastSeenEntryKey) return false;
+  if (a.seenKeylessAfterAnchor !== b.seenKeylessAfterAnchor) return false;
+  if (a.seenEntryKeys.length !== b.seenEntryKeys.length) return false;
+  for (let i = 0; i < a.seenEntryKeys.length; i += 1) {
+    if (a.seenEntryKeys[i] !== b.seenEntryKeys[i]) return false;
+  }
+  const aKeys = Object.keys(a.seenKeylessCounts);
+  const bKeys = Object.keys(b.seenKeylessCounts);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const key of aKeys) {
+    if (a.seenKeylessCounts[key] !== b.seenKeylessCounts[key]) return false;
+  }
+  return true;
+}
+
 /**
  * Returns unseen user-directed assistant turns for an ACP transcript, resilient to tail eviction
- * where `turn.index` shifts down (and even when `lastSeenEntryKey` itself was evicted out of the
- * sliding window).
+ * where `turn.index` shifts down (even when `lastSeenEntryKey` itself was evicted out of the
+ * sliding window) and to ACP turns whose `entry_key` was omitted (absent/empty or ambiguous
+ * duplicate raw source key).
  *
  * Returns `[]` if no baseline cursor exists yet for this incarnation (first observation establishes
  * the baseline without badging historical turns).
@@ -599,20 +661,50 @@ export function getUnseenAcpAssistantTurns(
       (turn) => trimOrNull(turn.entry_key) === cursor.lastSeenEntryKey,
     );
     if (anchorIdx >= 0) {
-      return turns.slice(anchorIdx + 1).filter((turn) => {
-        if (!isUserDirectedAssistant(turn)) return false;
+      let remainingKeylessAfterAnchor = cursor.seenKeylessAfterAnchor ?? 0;
+      const unseen: TranscriptTurn[] = [];
+      for (const turn of turns.slice(anchorIdx + 1)) {
+        if (!isUserDirectedAssistant(turn)) continue;
         const key = trimOrNull(turn.entry_key);
-        return key ? !seenSet.has(key) : true;
-      });
+        if (key) {
+          if (!seenSet.has(key)) {
+            unseen.push(turn);
+          }
+        } else if (remainingKeylessAfterAnchor > 0) {
+          remainingKeylessAfterAnchor -= 1;
+        } else {
+          unseen.push(turn);
+        }
+      }
+      return unseen;
     }
   }
-  // Either baseline was established at 0 assistant turns (`lastSeenEntryKey === null`),
+  // Either baseline was established without keyed assistant turns (`lastSeenEntryKey === null`),
   // or `lastSeenEntryKey` itself was tail-evicted from the window in this same epoch.
-  return turns.filter((turn) => {
-    if (!isUserDirectedAssistant(turn)) return false;
+  const remainingKeylessCounts: Record<string, number> = {
+    ...(cursor.seenKeylessCounts ?? {}),
+  };
+  const unseen: TranscriptTurn[] = [];
+  for (const turn of turns) {
+    if (!isUserDirectedAssistant(turn)) continue;
     const key = trimOrNull(turn.entry_key);
-    return key ? !seenSet.has(key) : true;
-  });
+    if (key) {
+      if (!seenSet.has(key)) {
+        unseen.push(turn);
+      }
+    } else {
+      const sig = keylessTurnSignature(turn);
+      const remaining = Object.prototype.hasOwnProperty.call(remainingKeylessCounts, sig)
+        ? remainingKeylessCounts[sig]
+        : 0;
+      if (remaining > 0) {
+        remainingKeylessCounts[sig] = remaining - 1;
+      } else {
+        unseen.push(turn);
+      }
+    }
+  }
+  return unseen;
 }
 
 export function countUnseenAcpAssistantTurns(
@@ -625,7 +717,7 @@ export function countUnseenAcpAssistantTurns(
 
 /**
  * Builds an updated `AcpSeenCursor` marking all currently visible user-directed assistant turns
- * as seen for the given incarnation identity.
+ * (both keyed and keyless) as seen for the given incarnation identity.
  */
 export function markAcpTurnsSeen(
   identity: AcpSeenIdentity,
@@ -656,12 +748,45 @@ export function markAcpTurnsSeen(
       ? seenOrder.slice(seenOrder.length - MAX_SEEN_ENTRY_KEYS)
       : seenOrder;
 
+  const anchorIdx =
+    lastSeenEntryKey !== null
+      ? turns.findIndex((turn) => trimOrNull(turn.entry_key) === lastSeenEntryKey)
+      : -1;
+  const keylessSlice = anchorIdx >= 0 ? turns.slice(anchorIdx + 1) : turns;
+
+  let seenKeylessAfterAnchor = 0;
+  const seenKeylessCounts: Record<string, number> = {};
+  const keylessSigOrder: string[] = [];
+  for (const turn of keylessSlice) {
+    if (!isUserDirectedAssistant(turn)) continue;
+    if (trimOrNull(turn.entry_key) !== null) continue;
+    if (anchorIdx >= 0) {
+      seenKeylessAfterAnchor += 1;
+    }
+    const sig = keylessTurnSignature(turn);
+    if (!Object.prototype.hasOwnProperty.call(seenKeylessCounts, sig)) {
+      keylessSigOrder.push(sig);
+      seenKeylessCounts[sig] = 1;
+    } else {
+      seenKeylessCounts[sig] += 1;
+    }
+  }
+
+  if (keylessSigOrder.length > MAX_SEEN_KEYLESS_SIGNATURES) {
+    const evictCount = keylessSigOrder.length - MAX_SEEN_KEYLESS_SIGNATURES;
+    for (let i = 0; i < evictCount; i += 1) {
+      delete seenKeylessCounts[keylessSigOrder[i]];
+    }
+  }
+
   return {
     sessionId: identity.sessionId,
     acpSessionId: identity.acpSessionId,
     transcriptEpoch: identity.transcriptEpoch,
     lastSeenEntryKey,
     seenEntryKeys: trimmedKeys,
+    seenKeylessAfterAnchor,
+    seenKeylessCounts,
   };
 }
 

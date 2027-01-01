@@ -730,12 +730,14 @@ export interface DiscoveredSessionSummary {
   acp_operation_support?: InteractiveOperationSupport | null;
   /** Live ACP context/turn usage snapshot when `session_protocol === "acp_v1_stdio"`. */
   acp_usage?: InteractiveUsageSnapshot | null;
-  /** Operational dispatch gate reported on ACP rows in `/api/v1/sessions`. */
+  /** Operational dispatch gate reported on ACP rows in `/api/v1/sessions` (omitted when `queue_unavailable: true`). */
   is_busy?: boolean;
-  /** Observed agent activity independent of the dispatch gate on ACP rows in `/api/v1/sessions`. */
+  /** Observed agent activity independent of the dispatch gate on ACP rows in `/api/v1/sessions` (omitted when `queue_unavailable: true`). */
   is_working?: boolean;
-  /** Whether an in-flight ACP prompt delivery is unconfirmed on `/api/v1/sessions`. */
+  /** Whether an in-flight ACP prompt delivery is unconfirmed on `/api/v1/sessions` (omitted when `queue_unavailable: true`). */
   in_flight_unconfirmed?: boolean;
+  /** True when the operator-queue journal is unavailable on ACP rows in `/api/v1/sessions` (Hub omits `is_busy`, `is_working`, and `in_flight_unconfirmed`). */
+  queue_unavailable?: boolean;
   /** Actionable pending ACP permission prompts when `session_protocol === "acp_v1_stdio"`. */
   acp_pending_permissions?: InteractivePendingPermission[];
   /** Whether uncertain permission fences are latched for this ACP session. */

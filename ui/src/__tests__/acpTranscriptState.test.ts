@@ -12,6 +12,7 @@ import {
   markAcpTurnsSeen,
   observeSessionIncarnation,
   parseUncertainPermissionFences,
+  sameAcpSeenCursor,
 } from "../lib/acpTranscriptState";
 import {
   extractTranscriptUnavailableReason,
@@ -493,5 +494,210 @@ describe("ACP transcript state helpers", () => {
     expect(fences[0].key.permission_id).toBe("perm-99");
     expect(extractUncertainPermissionFencesCount(2, fences)).toBe(2);
     expect(extractUncertainPermissionFencesCount(undefined, fences)).toBe(1);
+  });
+
+  it("preserves a live epoch discovered by /transcript ahead of stale /sessions acp_transcript_epoch: null, then retires it on genuine non-null -> null stop", () => {
+    const tracker = createAcpIncarnationTracker();
+
+    // 1. Stopped / cold-boot ACP session initially observed with acp_transcript_epoch: null.
+    expect(
+      observeSessionIncarnation(tracker, {
+        sessionId: "hosted-cold",
+        sessionProtocol: "acp_v1_stdio",
+        acpSessionId: "acp-cold-1",
+        acpTranscriptEpoch: null,
+      }),
+    ).toEqual({ changed: true, effectiveEpoch: null });
+    expect(tracker.sessions.get("hosted-cold")?.lastObservedSessionEpoch).toBeNull();
+
+    // 2. /transcript 200 discovers live "epoch-live" ahead of /sessions.
+    const discovered = evaluateAcpTranscriptResponse(
+      tracker,
+      {
+        sessionId: "hosted-cold",
+        sessionProtocol: "acp_v1_stdio",
+        acpSessionId: "acp-cold-1",
+        acpTranscriptEpoch: null,
+      },
+      {
+        session_id: "hosted-cold",
+        resolved_session_id: "hosted-cold",
+        acp_session_id: "acp-cold-1",
+        transcript_epoch: "epoch-live",
+        transcript_availability: "available",
+        transcript_revision: 1,
+        turns: [makeTurn(0, "assistant", "Cold boot reply", { entry_key: "acp-turn-cold-1" })],
+      },
+    );
+    expect(discovered.accepted).toBe(true);
+    expect(tracker.sessions.get("hosted-cold")?.currentEpoch).toBe("epoch-live");
+    expect(tracker.sessions.get("hosted-cold")?.lastObservedSessionEpoch).toBeNull();
+
+    // 3. Immediate re-render still carrying stale acp_transcript_epoch: null MUST NOT wipe or retire "epoch-live".
+    expect(
+      observeSessionIncarnation(tracker, {
+        sessionId: "hosted-cold",
+        sessionProtocol: "acp_v1_stdio",
+        acpSessionId: "acp-cold-1",
+        acpTranscriptEpoch: null,
+      }),
+    ).toEqual({ changed: false, effectiveEpoch: "epoch-live" });
+    expect(tracker.sessions.get("hosted-cold")?.retiredEpochs.has("epoch-live")).toBe(false);
+    expect(tracker.sessions.get("hosted-cold")?.watermark?.transcriptEpoch).toBe("epoch-live");
+
+    // 4. Subsequent /sessions catch-up reporting "epoch-live" keeps it live and records lastObservedSessionEpoch.
+    expect(
+      observeSessionIncarnation(tracker, {
+        sessionId: "hosted-cold",
+        sessionProtocol: "acp_v1_stdio",
+        acpSessionId: "acp-cold-1",
+        acpTranscriptEpoch: "epoch-live",
+      }),
+    ).toEqual({ changed: false, effectiveEpoch: "epoch-live" });
+    expect(tracker.sessions.get("hosted-cold")?.lastObservedSessionEpoch).toBe("epoch-live");
+
+    // 5. Later genuine stop ("epoch-live" -> null) MUST retire "epoch-live" and reject late reads.
+    expect(
+      observeSessionIncarnation(tracker, {
+        sessionId: "hosted-cold",
+        sessionProtocol: "acp_v1_stdio",
+        acpSessionId: "acp-cold-1",
+        acpTranscriptEpoch: null,
+      }),
+    ).toEqual({ changed: true, effectiveEpoch: null });
+    expect(tracker.sessions.get("hosted-cold")?.retiredEpochs.has("epoch-live")).toBe(true);
+    expect(
+      evaluateAcpTranscriptResponse(
+        tracker,
+        {
+          sessionId: "hosted-cold",
+          sessionProtocol: "acp_v1_stdio",
+          acpSessionId: "acp-cold-1",
+          acpTranscriptEpoch: null,
+        },
+        {
+          session_id: "hosted-cold",
+          resolved_session_id: "hosted-cold",
+          acp_session_id: "acp-cold-1",
+          transcript_epoch: "epoch-live",
+          transcript_availability: "available",
+          transcript_revision: 5,
+          turns: [],
+        },
+      ),
+    ).toEqual({ accepted: false, reason: "retired_epoch" });
+
+    // 6. Also verify undefined -> null after a 503 discovers "epoch-503" ahead of /sessions does not retire it.
+    const errRes = evaluateAcpTranscriptError(
+      tracker,
+      {
+        sessionId: "hosted-503",
+        sessionProtocol: "acp_v1_stdio",
+        acpSessionId: "acp-503-1",
+      },
+      {
+        code: "transcript_unavailable",
+        reason: "unstable_or_unreadable",
+        resolved_session_id: "hosted-503",
+        acp_session_id: "acp-503-1",
+        transcript_epoch: "epoch-503",
+      },
+    );
+    expect(errRes.accepted).toBe(true);
+    expect(
+      observeSessionIncarnation(tracker, {
+        sessionId: "hosted-503",
+        sessionProtocol: "acp_v1_stdio",
+        acpSessionId: "acp-503-1",
+        acpTranscriptEpoch: null,
+      }),
+    ).toEqual({ changed: false, effectiveEpoch: "epoch-503" });
+    expect(tracker.sessions.get("hosted-503")?.retiredEpochs.has("epoch-503")).toBe(false);
+  });
+
+  it("handles mixed keyed + keyless and all-keyless ACP turns with unique display keys and accurate unread cursors", () => {
+    const mixedTurns = [
+      makeTurn(0, "user", "hi", { entry_key: "acp-turn-0001" }),
+      makeTurn(1, "assistant", "keyed reply 1", { entry_key: "acp-turn-0002" }),
+      // Ambiguous duplicate raw source keys omitted by Hub PR #785 (created_at: null).
+      makeTurn(2, "assistant", "keyless dup 1"),
+      makeTurn(3, "assistant", "keyless dup 2"),
+    ];
+    const displayKeys = mixedTurns.map((turn) => getTranscriptTurnKey(turn));
+    expect(new Set(displayKeys).size).toBe(mixedTurns.length);
+    expect(displayKeys).toEqual(["acp-turn-0001", "acp-turn-0002", "2-", "3-"]);
+
+    const identity = {
+      sessionId: "hosted-mixed",
+      acpSessionId: "acp-mixed-1",
+      transcriptEpoch: "epoch-1",
+    };
+    const cursor1 = markAcpTurnsSeen(identity, mixedTurns, undefined, isUserDirected);
+    expect(cursor1.lastSeenEntryKey).toBe("acp-turn-0002");
+    expect(cursor1.seenKeylessAfterAnchor).toBe(2);
+    // Viewing clears unread to 0 (keyless turns are NOT stuck unread).
+    expect(countUnseenAcpAssistantTurns(mixedTurns, cursor1, isUserDirected)).toBe(0);
+
+    // Subsequent new keyless turn (even with identical text to a seen keyless turn!) increments unread to 1.
+    const withNewKeyless = [
+      ...mixedTurns,
+      makeTurn(4, "assistant", "keyless dup 2"),
+    ];
+    expect(countUnseenAcpAssistantTurns(withNewKeyless, cursor1, isUserDirected)).toBe(1);
+
+    // Subsequent new keyed turn increments unread to 2 without double-counting already-seen keyless turns.
+    const withNewKeylessAndKeyed = [
+      ...withNewKeyless,
+      makeTurn(5, "assistant", "keyed reply 2", { entry_key: "acp-turn-0003" }),
+    ];
+    expect(countUnseenAcpAssistantTurns(withNewKeylessAndKeyed, cursor1, isUserDirected)).toBe(2);
+
+    // Anchor tail eviction: acp-turn-0002 is evicted, leaving seen keyless turns + 1 new keyless + 1 new keyed.
+    const afterAnchorEviction = [
+      makeTurn(0, "assistant", "keyless dup 1"),
+      makeTurn(1, "assistant", "keyless dup 2"),
+      makeTurn(2, "assistant", "keyless dup 2"),
+      makeTurn(3, "assistant", "keyed reply 2", { entry_key: "acp-turn-0003" }),
+    ];
+    expect(countUnseenAcpAssistantTurns(afterAnchorEviction, cursor1, isUserDirected)).toBe(2);
+
+    // Viewing updates cursor and clears unread back to 0.
+    const cursor2 = markAcpTurnsSeen(identity, withNewKeyless, cursor1, isUserDirected);
+    expect(sameAcpSeenCursor(cursor1, cursor2)).toBe(false);
+    expect(countUnseenAcpAssistantTurns(withNewKeyless, cursor2, isUserDirected)).toBe(0);
+
+    // All-keyless ACP transcript: baseline clears unread to 0; new keyless turn increments to 1; viewing clears to 0.
+    const allKeylessBaseline = [
+      makeTurn(0, "user", "start"),
+      makeTurn(1, "assistant", "keyless one"),
+    ];
+    const keylessIdentity = {
+      sessionId: "hosted-keyless",
+      acpSessionId: "acp-keyless-1",
+      transcriptEpoch: "epoch-k1",
+    };
+    const keylessCursor = markAcpTurnsSeen(
+      keylessIdentity,
+      allKeylessBaseline,
+      undefined,
+      isUserDirected,
+    );
+    expect(keylessCursor.lastSeenEntryKey).toBeNull();
+    expect(countUnseenAcpAssistantTurns(allKeylessBaseline, keylessCursor, isUserDirected)).toBe(0);
+
+    const allKeylessNext = [
+      ...allKeylessBaseline,
+      makeTurn(2, "assistant", "keyless two"),
+    ];
+    expect(countUnseenAcpAssistantTurns(allKeylessNext, keylessCursor, isUserDirected)).toBe(1);
+
+    const keylessCursor2 = markAcpTurnsSeen(
+      keylessIdentity,
+      allKeylessNext,
+      keylessCursor,
+      isUserDirected,
+    );
+    expect(sameAcpSeenCursor(keylessCursor, keylessCursor2)).toBe(false);
+    expect(countUnseenAcpAssistantTurns(allKeylessNext, keylessCursor2, isUserDirected)).toBe(0);
   });
 });
