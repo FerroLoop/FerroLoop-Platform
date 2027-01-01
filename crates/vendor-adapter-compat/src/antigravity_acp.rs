@@ -10,13 +10,14 @@ use ferrohost_antigravity_acp_protocol::{
 };
 use fl_core::permissions::Posture;
 use fl_core::vendor_adapter::{
-    Adapter, AdapterIdentityBinding, AdapterReadiness, InteractiveConfigAxis,
-    InteractiveConfigOption, InteractiveLaunchRequest, InteractiveOperationCapability,
-    InteractiveOperationSupport, InteractivePendingPermission, InteractiveResumeMode,
-    InteractiveResumeRequest, InteractiveSessionConfig, InteractiveSessionDriver,
-    InteractiveSessionFactory, InteractiveUsageSnapshot, PermissionRespondResult,
-    PermissionResponder, PermissionResponse, SessionObserver, TurnDelivery, TurnDeliveryOutcome,
-    TurnInterrupt, TurnReconciliation, TurnRequest, VendorAdapterError,
+    ActiveInterruptTarget, Adapter, AdapterIdentityBinding, AdapterReadiness,
+    InteractiveConfigAxis, InteractiveConfigOption, InteractiveLaunchRequest,
+    InteractiveOperationCapability, InteractiveOperationSupport, InteractivePendingPermission,
+    InteractiveResumeMode, InteractiveResumeRequest, InteractiveSessionConfig,
+    InteractiveSessionDriver, InteractiveSessionFactory, InteractiveUsageSnapshot,
+    PermissionRespondResult, PermissionResponder, PermissionResponse, SessionObserver,
+    TurnDelivery, TurnDeliveryOutcome, TurnInterrupt, TurnReconciliation, TurnRequest,
+    VendorAdapterError,
 };
 
 /// Map a FerroLoop permission [`Posture`] to an [`AcpLaunchPosture`] with ZERO silent privilege
@@ -174,6 +175,15 @@ impl TurnInterrupt for AntigravityAcpSessionDriver {
     ) -> TurnDeliveryOutcome {
         self.session.interrupt(binding, turn_id, timeout)
     }
+
+    fn interrupt_target(
+        &self,
+        binding: &AdapterIdentityBinding,
+        target: &ActiveInterruptTarget,
+        timeout: Duration,
+    ) -> TurnDeliveryOutcome {
+        self.session.interrupt_target(binding, target, timeout)
+    }
 }
 
 impl PermissionResponder for AntigravityAcpSessionDriver {
@@ -201,6 +211,10 @@ impl InteractiveSessionDriver for AntigravityAcpSessionDriver {
 
     fn active_turn_id(&self) -> Option<String> {
         self.session.active_turn_id()
+    }
+
+    fn active_interrupt_target(&self) -> Option<ActiveInterruptTarget> {
+        self.session.active_interrupt_target()
     }
 
     fn config(&self) -> InteractiveSessionConfig {
@@ -1758,5 +1772,177 @@ mod tests {
             drop(session);
             server_thread.join().unwrap();
         }
+    }
+
+    #[test]
+    fn driver_forwards_active_interrupt_target_and_interrupt_target_pre_and_post_ttft() {
+        let (c2s_reader, c2s_writer) = mem_pipe();
+        let (s2c_reader, s2c_waiter, mut s2c_writer) = mem_pipe_with_waiter();
+        let control = Arc::new(MockControl::new());
+
+        let server_thread = thread::spawn(move || {
+            let mut reader = BufReader::new(c2s_reader);
+
+            let init_req = read_json(&mut reader).expect("initialize");
+            send_json(
+                &mut s2c_writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": init_req["id"],
+                    "result": sample_initialize_result(true)
+                }),
+            );
+
+            let new_req = read_json(&mut reader).expect("session/new");
+            send_json(
+                &mut s2c_writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": new_req["id"],
+                    "result": {
+                        "sessionId": TEST_SESSION_ID,
+                        "configOptions": sample_config_options("gemini-4-carbon", "medium", "default")
+                    }
+                }),
+            );
+
+            // Turn 1: pre-TTFT cancellation (zero chunks emitted before session/cancel).
+            let p1 = read_json(&mut reader).expect("prompt 1");
+            assert_eq!(p1["method"], "session/prompt");
+            assert_eq!(
+                p1["params"]["_meta"]["clientRequestId"],
+                "req-driver-pre-ttft"
+            );
+            let cancel1 = read_json(&mut reader).expect("cancel 1");
+            assert_eq!(cancel1["method"], "session/cancel");
+            send_json(
+                &mut s2c_writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": p1["id"],
+                    "result": { "stopReason": "cancelled" }
+                }),
+            );
+
+            // Turn 2: post-TTFT cancellation with observed vendor turn_id + request_id.
+            let p2 = read_json(&mut reader).expect("prompt 2");
+            assert_eq!(p2["method"], "session/prompt");
+            send_json(
+                &mut s2c_writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": TEST_SESSION_ID,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "messageId": "msg-driver-post-ttft",
+                            "content": { "type": "text", "text": "working..." }
+                        }
+                    }
+                }),
+            );
+            let cancel2 = read_json(&mut reader).expect("cancel 2");
+            assert_eq!(cancel2["method"], "session/cancel");
+            send_json(
+                &mut s2c_writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": p2["id"],
+                    "result": { "stopReason": "cancelled" }
+                }),
+            );
+            assert!(read_json(&mut reader).is_none());
+        });
+
+        let transport = AcpTransport::new_nonblocking(
+            Box::new(s2c_reader),
+            s2c_waiter,
+            Box::new(c2s_writer),
+            control,
+        );
+        let seed = AdapterIdentityBinding::new("test:ferris", 12, "Ferris.test", Some((47, 104)));
+        let session = Arc::new(
+            AcpSession::launch_with_transport(
+                AcpLaunchConfig::new(test_abs_path("workspace")),
+                seed,
+                transport,
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap(),
+        );
+        let concrete = AntigravityAcpSessionDriver::new(Arc::clone(&session));
+        let driver: &dyn InteractiveSessionDriver = &concrete;
+        let bound = driver.binding();
+
+        assert_eq!(driver.active_interrupt_target(), None);
+
+        // Turn 1: pre-TTFT interrupt_target forwards cleanly; legacy interrupt stays strict.
+        let h1 = session
+            .start_turn(
+                TurnRequest::new(&bound, "req-driver-pre-ttft").unwrap(),
+                "pre-ttft cancel",
+            )
+            .unwrap();
+        let pre_target = fl_core::vendor_adapter::ActiveInterruptTarget::InFlightRequestId(
+            "req-driver-pre-ttft".to_owned(),
+        );
+        assert_eq!(driver.active_turn_id(), None);
+        assert_eq!(driver.active_interrupt_target(), Some(pre_target.clone()));
+        assert!(
+            driver
+                .interrupt(&bound, "req-driver-pre-ttft", Duration::from_secs(2))
+                .is_rejected()
+        );
+        assert_eq!(
+            driver.interrupt_target(&bound, &pre_target, Duration::from_secs(5)),
+            TurnDeliveryOutcome::Accepted { turn_id: None }
+        );
+        assert_eq!(
+            session.wait_for_turn(&h1, Duration::from_secs(5)),
+            TurnDeliveryOutcome::Accepted { turn_id: None }
+        );
+        assert_eq!(driver.active_interrupt_target(), None);
+        assert_eq!(
+            driver.observe(&bound, Duration::from_secs(1)).unwrap(),
+            AdapterReadiness::ReadyIdle
+        );
+
+        // Turn 2: post-TTFT active_interrupt_target forwards VendorTurnId with request_id.
+        let h2 = session
+            .start_turn(
+                TurnRequest::new(&bound, "req-driver-post-ttft").unwrap(),
+                "post-ttft cancel",
+            )
+            .unwrap();
+        assert_eq!(
+            session
+                .wait_for_active_turn_id(Duration::from_secs(5))
+                .as_deref(),
+            Some("msg-driver-post-ttft")
+        );
+        let post_target = fl_core::vendor_adapter::ActiveInterruptTarget::VendorTurnId {
+            turn_id: "msg-driver-post-ttft".to_owned(),
+            request_id: Some("req-driver-post-ttft".to_owned()),
+        };
+        assert_eq!(driver.active_interrupt_target(), Some(post_target.clone()));
+        assert_eq!(
+            driver.interrupt_target(&bound, &post_target, Duration::from_secs(5)),
+            TurnDeliveryOutcome::Accepted {
+                turn_id: Some("msg-driver-post-ttft".to_owned()),
+            }
+        );
+        assert_eq!(
+            session.wait_for_turn(&h2, Duration::from_secs(5)),
+            TurnDeliveryOutcome::Accepted {
+                turn_id: Some("msg-driver-post-ttft".to_owned()),
+            }
+        );
+        assert_eq!(driver.active_interrupt_target(), None);
+
+        drop(concrete);
+        drop(session);
+        server_thread.join().unwrap();
     }
 }

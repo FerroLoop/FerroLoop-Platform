@@ -10,9 +10,9 @@ use ferrohost_antigravity_acp_protocol::{
     AcpStopReason, encode_permission_cancelled, encode_permission_selected, encode_session_cancel,
 };
 use ferrohost_contracts::interactive::{
-    PermissionDecision, PermissionRespondResult, PermissionResponder, PermissionResponse,
-    PermissionWriteDisposition, SessionObserver, TurnDelivery, TurnInterrupt, TurnReconciliation,
-    TurnRequest,
+    ActiveInterruptTarget, PermissionDecision, PermissionRespondResult, PermissionResponder,
+    PermissionResponse, PermissionWriteDisposition, SessionObserver, TurnDelivery, TurnInterrupt,
+    TurnReconciliation, TurnRequest,
 };
 use ferrohost_contracts::{
     Adapter, AdapterIdentityBinding, AdapterReadiness, TurnDeliveryOutcome, VendorAdapterError,
@@ -25,10 +25,30 @@ use crate::session::{
 
 struct CancelInProgressGuard {
     state: Arc<(Mutex<SessionState>, Condvar)>,
+    active: bool,
+}
+
+impl CancelInProgressGuard {
+    fn new(state: Arc<(Mutex<SessionState>, Condvar)>) -> Self {
+        Self {
+            state,
+            active: true,
+        }
+    }
+
+    fn finish_locked(&mut self, guard: &mut SessionState) {
+        if self.active {
+            self.active = false;
+            guard.cancel_in_progress = guard.cancel_in_progress.saturating_sub(1);
+        }
+    }
 }
 
 impl Drop for CancelInProgressGuard {
     fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
         let (lock, cvar) = &*self.state;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         guard.cancel_in_progress = guard.cancel_in_progress.saturating_sub(1);
@@ -231,11 +251,11 @@ impl TurnReconciliation for AcpSession {
     }
 }
 
-impl TurnInterrupt for AcpSession {
-    fn interrupt(
+impl AcpSession {
+    fn interrupt_with_target(
         &self,
         binding: &AdapterIdentityBinding,
-        turn_id: &str,
+        target: &ActiveInterruptTarget,
         timeout: Duration,
     ) -> TurnDeliveryOutcome {
         if binding != &self.binding {
@@ -243,10 +263,9 @@ impl TurnInterrupt for AcpSession {
                 reason: "interrupt binding mismatch".to_owned(),
             };
         }
-        if turn_id.is_empty() || turn_id.trim() != turn_id || turn_id.chars().any(char::is_control)
-        {
+        if !target.is_valid() {
             return TurnDeliveryOutcome::Rejected {
-                reason: "interrupt requires a valid non-empty active turn_id".to_owned(),
+                reason: "interrupt requires a valid non-empty target identity".to_owned(),
             };
         }
         if timeout.is_zero() {
@@ -261,8 +280,8 @@ impl TurnInterrupt for AcpSession {
         };
 
         // Acquire the writer serialization lease FIRST (respecting the single operation
-        // deadline), THEN re-lock SessionState to revalidate that `active_prompt` STILL matches
-        // `(binding, turn_id)` right before writing.
+        // deadline), THEN re-lock SessionState to revalidate that the confirmed active prompt
+        // STILL matches `(binding, target)` right before writing.
         let mut lease = match self.conn.writer.acquire("session/cancel", Some(deadline)) {
             Ok(lease) => lease,
             Err(err) => {
@@ -272,7 +291,7 @@ impl TurnInterrupt for AcpSession {
             }
         };
 
-        let (target_rpc_id, frames_to_send, _cancel_guard) = {
+        let (target_rpc_id, frames_to_send, cancelled_rpc_ids, mut cancel_guard) = {
             let (lock, _) = &*self.conn.state;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             if !self.conn.is_alive(&guard) {
@@ -280,15 +299,88 @@ impl TurnInterrupt for AcpSession {
                     reason: "ACP session process has exited".to_owned(),
                 };
             }
-            let Some(active) = guard.tracker.as_ref().and_then(|t| t.active_prompt()) else {
+            if guard.protocol_integrity_fence {
+                let detail = guard
+                    .protocol_integrity_reason
+                    .as_deref()
+                    .unwrap_or("corrupt protocol frame observed");
+                return TurnDeliveryOutcome::Rejected {
+                    reason: format!("ACP session protocol integrity compromised: {detail}"),
+                };
+            }
+            if guard.cancel_in_progress > 0 {
+                return TurnDeliveryOutcome::Rejected {
+                    reason: "ACP session cancellation is already in progress".to_owned(),
+                };
+            }
+            if !guard.uncertain_permission_fence_ids.is_empty() {
+                return TurnDeliveryOutcome::Rejected {
+                    reason: "ACP session is fenced after an unconfirmed permission decision; recover explicitly via session restart or teardown".to_owned(),
+                };
+            }
+            if !guard.timed_out_prompt_rpcs.is_empty() {
+                return TurnDeliveryOutcome::Rejected {
+                    reason: "ACP session still has a timed-out prompt awaiting server reply"
+                        .to_owned(),
+                };
+            }
+            let Some(tracker) = guard.tracker.as_ref() else {
+                return TurnDeliveryOutcome::Rejected {
+                    reason: "ACP session is not initialized".to_owned(),
+                };
+            };
+            if tracker.unconfirmed_fence().is_some() {
+                return TurnDeliveryOutcome::Rejected {
+                    reason: "ACP session has an unresolved unconfirmed delivery fence".to_owned(),
+                };
+            }
+            let Some(active) = tracker.active_prompt() else {
                 return TurnDeliveryOutcome::Rejected {
                     reason: "no active turn in flight".to_owned(),
                 };
             };
-            if active.observed_turn_id.as_deref() != Some(turn_id) {
+            if guard.confirmed_prompt_rpc.as_ref() != Some(&active.rpc_id) {
                 return TurnDeliveryOutcome::Rejected {
-                    reason: "requested turn_id does not match the active native turn".to_owned(),
+                    reason: "active prompt write and flush have not been confirmed yet".to_owned(),
                 };
+            }
+            if guard.completed_prompts.contains_key(&active.rpc_id)
+                || guard.server_settled_prompt_rpcs.contains(&active.rpc_id)
+            {
+                return TurnDeliveryOutcome::Rejected {
+                    reason: "active turn has already settled".to_owned(),
+                };
+            }
+            match target {
+                ActiveInterruptTarget::VendorTurnId {
+                    turn_id,
+                    request_id,
+                } => {
+                    if active.observed_turn_id.as_deref() != Some(turn_id.as_str()) {
+                        return TurnDeliveryOutcome::Rejected {
+                            reason: "requested turn_id does not match the active native turn"
+                                .to_owned(),
+                        };
+                    }
+                    if request_id
+                        .as_deref()
+                        .is_some_and(|req| active.request_id != req)
+                    {
+                        return TurnDeliveryOutcome::Rejected {
+                            reason: "requested prompt request_id does not match the active turn"
+                                .to_owned(),
+                        };
+                    }
+                }
+                ActiveInterruptTarget::InFlightRequestId(req_id) => {
+                    if active.request_id != *req_id {
+                        return TurnDeliveryOutcome::Rejected {
+                            reason:
+                                "requested in-flight request_id does not match the active prompt"
+                                    .to_owned(),
+                        };
+                    }
+                }
             }
 
             let target_rpc_id = active.rpc_id.clone();
@@ -301,16 +393,23 @@ impl TurnInterrupt for AcpSession {
                 }
             };
 
-            // Encode cancellation responses for any pending `session/request_permission`
-            // requests associated with this session before mutating `tracked_permissions`.
+            // Encode cancellation responses for pending `session/request_permission` requests
+            // associated with this session and active prompt WITHOUT removing them from
+            // `tracked_permissions` or `tracker.pending_permissions` before writing, so a proved
+            // zero-byte write failure preserves still-pending permissions intact.
             let mut frames = vec![cancel_frame];
-            let mut cancel_indices = Vec::new();
-            for (idx, perm) in guard.tracked_permissions.iter().enumerate() {
-                if perm.contract_request.binding == self.binding {
+            let mut cancelled_rpc_ids = Vec::new();
+            for perm in &guard.tracked_permissions {
+                if perm.contract_request.binding == self.binding
+                    && perm
+                        .prompt_rpc_id
+                        .as_ref()
+                        .is_none_or(|pid| pid == &target_rpc_id)
+                {
                     match encode_permission_cancelled(perm.rpc_id.clone()) {
                         Ok(frame) => {
                             frames.push(frame);
-                            cancel_indices.push(idx);
+                            cancelled_rpc_ids.push(perm.rpc_id.clone());
                         }
                         Err(err) => {
                             return TurnDeliveryOutcome::Rejected {
@@ -320,29 +419,12 @@ impl TurnInterrupt for AcpSession {
                     }
                 }
             }
-            // Remove cancelled permissions from `tracked_permissions` and `tracker.pending_permissions`
-            // so `PermissionResponder` can never send a duplicate reply for the same `rpc_id`, and
-            // readiness is not permanently wedged if the turn ends with a non-`Cancelled` stop
-            // reason, RPC error, or write failure (`active_prompt` / active tools still keep
-            // readiness `Busy` until turn completion).
-            let mut cancelled_rpc_ids = Vec::with_capacity(cancel_indices.len());
-            for idx in cancel_indices.into_iter().rev() {
-                let removed = guard.tracked_permissions.remove(idx);
-                cancelled_rpc_ids.push(removed.rpc_id);
-            }
-            if let Some(tracker) = guard.tracker.as_mut() {
-                for rpc_id in &cancelled_rpc_ids {
-                    let _ = tracker.on_permission_resolved(rpc_id);
-                }
-            }
-            guard.prune_unresolved_permission_scopes();
+
             // Latch `cancel_in_progress` while the accepted cancel write + confirmation wait is
-            // active so no successor prompt can be admitted across an in-flight `session/cancel`.
+            // active so duplicate Stops and successor prompts are excluded.
             guard.cancel_in_progress = guard.cancel_in_progress.saturating_add(1);
-            let cancel_guard = CancelInProgressGuard {
-                state: Arc::clone(&self.conn.state),
-            };
-            (target_rpc_id, frames, cancel_guard)
+            let cancel_guard = CancelInProgressGuard::new(Arc::clone(&self.conn.state));
+            (target_rpc_id, frames, cancelled_rpc_ids, cancel_guard)
         };
 
         let write_result = lease.write_frames_until(
@@ -351,28 +433,78 @@ impl TurnInterrupt for AcpSession {
             "session/cancel",
             Some(deadline),
         );
-        drop(lease);
 
-        if let Err(err) = write_result {
-            if err.partial_bytes_written {
-                self.conn.shutdown_with_grace(Duration::ZERO);
+        match write_result {
+            Ok(()) => {
+                {
+                    let (lock, cvar) = &*self.conn.state;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    guard
+                        .tracked_permissions
+                        .retain(|entry| !cancelled_rpc_ids.contains(&entry.rpc_id));
+                    if let Some(tracker) = guard.tracker.as_mut() {
+                        for rpc_id in &cancelled_rpc_ids {
+                            let _ = tracker.on_permission_resolved(rpc_id);
+                        }
+                    }
+                    guard.prune_unresolved_permission_scopes();
+                    cvar.notify_all();
+                }
+                drop(lease);
             }
-            return TurnDeliveryOutcome::OutcomeUnknown {
-                stage: "session/cancel".to_owned(),
-                message: err.error.to_string(),
-            };
+            Err(err) if !err.partial_bytes_written => {
+                {
+                    let (lock, cvar) = &*self.conn.state;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    cancel_guard.finish_locked(&mut guard);
+                    cvar.notify_all();
+                }
+                drop(lease);
+                return TurnDeliveryOutcome::Rejected {
+                    reason: err.error.to_string(),
+                };
+            }
+            Err(err) => {
+                {
+                    let (lock, cvar) = &*self.conn.state;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    guard
+                        .tracked_permissions
+                        .retain(|entry| !cancelled_rpc_ids.contains(&entry.rpc_id));
+                    if let Some(tracker) = guard.tracker.as_mut() {
+                        for rpc_id in &cancelled_rpc_ids {
+                            let _ = tracker.on_permission_resolved(rpc_id);
+                        }
+                    }
+                    guard.prune_unresolved_permission_scopes();
+                    cvar.notify_all();
+                }
+                drop(lease);
+                self.conn.shutdown_with_grace(Duration::ZERO);
+                return TurnDeliveryOutcome::OutcomeUnknown {
+                    stage: "session/cancel".to_owned(),
+                    message: err.error.to_string(),
+                };
+            }
         }
 
+        let _cancel_guard = cancel_guard;
         let (lock, cvar) = &*self.conn.state;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(completion) = guard.completed_prompts.get(&target_rpc_id) {
                 return match completion {
-                    PromptCompletion::Accepted { result, .. }
+                    PromptCompletion::Accepted { result, turn_id }
                         if result.stop_reason == AcpStopReason::Cancelled =>
                     {
+                        let accepted_turn_id = match target {
+                            ActiveInterruptTarget::VendorTurnId {
+                                turn_id: expected, ..
+                            } => turn_id.clone().or_else(|| Some(expected.clone())),
+                            ActiveInterruptTarget::InFlightRequestId(_) => turn_id.clone(),
+                        };
                         TurnDeliveryOutcome::Accepted {
-                            turn_id: Some(turn_id.to_owned()),
+                            turn_id: accepted_turn_id,
                         }
                     }
                     PromptCompletion::Accepted { result, .. } => {
@@ -420,6 +552,40 @@ impl TurnInterrupt for AcpSession {
                 .unwrap_or_else(|e| e.into_inner());
             guard = new_guard;
         }
+    }
+}
+
+impl TurnInterrupt for AcpSession {
+    fn interrupt(
+        &self,
+        binding: &AdapterIdentityBinding,
+        turn_id: &str,
+        timeout: Duration,
+    ) -> TurnDeliveryOutcome {
+        if binding != &self.binding {
+            return TurnDeliveryOutcome::Rejected {
+                reason: "interrupt binding mismatch".to_owned(),
+            };
+        }
+        let target = ActiveInterruptTarget::VendorTurnId {
+            turn_id: turn_id.to_owned(),
+            request_id: None,
+        };
+        if !target.is_valid() {
+            return TurnDeliveryOutcome::Rejected {
+                reason: "interrupt requires a valid non-empty active turn_id".to_owned(),
+            };
+        }
+        self.interrupt_with_target(binding, &target, timeout)
+    }
+
+    fn interrupt_target(
+        &self,
+        binding: &AdapterIdentityBinding,
+        target: &ActiveInterruptTarget,
+        timeout: Duration,
+    ) -> TurnDeliveryOutcome {
+        self.interrupt_with_target(binding, target, timeout)
     }
 }
 

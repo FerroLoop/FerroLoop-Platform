@@ -24,9 +24,9 @@ use ferrohost_antigravity_acp_protocol::{
     verify_required_capabilities,
 };
 use ferrohost_contracts::interactive::{
-    InteractiveOperation, InteractivePendingPermission, InteractiveUsageSnapshot,
-    PermissionDecision, PermissionRequest, Qualification, TurnRequest, exact_resume_id,
-    require_operation,
+    ActiveInterruptTarget, InteractiveOperation, InteractivePendingPermission,
+    InteractiveUsageSnapshot, PermissionDecision, PermissionRequest, Qualification, TurnRequest,
+    exact_resume_id, require_operation,
 };
 use ferrohost_contracts::{AdapterIdentityBinding, AttachOrResumeRequest, TurnDeliveryOutcome};
 use serde_json::Value;
@@ -359,6 +359,11 @@ impl BoundedWriter {
             })
             .unwrap_or_else(|e| e.into_inner());
         guard.waiters >= target
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_in_use(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).in_use
     }
 
     /// Close stdin without ever blocking on a wedged writer: drops the writer immediately if idle,
@@ -808,6 +813,7 @@ pub(crate) struct SessionState {
     pub(crate) server_settled_prompt_rpcs: HashSet<RpcId>,
     server_settled_prompt_order: VecDeque<RpcId>,
     pub(crate) timed_out_prompt_rpcs: HashSet<RpcId>,
+    pub(crate) confirmed_prompt_rpc: Option<RpcId>,
     last_prompt_request_id: Option<String>,
     pub(crate) tracked_permissions: Vec<TrackedPermission>,
     pub(crate) transmitting_permission: Option<TransmittingPermission>,
@@ -868,6 +874,7 @@ impl SessionState {
             server_settled_prompt_rpcs: HashSet::new(),
             server_settled_prompt_order: VecDeque::new(),
             timed_out_prompt_rpcs: HashSet::new(),
+            confirmed_prompt_rpc: None,
             last_prompt_request_id: None,
             tracked_permissions: Vec::new(),
             transmitting_permission: None,
@@ -2083,6 +2090,7 @@ impl RawConnection {
             let (lock, cvar) = &*self.state;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             guard.reader_closed = true;
+            guard.confirmed_prompt_rpc = None;
             cvar.notify_all();
         }
         self.shutdown_complete.store(true, Ordering::Release);
@@ -3047,6 +3055,7 @@ fn reader_loop_blocking(
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             if guard.reader_closed || shutting_down.load(Ordering::Acquire) {
                 guard.reader_closed = true;
+                guard.confirmed_prompt_rpc = None;
                 cvar.notify_all();
                 return;
             }
@@ -3065,6 +3074,7 @@ fn reader_loop_blocking(
 fn mark_reader_closed(lock: &Mutex<SessionState>, cvar: &Condvar, error: Option<AcpClientError>) {
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     guard.reader_closed = true;
+    guard.confirmed_prompt_rpc = None;
     if guard.reader_error.is_none() {
         guard.reader_error = error.clone();
     }
@@ -3486,6 +3496,9 @@ fn handle_incoming_message(
                 .map(|a| (a.request_id.clone(), a.observed_turn_id.clone()));
 
             if let Some((request_id, observed_turn_id)) = active_match {
+                if state.confirmed_prompt_rpc.as_ref() == Some(&id) {
+                    state.confirmed_prompt_rpc = None;
+                }
                 state.active_prompt_saw_evidence = false;
                 state.record_server_settled_prompt(id.clone(), received_at_publish_seq);
                 match decode_prompt_result(&result) {
@@ -3548,6 +3561,9 @@ fn handle_incoming_message(
             // Process terminal permission lifecycle on late replies to locally timed-out prompts
             // while strictly preserving the unconfirmed delivery fence separately.
             if state.timed_out_prompt_rpcs.remove(&id) {
+                if state.confirmed_prompt_rpc.as_ref() == Some(&id) {
+                    state.confirmed_prompt_rpc = None;
+                }
                 state.record_server_settled_prompt(id.clone(), received_at_publish_seq);
                 match decode_prompt_result(&result) {
                     Ok(prompt_result) => {
@@ -3596,6 +3612,9 @@ fn handle_incoming_message(
                 .map(|a| a.request_id.clone());
 
             if let Some(request_id) = active_req_id {
+                if state.confirmed_prompt_rpc.as_ref() == Some(&id) {
+                    state.confirmed_prompt_rpc = None;
+                }
                 let saw_evidence = state.active_prompt_saw_evidence;
                 state.active_prompt_saw_evidence = false;
                 state.record_server_settled_prompt(id.clone(), received_at_publish_seq);
@@ -3643,6 +3662,9 @@ fn handle_incoming_message(
             // Preserve the unconfirmed delivery fence separately while retiring unanswered
             // permissions and clearing unconfirmed in-flight permissions for the failed prompt.
             if state.timed_out_prompt_rpcs.remove(&id) {
+                if state.confirmed_prompt_rpc.as_ref() == Some(&id) {
+                    state.confirmed_prompt_rpc = None;
+                }
                 state.record_server_settled_prompt(id.clone(), received_at_publish_seq);
                 state.retire_unanswered_permissions_for_prompt(&id);
                 state
@@ -4871,6 +4893,7 @@ impl AcpSession {
                 .last_prompt_request_id
                 .replace(request.request_id().to_owned());
             let (prior_turn_usage, prior_streaming_turn_usage) = guard.begin_turn_usage();
+            guard.confirmed_prompt_rpc = None;
             guard.active_prompt_saw_evidence = false;
             (
                 rpc_id,
@@ -4883,54 +4906,83 @@ impl AcpSession {
 
         let write_result =
             lease.write_frame_until(&frame, &*self.conn.control, "session/prompt", deadline);
-        drop(lease);
 
-        if let Err(err) = write_result {
-            if !err.partial_bytes_written {
-                let (lock, cvar) = &*self.conn.state;
-                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                guard.active_prompt_saw_evidence = false;
-                if let Some(tracker) = guard.tracker.as_mut() {
-                    let _ = tracker.on_prompt_error(&rpc_id);
+        match write_result {
+            Ok(()) => {
+                {
+                    let (lock, cvar) = &*self.conn.state;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if self.conn.is_alive(&guard)
+                        && !guard.protocol_integrity_fence
+                        && !guard.completed_prompts.contains_key(&rpc_id)
+                        && !guard.server_settled_prompt_rpcs.contains(&rpc_id)
+                        && !guard.timed_out_prompt_rpcs.contains(&rpc_id)
+                        && guard
+                            .tracker
+                            .as_ref()
+                            .and_then(|t| t.active_prompt())
+                            .is_some_and(|a| {
+                                a.rpc_id == rpc_id && a.request_id == request.request_id()
+                            })
+                    {
+                        guard.confirmed_prompt_rpc = Some(rpc_id.clone());
+                    }
+                    cvar.notify_all();
                 }
-                guard.last_prompt_request_id = prior_last_prompt_request_id;
-                guard.restore_turn_usage(prior_turn_usage, prior_streaming_turn_usage);
-                cvar.notify_all();
-                return Err(TurnDeliveryOutcome::Rejected {
-                    reason: err.error.to_string(),
-                });
-            }
-            {
-                let (lock, cvar) = &*self.conn.state;
-                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                guard.active_prompt_saw_evidence = false;
-                if let Some(tracker) = guard.tracker.as_mut() {
-                    let _ = tracker.on_transport_uncertainty(
-                        request.request_id().to_owned(),
-                        "prompt_write_error".to_owned(),
-                    );
-                }
-                guard.record_completed_prompt(
+                drop(lease);
+                Ok(ActiveTurnHandle {
+                    conn_id: self.conn.conn_id,
                     rpc_id,
-                    PromptCompletion::OutcomeUnknown {
-                        stage: "session/prompt".to_owned(),
-                        message: err.error.to_string(),
-                    },
-                );
-                cvar.notify_all();
+                    request_id: request.request_id().to_owned(),
+                })
             }
-            self.conn.shutdown_with_grace(Duration::ZERO);
-            return Err(TurnDeliveryOutcome::OutcomeUnknown {
-                stage: "session/prompt".to_owned(),
-                message: err.error.to_string(),
-            });
+            Err(err) if !err.partial_bytes_written => {
+                {
+                    let (lock, cvar) = &*self.conn.state;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.confirmed_prompt_rpc = None;
+                    guard.active_prompt_saw_evidence = false;
+                    if let Some(tracker) = guard.tracker.as_mut() {
+                        let _ = tracker.on_prompt_error(&rpc_id);
+                    }
+                    guard.last_prompt_request_id = prior_last_prompt_request_id;
+                    guard.restore_turn_usage(prior_turn_usage, prior_streaming_turn_usage);
+                    cvar.notify_all();
+                }
+                drop(lease);
+                Err(TurnDeliveryOutcome::Rejected {
+                    reason: err.error.to_string(),
+                })
+            }
+            Err(err) => {
+                {
+                    let (lock, cvar) = &*self.conn.state;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.confirmed_prompt_rpc = None;
+                    guard.active_prompt_saw_evidence = false;
+                    if let Some(tracker) = guard.tracker.as_mut() {
+                        let _ = tracker.on_transport_uncertainty(
+                            request.request_id().to_owned(),
+                            "prompt_write_error".to_owned(),
+                        );
+                    }
+                    guard.record_completed_prompt(
+                        rpc_id,
+                        PromptCompletion::OutcomeUnknown {
+                            stage: "session/prompt".to_owned(),
+                            message: err.error.to_string(),
+                        },
+                    );
+                    cvar.notify_all();
+                }
+                drop(lease);
+                self.conn.shutdown_with_grace(Duration::ZERO);
+                Err(TurnDeliveryOutcome::OutcomeUnknown {
+                    stage: "session/prompt".to_owned(),
+                    message: err.error.to_string(),
+                })
+            }
         }
-
-        Ok(ActiveTurnHandle {
-            conn_id: self.conn.conn_id,
-            rpc_id,
-            request_id: request.request_id().to_owned(),
-        })
     }
 
     /// Block up to `timeout` awaiting completion of a turn previously started via
@@ -5001,6 +5053,9 @@ impl AcpSession {
             }
 
             if guard.reader_closed {
+                if guard.confirmed_prompt_rpc.as_ref() == Some(&handle.rpc_id) {
+                    guard.confirmed_prompt_rpc = None;
+                }
                 guard.active_prompt_saw_evidence = false;
                 if let Some(tracker) = guard.tracker.as_mut() {
                     let _ = tracker.on_transport_uncertainty(
@@ -5024,6 +5079,9 @@ impl AcpSession {
 
             let now = Instant::now();
             if now >= deadline {
+                if guard.confirmed_prompt_rpc.as_ref() == Some(&handle.rpc_id) {
+                    guard.confirmed_prompt_rpc = None;
+                }
                 guard.timed_out_prompt_rpcs.insert(handle.rpc_id.clone());
                 guard.active_prompt_saw_evidence = false;
                 if let Some(tracker) = guard.tracker.as_mut() {
@@ -5214,6 +5272,72 @@ impl AcpSession {
             .as_ref()
             .and_then(|t| t.active_prompt())
             .and_then(|a| a.observed_turn_id.clone())
+    }
+
+    fn active_interrupt_target_locked(
+        &self,
+        guard: &SessionState,
+    ) -> Option<ActiveInterruptTarget> {
+        if !self.conn.is_alive(guard)
+            || guard.protocol_integrity_fence
+            || guard.cancel_in_progress > 0
+            || !guard.uncertain_permission_fence_ids.is_empty()
+            || !guard.timed_out_prompt_rpcs.is_empty()
+        {
+            return None;
+        }
+        let tracker = guard.tracker.as_ref()?;
+        if tracker.unconfirmed_fence().is_some() {
+            return None;
+        }
+        let active = tracker.active_prompt()?;
+        if guard.confirmed_prompt_rpc.as_ref() != Some(&active.rpc_id)
+            || guard.completed_prompts.contains_key(&active.rpc_id)
+            || guard.server_settled_prompt_rpcs.contains(&active.rpc_id)
+        {
+            return None;
+        }
+        Some(match &active.observed_turn_id {
+            Some(turn_id) => ActiveInterruptTarget::VendorTurnId {
+                turn_id: turn_id.clone(),
+                request_id: Some(active.request_id.clone()),
+            },
+            None => ActiveInterruptTarget::InFlightRequestId(active.request_id.clone()),
+        })
+    }
+
+    /// Non-blocking snapshot of the exact active turn or confirmed in-flight prompt attempt
+    /// currently eligible for cancellation, if any.
+    pub fn active_interrupt_target(&self) -> Option<ActiveInterruptTarget> {
+        let (lock, _) = &*self.conn.state;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.active_interrupt_target_locked(&guard)
+    }
+
+    /// Wait up to `timeout` for a confirmed interruptible turn or in-flight prompt attempt.
+    pub fn wait_for_active_interrupt_target(
+        &self,
+        timeout: Duration,
+    ) -> Option<ActiveInterruptTarget> {
+        let deadline = Instant::now().checked_add(timeout)?;
+        let (lock, cvar) = &*self.conn.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(target) = self.active_interrupt_target_locked(&guard) {
+                return Some(target);
+            }
+            if !self.conn.is_alive(&guard) || guard.protocol_integrity_fence {
+                return None;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (new_guard, _) = cvar
+                .wait_timeout(guard, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = new_guard;
+        }
     }
 
     /// Most recent streaming `usage_update` payload (session context occupancy/cost plus any
