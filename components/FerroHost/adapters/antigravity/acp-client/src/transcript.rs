@@ -230,6 +230,10 @@ struct TranscriptEntryState {
     /// (e.g., pre-LF drain cap overflow). Such entries MUST NEVER be retroactively promoted into
     /// an explicit `client_request_id`.
     unprovable_order: bool,
+    /// `true` when this entry was inserted from `MessageIdLookup::Ambiguous`. Known-ambiguous
+    /// entries remain permanently ineligible for retroactive `client_request_id` promotion and
+    /// stay ambiguous for subsequent untagged deltas even after earlier owners are evicted.
+    ambiguous_owner: bool,
 }
 
 impl TranscriptEntryState {
@@ -384,6 +388,7 @@ impl TranscriptBuffer {
             prompt_rpc_id: Some(rpc_id),
             clipped: clipped_now,
             unprovable_order: false,
+            ambiguous_owner: false,
         });
     }
 
@@ -542,6 +547,7 @@ impl TranscriptBuffer {
                         None,
                         None,
                         false,
+                        true,
                     );
                     return;
                 }
@@ -596,6 +602,7 @@ impl TranscriptBuffer {
             update_mid_ref.map(BoundedMetadataIdRef::to_owned_id),
             update_req_ref.map(BoundedMetadataIdRef::to_owned_id),
             None,
+            false,
             false,
         );
     }
@@ -725,6 +732,7 @@ impl TranscriptBuffer {
                         None,
                         None,
                         unprovable_prompt_order,
+                        true,
                     );
                     return;
                 }
@@ -859,6 +867,7 @@ impl TranscriptBuffer {
                     update_mid_ref.map(BoundedMetadataIdRef::to_owned_id),
                     client_request_id.map(BoundedMetadataIdRef::to_owned_id),
                     Some(active_ctx.rpc_id.clone()),
+                    false,
                     false,
                 );
             }
@@ -1073,6 +1082,7 @@ impl TranscriptBuffer {
                 Some(update_req.unwrap_or(active_ctx.request_id).to_owned_id()),
                 Some(active_ctx.rpc_id.clone()),
                 false,
+                false,
             );
             return;
         }
@@ -1093,6 +1103,7 @@ impl TranscriptBuffer {
             update_mid.map(BoundedMetadataIdRef::to_owned_id),
             Some(update_req.unwrap_or(active_ctx.request_id).to_owned_id()),
             Some(active_ctx.rpc_id.clone()),
+            false,
             false,
         );
     }
@@ -1168,6 +1179,7 @@ impl TranscriptBuffer {
                 Some(req_id.to_owned_id()),
                 earlier_rpc,
                 false,
+                false,
             );
             return;
         }
@@ -1224,6 +1236,7 @@ impl TranscriptBuffer {
             Some(req_id.to_owned_id()),
             earlier_rpc,
             false,
+            false,
         );
     }
 
@@ -1245,12 +1258,14 @@ impl TranscriptBuffer {
                 if role == InteractiveTranscriptRole::User && prev.echo_state.is_some() {
                     let can_fold = match update_req {
                         None => {
-                            let mid_ok =
-                                prev.message_id.is_none() || prev.message_id_ref() == update_mid;
+                            let mid_ok = update_mid.is_none()
+                                || (prev.message_id.is_some()
+                                    && prev.message_id_ref() == update_mid);
                             let incomplete_prefix_match = match prev.echo_state {
                                 Some(LocalPromptEchoState::MatchingPrefix { matched_bytes }) => {
                                     let remaining = &prev.content[matched_bytes..];
-                                    matched_bytes < prev.content.len()
+                                    matched_bytes > 0
+                                        && matched_bytes < prev.content.len()
                                         && (remaining.starts_with(text)
                                             || (prev.clipped && text.starts_with(remaining)))
                                 }
@@ -1316,6 +1331,7 @@ impl TranscriptBuffer {
             update_req.map(BoundedMetadataIdRef::to_owned_id),
             None,
             unprovable_order && update_req.is_none(),
+            false,
         );
     }
 
@@ -1437,6 +1453,7 @@ impl TranscriptBuffer {
             update_req.map(BoundedMetadataIdRef::to_owned_id),
             None,
             unprovable_order && update_req.is_none(),
+            false,
         );
     }
 
@@ -1491,6 +1508,7 @@ impl TranscriptBuffer {
             let mut untagged_matches = self.entries.iter().enumerate().filter(|(idx, entry)| {
                 if !entry.committed
                     || entry.unprovable_order
+                    || entry.ambiguous_owner
                     || entry.role != role
                     || entry.message_id_ref() != Some(message_id)
                     || entry.client_request_id.is_some()
@@ -1517,6 +1535,10 @@ impl TranscriptBuffer {
                     {
                         return false;
                     }
+                } else if self.entries[*idx + 1..].iter().any(|between| {
+                    between.committed && between.role == InteractiveTranscriptRole::User
+                }) {
+                    return false;
                 }
                 true
             });
@@ -1530,7 +1552,9 @@ impl TranscriptBuffer {
         }
 
         // Untagged incoming delta (`update_req == None`): ALWAYS return `Ambiguous` when multiple
-        // `(role, message_id)` owners exist so Live and `Load` replay stay strictly identical.
+        // `(role, message_id)` owners exist (or when the sole retained candidate is itself a
+        // known-ambiguous entry) so Live and `Load` replay stay strictly identical even after FIFO
+        // eviction of earlier owners.
         let candidates: Vec<usize> = self
             .entries
             .iter()
@@ -1546,6 +1570,7 @@ impl TranscriptBuffer {
 
         match candidates.as_slice() {
             [] => MessageIdLookup::NotFound,
+            [only] if self.entries[*only].ambiguous_owner => MessageIdLookup::Ambiguous,
             [only] => MessageIdLookup::Matched(*only),
             _ => MessageIdLookup::Ambiguous,
         }
@@ -1654,6 +1679,7 @@ impl TranscriptBuffer {
         client_request_id: Option<BoundedMetadataId>,
         prompt_rpc_id: Option<RpcId>,
         unprovable_order: bool,
+        ambiguous_owner: bool,
     ) {
         let (clipped_slice, clipped_now) = clip_str_utf8(text, self.limits.max_entry_bytes);
         let content = clipped_slice.to_owned();
@@ -1673,6 +1699,7 @@ impl TranscriptBuffer {
             prompt_rpc_id,
             clipped: clipped_now,
             unprovable_order,
+            ambiguous_owner,
         };
         let meta_bytes = entry.metadata_bytes();
         self.entries.insert(insert_idx, entry);
@@ -2402,8 +2429,10 @@ mod tests {
             Some("msg:assistant:dup")
         );
 
-        // 4. Late Tier 2 (earlier-turn) and Tier 3 (pre-prompt) `UserMessageChunk` echoes on
-        //    already-committed local prompts populate `message_id` without mutating `entry_key`.
+        // 4. Late Tier 2 (earlier-turn) echoes populate `message_id` without mutating `entry_key`,
+        //    and Tier 3 (pre-prompt) continuations preserve an already-established `message_id`
+        //    and `entry_key` without allowing an un-echoed earlier prompt to adopt a brand-new
+        //    untagged `message_id`.
         let mut t2_buf = TranscriptBuffer::default();
         t2_buf.reset_for_open(SessionOpenKind::New);
         let p1 = RpcId::Number(10);
@@ -2434,20 +2463,60 @@ mod tests {
         t3_buf.reset_for_open(SessionOpenKind::New);
         t3_buf.reserve_local_prompt(p1.clone(), "req-p1".to_owned(), "p1 text");
         t3_buf.commit_local_prompt(&p1);
+        let ctx_p1 = ActivePromptContext {
+            rpc_id: &p1,
+            request_id: "req-p1",
+            observed_turn_id: None,
+        };
+        t3_buf.project_live_update(
+            &user_chunk(Some("p1 "), Some("late-t3"), Some("req-p1")),
+            Some(ctx_p1),
+            false,
+            false,
+        );
+        t3_buf.finish_streaming_for_prompt(&p1);
         t3_buf.reserve_local_prompt(p2.clone(), "req-p2".to_owned(), "p2 text");
         t3_buf.commit_local_prompt(&p2);
         t3_buf.project_live_update(
-            &user_chunk(Some("p1 text"), Some("late-t3"), None),
+            &user_chunk(Some("text"), None, None),
             Some(ctx_p2),
             true,
             false,
         );
         let t3_snap = t3_buf.snapshot(test_binding());
+        assert_eq!(t3_snap.entries.len(), 2);
         assert_eq!(
             t3_snap.entries[0].entry_key.as_deref(),
             Some("prompt:req-p1")
         );
         assert_eq!(t3_snap.entries[0].message_id.as_deref(), Some("late-t3"));
+        assert_eq!(t3_snap.entries[0].content, "p1 text");
+
+        // An un-echoed earlier prompt MUST NOT adopt an unproven untagged `message_id` in Tier 3.
+        let mut t3_unechoed = TranscriptBuffer::default();
+        t3_unechoed.reset_for_open(SessionOpenKind::New);
+        t3_unechoed.reserve_local_prompt(p1.clone(), "req-p1".to_owned(), "p1 text");
+        t3_unechoed.commit_local_prompt(&p1);
+        t3_unechoed.reserve_local_prompt(p2.clone(), "req-p2".to_owned(), "p2 text");
+        t3_unechoed.commit_local_prompt(&p2);
+        t3_unechoed.project_live_update(
+            &user_chunk(Some("p1 text"), Some("unproven-t3"), None),
+            Some(ctx_p2),
+            true,
+            false,
+        );
+        let t3_unechoed_snap = t3_unechoed.snapshot(test_binding());
+        assert_eq!(t3_unechoed_snap.entries.len(), 3);
+        assert_eq!(
+            t3_unechoed_snap.entries[0].entry_key.as_deref(),
+            Some("prompt:req-p1")
+        );
+        assert_eq!(t3_unechoed_snap.entries[0].message_id, None);
+        assert_eq!(
+            t3_unechoed_snap.entries[1].message_id.as_deref(),
+            Some("unproven-t3")
+        );
+        assert_eq!(t3_unechoed_snap.entries[1].client_request_id, None);
     }
 
     fn jarvis_783_ctx<'a>(rpc_id: &'a RpcId, request_id: &'a str) -> ActivePromptContext<'a> {
@@ -3226,5 +3295,275 @@ mod tests {
                 .iter()
                 .any(|e| e.content == "previous" && e.client_request_id.is_none())
         );
+    }
+
+    #[test]
+    fn jarvis_783s_gap_in_echo_message_id() {
+        let mut b = TranscriptBuffer::default();
+        let a = RpcId::Number(1);
+        let next = RpcId::Number(2);
+        b.reserve_local_prompt(a.clone(), "A".into(), "hello");
+        assert!(b.commit_local_prompt(&a));
+        b.project_live_update(
+            &user_chunk(Some("he"), Some("U"), Some("A")),
+            Some(jarvis_783_ctx(&a, "A")),
+            false,
+            false,
+        );
+        b.finish_streaming_for_prompt(&a);
+        b.mark_prompt_server_settled(&a);
+        b.reserve_local_prompt(next.clone(), "B".into(), "next");
+        let ctx = Some(jarvis_783_ctx(&next, "B"));
+        b.project_live_update(&user_chunk(Some("ll"), None, None), ctx, true, false);
+        b.project_live_update(
+            &user_chunk(Some("o"), Some("U"), Some("A")),
+            ctx,
+            true,
+            false,
+        );
+        assert!(b.commit_local_prompt(&next));
+        let snap = b.snapshot(test_binding());
+        assert_eq!(
+            snap.entries
+                .iter()
+                .map(|e| e.content.as_str())
+                .collect::<Vec<_>>(),
+            ["hello", "next"],
+            "{snap:?}"
+        );
+    }
+
+    #[test]
+    fn jarvis_783s_ambiguous_delta_across_new_user_on_load() {
+        let mut b = TranscriptBuffer::default();
+        b.reset_for_open(SessionOpenKind::Load);
+        for (req, reply) in [("A", "first"), ("B", "second")] {
+            b.project_replayed_update(&user_chunk(Some(req), None, Some(req)));
+            b.project_replayed_update(&agent_chunk(Some(reply), Some("M"), Some(req)));
+        }
+        b.project_replayed_update(&agent_chunk(Some("unknown"), Some("M"), None));
+        b.project_replayed_update(&user_chunk(Some("third question"), Some("U3"), None));
+        b.project_replayed_update(&agent_chunk(Some("third reply"), Some("M"), Some("C")));
+        let snap = b.snapshot(test_binding());
+        assert_eq!(
+            snap.availability,
+            InteractiveTranscriptAvailability::Partial
+        );
+        assert_eq!(
+            snap.entries
+                .iter()
+                .map(|e| (e.content.as_str(), e.client_request_id.as_deref()))
+                .collect::<Vec<_>>(),
+            [
+                ("A", Some("A")),
+                ("first", Some("A")),
+                ("B", Some("B")),
+                ("second", Some("B")),
+                ("unknown", None),
+                ("third question", None),
+                ("third reply", Some("C"))
+            ]
+        );
+    }
+
+    #[test]
+    fn jarvis_783s_late_request_does_not_reassign_ambiguous_live_delta() {
+        let mut b = TranscriptBuffer::default();
+        for (n, req, reply) in [(1, "A", "first"), (2, "B", "second")] {
+            let rpc = RpcId::Number(n);
+            b.reserve_local_prompt(rpc.clone(), req.into(), req);
+            assert!(b.commit_local_prompt(&rpc));
+            let ctx = Some(jarvis_783_ctx(&rpc, req));
+            b.project_live_update(
+                &agent_chunk(Some(reply), Some("M"), Some(req)),
+                ctx,
+                false,
+                false,
+            );
+            if n == 2 {
+                b.project_live_update(
+                    &agent_chunk(Some("unknown"), Some("M"), None),
+                    ctx,
+                    false,
+                    false,
+                );
+                b.project_live_update(
+                    &agent_chunk(Some("late"), Some("M"), Some("C")),
+                    ctx,
+                    false,
+                    false,
+                );
+            }
+            b.finish_streaming_for_prompt(&rpc);
+        }
+        let snap = b.snapshot(test_binding());
+        assert!(
+            snap.entries
+                .iter()
+                .any(|e| e.content == "unknown" && e.client_request_id.is_none()),
+            "{snap:?}"
+        );
+        assert!(
+            snap.entries
+                .iter()
+                .any(|e| e.content == "late" && e.client_request_id.as_deref() == Some("C"))
+        );
+    }
+
+    #[test]
+    fn jarvis_783s_control_late_tag_on_uncontested_message() {
+        let mut b = TranscriptBuffer::default();
+        b.reset_for_open(SessionOpenKind::Load);
+        b.project_replayed_update(&agent_chunk(Some("one "), Some("M"), None));
+        b.project_replayed_update(&agent_chunk(Some("two"), Some("M"), Some("C")));
+        let snap = b.snapshot(test_binding());
+        assert_eq!(
+            snap.entries
+                .iter()
+                .map(|e| (e.content.as_str(), e.client_request_id.as_deref()))
+                .collect::<Vec<_>>(),
+            [("one two", Some("C"))]
+        );
+    }
+
+    #[test]
+    fn bounded_783_ambiguous_after_owner_eviction() {
+        for live in [false, true] {
+            let mut b = TranscriptBuffer::new(TranscriptLimits::with_content_limits(4, 256, 1024));
+            let project = |b: &mut TranscriptBuffer, update: &AcpSessionUpdate| {
+                if live {
+                    b.project_live_update(update, None, false, false);
+                } else {
+                    b.project_replayed_update(update);
+                }
+            };
+            for (txt, mid, rid) in [
+                ("one", "M", Some("A")),
+                ("two", "M", Some("B")),
+                ("unknown", "M", None),
+                ("x", "X", None),
+                ("y", "Y", None),
+                ("z", "Z", None),
+            ] {
+                project(&mut b, &agent_chunk(Some(txt), Some(mid), rid));
+            }
+            let snap = b.snapshot(test_binding());
+            assert!(snap.truncated);
+            assert_eq!(
+                snap.availability,
+                InteractiveTranscriptAvailability::Partial
+            );
+            assert_eq!(
+                snap.entries
+                    .iter()
+                    .map(|e| e.content.as_str())
+                    .collect::<Vec<_>>(),
+                ["unknown", "x", "y", "z"]
+            );
+            project(&mut b, &agent_chunk(Some("new"), Some("M"), None));
+            let after = b.snapshot(test_binding());
+            assert!(
+                after
+                    .entries
+                    .iter()
+                    .any(|e| e.content == "new" && e.client_request_id.is_none()),
+                "live={live} {after:?}"
+            );
+            assert!(after.entries.iter().all(|e| e.content != "unknownnew"));
+        }
+    }
+
+    #[test]
+    fn bounded_783_intervening_user_without_tag() {
+        for intervening in [false, true] {
+            let mut b = TranscriptBuffer::default();
+            b.reset_for_open(SessionOpenKind::Load);
+            b.project_replayed_update(&agent_chunk(Some("first"), Some("M"), None));
+            if intervening {
+                b.project_replayed_update(&user_chunk(Some("next question"), None, None));
+            }
+            b.project_replayed_update(&agent_chunk(Some("last"), Some("M"), Some("C")));
+            let after = b.snapshot(test_binding());
+            let view = after
+                .entries
+                .iter()
+                .map(|e| (e.content.as_str(), e.client_request_id.as_deref()))
+                .collect::<Vec<_>>();
+            if intervening {
+                assert_eq!(
+                    view,
+                    [
+                        ("first", None),
+                        ("next question", None),
+                        ("last", Some("C"))
+                    ]
+                );
+            } else {
+                assert_eq!(view, [("firstlast", Some("C"))]);
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_entry_rejects_late_request_promotion_after_owner_eviction() {
+        for live in [false, true] {
+            let mut b = TranscriptBuffer::new(TranscriptLimits::with_content_limits(4, 256, 1024));
+            let project = |b: &mut TranscriptBuffer, update: &AcpSessionUpdate| {
+                if live {
+                    b.project_live_update(update, None, false, false);
+                } else {
+                    b.project_replayed_update(update);
+                }
+            };
+            for (txt, mid, rid) in [
+                ("one", "M", Some("A")),
+                ("two", "M", Some("B")),
+                ("filler", "F", None),
+                ("unknown", "M", None),
+                ("x", "X", None),
+                ("y", "Y", None),
+            ] {
+                project(&mut b, &agent_chunk(Some(txt), Some(mid), rid));
+            }
+            let before = b.snapshot(test_binding());
+            assert!(before.truncated);
+            assert_eq!(
+                before.availability,
+                InteractiveTranscriptAvailability::Partial
+            );
+            assert_eq!(
+                before
+                    .entries
+                    .iter()
+                    .map(|e| (e.content.as_str(), e.client_request_id.as_deref()))
+                    .collect::<Vec<_>>(),
+                [
+                    ("filler", None),
+                    ("unknown", None),
+                    ("x", None),
+                    ("y", None),
+                ]
+            );
+
+            // Both A/M and B/M have been evicted and no User entry exists, yet the retained
+            // known-ambiguous `"unknown"` entry MUST remain permanently ineligible for `C/M`
+            // retroactive promotion.
+            project(&mut b, &agent_chunk(Some("late"), Some("M"), Some("C")));
+            let after = b.snapshot(test_binding());
+            assert_eq!(
+                after
+                    .entries
+                    .iter()
+                    .map(|e| (e.content.as_str(), e.client_request_id.as_deref()))
+                    .collect::<Vec<_>>(),
+                [
+                    ("unknown", None),
+                    ("x", None),
+                    ("y", None),
+                    ("late", Some("C")),
+                ],
+                "live={live} {after:?}"
+            );
+        }
     }
 }

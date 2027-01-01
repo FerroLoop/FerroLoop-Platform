@@ -23498,3 +23498,91 @@ fn jarvis_783r_unattributed_old_user_on_cap_and_timeout() {
         InteractiveTranscriptAvailability::Partial
     );
 }
+
+#[test]
+fn jarvis_783s_pre_b_two_chunks_after_b_timeout() {
+    use crate::session::test_hooks::arm_reader_before_wait_readable_gate;
+    use std::sync::mpsc::channel;
+    let (warm_tx, warm_rx) = channel();
+    let (send_tx, send_rx) = channel();
+    let (sent_tx, sent_rx) = channel();
+    let (handled_tx, handled_rx) = channel();
+    let (finish_tx, finish_rx) = channel();
+    let (mut transport, server) = spawn_fake_server(move |s| {
+        s.handle_standard_initialize();
+        s.handle_standard_session_new(TEST_SESSION_ID);
+        let a = s.expect_method("session/prompt");
+        s.send_result(&a["id"], json!({"stopReason":"end_turn"}));
+        warm_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_update(
+            TEST_SESSION_ID,
+            json!({"sessionUpdate":"usage_update","used":1,"size":1000}),
+            None,
+        );
+        send_rx.recv_timeout(TIMEOUT).unwrap();
+        for part in ["hel", "p"] {
+            s.send_update(
+                TEST_SESSION_ID,
+                json!({"sessionUpdate":"user_message_chunk","messageId":"U",
+                "content":{"type":"text","text":part}}),
+                None,
+            );
+        }
+        sent_tx.send(()).unwrap();
+        let b = s.expect_method("session/prompt");
+        finish_rx.recv_timeout(TIMEOUT).unwrap();
+        s.send_result(&b["id"], json!({"stopReason":"end_turn"}));
+        assert!(s.read_frame().is_none());
+    });
+    transport.notify_after_handled_frames(7, handled_tx);
+    let session =
+        AcpSession::launch_with_transport(launch_cfg(), binding_seed(), transport, None, TIMEOUT)
+            .unwrap();
+    let binding = session.binding().clone();
+    let a = session
+        .start_turn(TurnRequest::new(&binding, "A").unwrap(), "hello")
+        .unwrap();
+    assert!(session.wait_for_turn(&a, TIMEOUT).is_accepted());
+    assert_eq!(session.transcript_snapshot().entries[0].content, "hello");
+    let gate = arm_reader_before_wait_readable_gate(session.conn.conn_id, 4);
+    warm_tx.send(()).unwrap();
+    assert!(gate.wait_until_paused(TIMEOUT));
+    send_tx.send(()).unwrap();
+    sent_rx.recv_timeout(TIMEOUT).unwrap();
+    let b = session
+        .start_turn(TurnRequest::new(&binding, "B").unwrap(), "next")
+        .unwrap();
+    assert!(
+        session
+            .wait_for_turn(&b, Duration::ZERO)
+            .is_outcome_unknown()
+    );
+    gate.release();
+    finish_tx.send(()).unwrap();
+    handled_rx.recv_timeout(TIMEOUT).unwrap();
+    let snap = session.transcript_snapshot();
+    drop(session);
+    server.join();
+    assert_eq!(
+        snap.entries
+            .iter()
+            .find(|e| e.client_request_id.as_deref() == Some("A"))
+            .unwrap()
+            .content,
+        "hello",
+        "{snap:?}"
+    );
+    assert_eq!(
+        snap.entries
+            .iter()
+            .find(|e| e.client_request_id.as_deref() == Some("B"))
+            .unwrap()
+            .content,
+        "next"
+    );
+    assert!(
+        snap.entries
+            .iter()
+            .any(|e| e.content == "help" && e.client_request_id.is_none())
+    );
+}
