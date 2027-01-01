@@ -173,6 +173,55 @@ fn malformed_or_foreign_reply_fences_connection() {
 }
 
 #[test]
+fn conflicting_reply_discards_all_buffered_connection_evidence() {
+    let (_home, endpoint, listener) = fixture();
+    let server = serve(Box::new(listener), |conn| {
+        ready(conn);
+        let first = conn.expect_json();
+        conn.expect_json();
+        for frame in [
+            json!({"id":7,"method":"approval","params":{}}),
+            json!({"method":"item/started","params":{"itemId":"buffered"}}),
+            json!({"id":first["id"],"result":{"turn":"original"}}),
+            json!({"id":first["id"],"result":{"turn":"conflicting"}}),
+        ] {
+            conn.send_text(&frame.to_string());
+        }
+        assert!(conn.read_client_frame().is_none());
+    });
+
+    let mut conn = InteractiveConnection::connect(&endpoint, deadline()).unwrap();
+    let first = conn.begin_request("first", json!({}), deadline()).unwrap();
+    let second = conn.begin_request("second", json!({}), deadline()).unwrap();
+    let ServerEvent::Request { token, .. } = conn.next_event(deadline()).unwrap() else {
+        panic!("missing server request");
+    };
+    assert!(matches!(
+        conn.wait_reply(second, deadline()),
+        Err(InteractiveReadError::Protocol(
+            "unmatched or repeated app-server reply id"
+        ))
+    ));
+    assert!(matches!(
+        conn.wait_reply(first, deadline()),
+        Err(InteractiveReadError::Closed)
+    ));
+    assert!(matches!(
+        conn.next_event(deadline()),
+        Err(InteractiveReadError::Closed)
+    ));
+    assert!(conn.pop_event().is_none());
+    assert_eq!(
+        conn.respond(&token, json!({}), deadline())
+            .unwrap_err()
+            .reason,
+        "app-server request is stale or already answered"
+    );
+    assert_eq!(conn.buffered_bytes, 0);
+    server.join().unwrap();
+}
+
+#[test]
 fn full_event_queue_fences_connection_instead_of_dropping_requests() {
     let (_home, endpoint, listener) = fixture();
     let server = serve(Box::new(listener), |conn| {

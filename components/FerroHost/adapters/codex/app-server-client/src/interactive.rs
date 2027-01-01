@@ -278,6 +278,9 @@ impl InteractiveConnection {
         id: RpcRequestId,
         deadline: Instant,
     ) -> Result<RpcReply, InteractiveReadError> {
+        if !self.is_open() {
+            return Err(InteractiveReadError::Closed);
+        }
         if id.epoch != self.epoch {
             return Err(InteractiveReadError::ForeignOrConsumedRequest);
         }
@@ -305,6 +308,9 @@ impl InteractiveConnection {
 
     /// Receive an event while keeping replies available for their exact request id.
     pub fn next_event(&mut self, deadline: Instant) -> Result<ServerEvent, InteractiveReadError> {
+        if !self.is_open() {
+            return Err(InteractiveReadError::Closed);
+        }
         loop {
             check_read_deadline(deadline)?;
             if let Some(event) = self.pop_event() {
@@ -336,13 +342,15 @@ impl InteractiveConnection {
             result: &result,
         })?;
         let write = self.write_frame(OP_TEXT, &payload, deadline);
-        if !matches!(
-            write,
-            Err(InteractiveWriteError {
-                disposition: WriteDisposition::ProvedZeroBytesWritten,
-                ..
-            })
-        ) {
+        if self.is_open()
+            && !matches!(
+                write,
+                Err(InteractiveWriteError {
+                    disposition: WriteDisposition::ProvedZeroBytesWritten,
+                    ..
+                })
+            )
+        {
             self.server_requests.insert(token.id.clone(), true);
         }
         write
@@ -358,6 +366,10 @@ impl InteractiveConnection {
         self.wire = None;
         self.fragment = None;
         self.pending_pong = None;
+        self.replies.clear();
+        self.events.clear();
+        self.server_requests.clear();
+        self.buffered_bytes = 0;
     }
 
     fn write_frame(
