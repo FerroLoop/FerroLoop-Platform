@@ -1225,12 +1225,13 @@ fn remove_route_protocol_fields(entry: &mut Value, versioned: bool) {
 /// Quarantine raw rows before serde can either reject the entire table or ignore a
 /// protocol field on a Native route. The retained entries still go through their
 /// original decoder. Validate identities before removing a row so quarantine cannot
-/// hide a duplicate alias or a mismatched embedded identity.
+/// hide a duplicate alias or a mismatched embedded identity. On failure,
+/// return only the normalized reservations observed in the rejected snapshot.
 fn extract_unsupported_route_protocols(
     value: &mut Value,
     versioned: bool,
     read_projection: bool,
-) -> Result<BTreeSet<String>, ()> {
+) -> Result<BTreeSet<String>, BTreeSet<String>> {
     let wrapped = versioned
         || value
             .get("entries")
@@ -1244,6 +1245,7 @@ fn extract_unsupported_route_protocols(
         return Ok(BTreeSet::new());
     };
     let mut blocked = BTreeSet::new();
+    let mut valid_quarantine = true;
     for (key, entry) in entries.iter_mut() {
         let route = entry.get("route").unwrap_or(entry);
         let protocol = |object: &Value, supported: &str| {
@@ -1262,30 +1264,39 @@ fn extract_unsupported_route_protocols(
                     .get("payload")
                     .is_some_and(|payload| protocol(payload, supported)));
         if unsupported {
+            if let Some(persona) = normalize_persona(key) {
+                blocked.insert(persona);
+            } else {
+                valid_quarantine = false;
+            }
             if versioned {
                 remove_route_protocol_fields(entry, versioned);
-                persisted::validate_quarantined_entry(entry).ok_or(())?;
+                valid_quarantine &= persisted::validate_quarantined_entry(entry).is_some();
             }
-            blocked.insert(normalize_persona(key).ok_or(())?);
         } else if read_projection && !managed {
             // Exact Native labels are redundant in a passive projection. Do
             // not remove them from the strict writer's input.
             remove_route_protocol_fields(entry, versioned);
         }
     }
+    if !valid_quarantine {
+        return Err(blocked);
+    }
     if blocked.is_empty() {
         return Ok(blocked);
     }
     let mut seen = BTreeSet::new();
     for (key, entry) in entries.iter() {
-        let name = normalize_persona(key).ok_or(())?;
+        let Some(name) = normalize_persona(key) else {
+            return Err(blocked);
+        };
         if !seen.insert(name.clone()) {
-            return Err(());
+            return Err(blocked);
         }
         if let Some(persona) = entry.get("persona")
             && persona.as_str().and_then(normalize_persona).as_deref() != Some(&name)
         {
-            return Err(());
+            return Err(blocked);
         }
     }
     entries.retain(|key, _| normalize_persona(key).is_none_or(|key| !blocked.contains(&key)));
@@ -3621,18 +3632,24 @@ impl RouteTable {
             Err(error) if !versioned && (error.is_syntax() || error.is_eof()) => return Ok(None),
             Err(_) => return Err(()),
         };
-        let protocol_blocked = extract_unsupported_route_protocols(&mut value, versioned, true)?;
-        if versioned {
-            let mut table = persisted::decode_versioned_route_snapshot(value).ok_or(())?;
-            table.protocol_blocked = protocol_blocked;
-            return Ok(Some(table));
-        }
-        let table = Self::decode_legacy_route_file(&value);
+        let (table, protocol_blocked) =
+            match extract_unsupported_route_protocols(&mut value, versioned, true) {
+                Ok(blocked) if versioned => {
+                    (persisted::decode_versioned_route_snapshot(value), blocked)
+                }
+                Ok(blocked) => (Self::decode_legacy_route_file(&value), blocked),
+                Err(blocked) if !blocked.is_empty() => (None, blocked),
+                Err(_) => return Err(()),
+            };
         if protocol_blocked.is_empty() {
-            return Ok(table);
+            return if versioned {
+                table.map(Some).ok_or(())
+            } else {
+                Ok(table)
+            };
         }
-        // Even if every legacy entry was blocked, this snapshot owns those identities.
-        // Falling through to a legacy file would otherwise restore older transports.
+        // Keep reservations even if the snapshot failed structural validation.
+        // Neither legacy fallback nor discovery may revive those routes.
         let mut table = table.unwrap_or_default();
         table.protocol_blocked = protocol_blocked;
         Ok(Some(table))
@@ -15127,7 +15144,12 @@ mod tests {
         }
     }
 
-    fn codex_rollout_fixture(home: &Path, thread_id: &str, persona: &str, ms: u64) -> PathBuf {
+    pub(super) fn codex_rollout_fixture(
+        home: &Path,
+        thread_id: &str,
+        persona: &str,
+        ms: u64,
+    ) -> PathBuf {
         let day = home.join(".codex/sessions/2026/11/09");
         fs::create_dir_all(&day).unwrap();
         let rollout = day.join(format!("rollout-2026-11-09T00-00-00-{thread_id}.jsonl"));

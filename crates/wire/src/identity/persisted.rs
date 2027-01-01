@@ -283,9 +283,11 @@ fn decode_route(value: Value) -> Option<VendorRoute> {
 mod tests {
     use std::{fs, io};
 
+    use fl_core::at::At;
     use tempfile::TempDir;
 
     use super::*;
+    use crate::identity::tests::codex_rollout_fixture;
 
     fn disk_snapshot_entry(persona: &str, route: Value) -> Value {
         serde_json::json!({
@@ -679,8 +681,23 @@ mod tests {
         versioned["entries"]["cy"]["route"]["payload"]["session_protocol"] =
             serde_json::json!("future_v2");
         versioned["entries"]["cy"]["hydration_generation"] = Value::Null;
+        let cached = RouteTable::load_with_legacy(&primary, Some(&fallback));
+        assert!(cached.get("cy").is_some(), "legacy control must contain cy");
+
+        let now = At::from_unix_millis(5);
+        let thread = "018fad03-5d92-73bd-a0e6-36125a5458fd";
+        codex_rollout_fixture(tmp.path(), thread, "cy", 1_700_000_000_001);
+        let mut discovered = RouteTable::default();
+        discovered.discover_routes(Some(tmp.path()), now.clone());
+        assert_eq!(
+            discovered.get("cy").unwrap().route.session_identity(),
+            Some(("codex", thread)),
+            "discovery control must find the fake Native route"
+        );
+
         for (field, invalid) in [
             ("/entries/cy/updated_at", serde_json::json!("yesterday")),
+            ("/entries/bea/updated_at", serde_json::json!("yesterday")),
             ("/entries/cy/hydration_generation", serde_json::json!(42)),
             ("/entries/cy/route/vendor", serde_json::json!("Codex")),
             ("/entries/cy/route/native_id", Value::Null),
@@ -692,16 +709,24 @@ mod tests {
             let bytes = serde_json::to_vec(&candidate).unwrap();
             fs::write(&primary, &bytes).unwrap();
 
-            assert!(
-                RouteTable::load(Some(&primary)).get("bea").is_none(),
-                "{field}"
-            );
-            assert!(
-                RouteTable::load_with_legacy(&primary, Some(&fallback))
-                    .get("bea")
-                    .is_none(),
-                "{field}"
-            );
+            for mut diagnostic in [
+                RouteTable::load(Some(&primary)),
+                RouteTable::load_with_legacy(&primary, Some(&fallback)),
+            ] {
+                assert!(diagnostic.entries.is_empty(), "{field}");
+
+                let mut merged = cached.clone();
+                merged.merge_newer(diagnostic.clone());
+                assert!(merged.get("cy").is_none(), "{field}: cached cy survived");
+                assert!(merged.get("bea").is_some(), "{field}: cached bea was lost");
+
+                diagnostic.discover_routes(Some(tmp.path()), now.clone());
+                assert!(
+                    diagnostic.get("cy").is_none(),
+                    "{field}: discovery resurrected cy"
+                );
+                assert!(diagnostic.is_protocol_blocked(" Cy "), "{field}");
+            }
             assert_eq!(
                 RouteTable::load_for_dispatch(Some(&primary))
                     .unwrap_err()
