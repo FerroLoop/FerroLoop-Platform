@@ -184,6 +184,7 @@ describe("ACP transcript state helpers", () => {
     const obs = observeSessionIncarnation(tracker, resumeExpected);
     expect(obs).toEqual({
       changed: true,
+      replaced: false,
       rejected: false,
       effectiveProtocol: "acp_v1_stdio",
       effectiveAcpSessionId: "acp-conv-1",
@@ -222,6 +223,7 @@ describe("ACP transcript state helpers", () => {
     const staleSessionsObs = observeSessionIncarnation(tracker, expected);
     expect(staleSessionsObs).toEqual({
       changed: false,
+      replaced: false,
       rejected: true,
       effectiveProtocol: "acp_v1_stdio",
       effectiveAcpSessionId: "acp-conv-1",
@@ -368,6 +370,7 @@ describe("ACP transcript state helpers", () => {
     const aEpoch2 = { ...aEpoch1, acpTranscriptEpoch: "epoch-a2" };
     expect(observeSessionIncarnation(tracker, aEpoch2)).toEqual({
       changed: true,
+      replaced: false,
       rejected: false,
       effectiveProtocol: "acp_v1_stdio",
       effectiveAcpSessionId: "acp-alice-1",
@@ -586,6 +589,7 @@ describe("ACP transcript state helpers", () => {
       }),
     ).toEqual({
       changed: true,
+      replaced: false,
       rejected: false,
       effectiveProtocol: "acp_v1_stdio",
       effectiveAcpSessionId: "acp-cold-1",
@@ -626,6 +630,7 @@ describe("ACP transcript state helpers", () => {
       }),
     ).toEqual({
       changed: false,
+      replaced: false,
       rejected: false,
       effectiveProtocol: "acp_v1_stdio",
       effectiveAcpSessionId: "acp-cold-1",
@@ -644,6 +649,7 @@ describe("ACP transcript state helpers", () => {
       }),
     ).toEqual({
       changed: false,
+      replaced: false,
       rejected: false,
       effectiveProtocol: "acp_v1_stdio",
       effectiveAcpSessionId: "acp-cold-1",
@@ -661,6 +667,7 @@ describe("ACP transcript state helpers", () => {
       }),
     ).toEqual({
       changed: true,
+      replaced: false,
       rejected: false,
       effectiveProtocol: "acp_v1_stdio",
       effectiveAcpSessionId: "acp-cold-1",
@@ -714,6 +721,7 @@ describe("ACP transcript state helpers", () => {
       }),
     ).toEqual({
       changed: false,
+      replaced: false,
       rejected: false,
       effectiveProtocol: "acp_v1_stdio",
       effectiveAcpSessionId: "acp-503-1",
@@ -823,6 +831,7 @@ describe("ACP transcript state helpers", () => {
       }),
     ).toEqual({
       changed: false,
+      replaced: false,
       rejected: false,
       effectiveProtocol: "acp_v1_stdio",
       effectiveAcpSessionId: "acp-unbound",
@@ -839,6 +848,7 @@ describe("ACP transcript state helpers", () => {
       }),
     ).toEqual({
       changed: true,
+      replaced: false,
       rejected: false,
       effectiveProtocol: "acp_v1_stdio",
       effectiveAcpSessionId: "acp-v1",
@@ -854,6 +864,7 @@ describe("ACP transcript state helpers", () => {
       }),
     ).toEqual({
       changed: true,
+      replaced: true,
       rejected: false,
       effectiveProtocol: "acp_v1_stdio",
       effectiveAcpSessionId: "acp-v2",
@@ -873,6 +884,7 @@ describe("ACP transcript state helpers", () => {
       }),
     ).toEqual({
       changed: false,
+      replaced: false,
       rejected: true,
       effectiveProtocol: "acp_v1_stdio",
       effectiveAcpSessionId: "acp-v2",
@@ -894,6 +906,7 @@ describe("ACP transcript state helpers", () => {
       }),
     ).toEqual({
       changed: true,
+      replaced: true,
       rejected: false,
       effectiveProtocol: "native",
       effectiveAcpSessionId: null,
@@ -913,6 +926,7 @@ describe("ACP transcript state helpers", () => {
       }),
     ).toEqual({
       changed: false,
+      replaced: false,
       rejected: true,
       effectiveProtocol: "native",
       effectiveAcpSessionId: null,
@@ -968,6 +982,7 @@ describe("ACP transcript state helpers", () => {
       }),
     ).toEqual({
       changed: false,
+      replaced: false,
       rejected: false,
       effectiveProtocol: "acp_v1_stdio",
       effectiveAcpSessionId: "acp-res-1",
@@ -985,6 +1000,7 @@ describe("ACP transcript state helpers", () => {
       }),
     ).toEqual({
       changed: false,
+      replaced: false,
       rejected: false,
       effectiveProtocol: "acp_v1_stdio",
       effectiveAcpSessionId: "acp-res-1",
@@ -1000,6 +1016,7 @@ describe("ACP transcript state helpers", () => {
       }),
     ).toEqual({
       changed: true,
+      replaced: false,
       rejected: false,
       effectiveProtocol: "acp_v1_stdio",
       effectiveAcpSessionId: "acp-res-1",
@@ -1045,11 +1062,151 @@ describe("ACP transcript state helpers", () => {
       }),
     ).toEqual({
       changed: false,
+      replaced: false,
       rejected: false,
       effectiveProtocol: "acp_v1_stdio",
       effectiveAcpSessionId: "acp-res-2",
       effectiveEpoch: "epoch-2",
     });
     expect(tracker.sessions.get("hosted-resume-503")?.retiredEpochs.has("epoch-2")).toBe(false);
+  });
+
+  it("sets replaced: true on observeSessionIncarnation ONLY for genuine non-null protocol or acpSessionId replacement/rollback", () => {
+    const tracker = createAcpIncarnationTracker();
+
+    // 1. Initial creation with cold-start null metadata -> replaced: false.
+    expect(
+      observeSessionIncarnation(tracker, {
+        sessionId: "hosted-enrich",
+        sessionProtocol: null,
+        acpSessionId: null,
+      }),
+    ).toEqual({
+      changed: true,
+      replaced: false,
+      rejected: false,
+      effectiveProtocol: null,
+      effectiveAcpSessionId: null,
+      effectiveEpoch: null,
+    });
+
+    // 2. Cold-start null -> non-null metadata enrichment -> replaced: false!
+    expect(
+      observeSessionIncarnation(tracker, {
+        sessionId: "hosted-enrich",
+        sessionProtocol: "acp_v1_stdio",
+        acpSessionId: "acp-1",
+        acpTranscriptEpoch: "epoch-1",
+      }),
+    ).toEqual({
+      changed: true,
+      replaced: false,
+      rejected: false,
+      effectiveProtocol: "acp_v1_stdio",
+      effectiveAcpSessionId: "acp-1",
+      effectiveEpoch: "epoch-1",
+    });
+
+    // 3. Resume epoch change on the SAME acpSessionId -> replaced: false.
+    expect(
+      observeSessionIncarnation(tracker, {
+        sessionId: "hosted-enrich",
+        sessionProtocol: "acp_v1_stdio",
+        acpSessionId: "acp-1",
+        acpTranscriptEpoch: "epoch-2",
+      }),
+    ).toEqual({
+      changed: true,
+      replaced: false,
+      rejected: false,
+      effectiveProtocol: "acp_v1_stdio",
+      effectiveAcpSessionId: "acp-1",
+      effectiveEpoch: "epoch-2",
+    });
+
+    // 4. Rejected retired-epoch poll -> replaced: false.
+    expect(
+      observeSessionIncarnation(tracker, {
+        sessionId: "hosted-enrich",
+        sessionProtocol: "acp_v1_stdio",
+        acpSessionId: "acp-1",
+        acpTranscriptEpoch: "epoch-1",
+      }),
+    ).toEqual({
+      changed: false,
+      replaced: false,
+      rejected: true,
+      effectiveProtocol: "acp_v1_stdio",
+      effectiveAcpSessionId: "acp-1",
+      effectiveEpoch: "epoch-2",
+    });
+
+    // 5. Explicit stop (non-null -> null epoch) -> replaced: false.
+    expect(
+      observeSessionIncarnation(tracker, {
+        sessionId: "hosted-enrich",
+        sessionProtocol: "acp_v1_stdio",
+        acpSessionId: "acp-1",
+        acpTranscriptEpoch: null,
+      }),
+    ).toEqual({
+      changed: true,
+      replaced: false,
+      rejected: false,
+      effectiveProtocol: "acp_v1_stdio",
+      effectiveAcpSessionId: "acp-1",
+      effectiveEpoch: null,
+    });
+
+    // 6. Genuine in-place ACP replacement (acp-1 -> acp-2) -> replaced: true!
+    expect(
+      observeSessionIncarnation(tracker, {
+        sessionId: "hosted-enrich",
+        sessionProtocol: "acp_v1_stdio",
+        acpSessionId: "acp-2",
+        acpTranscriptEpoch: "epoch-3",
+      }),
+    ).toEqual({
+      changed: true,
+      replaced: true,
+      rejected: false,
+      effectiveProtocol: "acp_v1_stdio",
+      effectiveAcpSessionId: "acp-2",
+      effectiveEpoch: "epoch-3",
+    });
+
+    // 7. Genuine ACP -> native rollback -> replaced: true!
+    expect(
+      observeSessionIncarnation(tracker, {
+        sessionId: "hosted-enrich",
+        sessionProtocol: "native",
+        acpSessionId: null,
+        acpTranscriptEpoch: null,
+      }),
+    ).toEqual({
+      changed: true,
+      replaced: true,
+      rejected: false,
+      effectiveProtocol: "native",
+      effectiveAcpSessionId: null,
+      effectiveEpoch: null,
+    });
+
+    // 8. Genuine native -> ACP upgrade -> replaced: true!
+    expect(
+      observeSessionIncarnation(tracker, {
+        sessionId: "hosted-enrich",
+        sessionProtocol: "acp_v1_stdio",
+        acpSessionId: "acp-3",
+        acpTranscriptEpoch: "epoch-4",
+      }),
+    ).toEqual({
+      changed: true,
+      replaced: true,
+      rejected: false,
+      effectiveProtocol: "acp_v1_stdio",
+      effectiveAcpSessionId: "acp-3",
+      effectiveEpoch: "epoch-4",
+    });
   });
 });

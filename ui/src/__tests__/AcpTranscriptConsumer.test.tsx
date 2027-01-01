@@ -88,6 +88,7 @@ const SAMPLE_FENCE: AcpUncertainPermissionFence = {
 interface AppHarnessOptions {
   initialSessions: DiscoveredSessionSummary[];
   initialAgent?: string;
+  onSessions?: () => Promise<Response> | Response;
   onTranscript: (target: string, url: string) => Promise<Response> | Response;
   onInterrupt?: (target: string) => Promise<Response> | Response;
   onQueue?: (target: string) => Promise<Response> | Response;
@@ -97,6 +98,8 @@ interface AppHarnessOptions {
 
 function mountAppHarness(opts: AppHarnessOptions) {
   let sessions: DiscoveredSessionSummary[] = opts.initialSessions;
+  let sessionsHandler: () => Promise<Response> | Response =
+    opts.onSessions ?? (() => jsonResponse({ sessions }));
   let transcriptHandler = opts.onTranscript;
   let interruptHandler =
     opts.onInterrupt ??
@@ -191,7 +194,7 @@ function mountAppHarness(opts: AppHarnessOptions) {
       return jsonResponse({ agents, areas: [], routes: [] });
     }
     if (url.endsWith("/api/v1/sessions")) {
-      return jsonResponse({ sessions });
+      return await sessionsHandler();
     }
     if (url.endsWith("/api/v1/hosted-sessions")) {
       return jsonResponse({ sessions: [] });
@@ -268,6 +271,9 @@ function mountAppHarness(opts: AppHarnessOptions) {
     fetchMock,
     setSessions(next: DiscoveredSessionSummary[]) {
       sessions = next;
+    },
+    setSessionsHandler(fn: () => Promise<Response> | Response) {
+      sessionsHandler = fn;
     },
     setTranscriptHandler(fn: AppHarnessOptions["onTranscript"]) {
       transcriptHandler = fn;
@@ -3864,6 +3870,518 @@ describe("ACP Transcript UI Consumer (PR 2)", () => {
       await waitFor(() => {
         expect(screen.getByTestId("activity-tag-bob")).toHaveAttribute("data-activity", "working");
       });
+    } finally {
+      h.unmount();
+    }
+  });
+
+  it("preserves live in_flight_unconfirmed across cold-start null -> non-null metadata enrichment via /transcript 200 queue_unavailable, 503, and /sessions", async () => {
+    const makeColdSession = (id: string): DiscoveredSessionSummary => ({
+      id,
+      source: "route",
+      adapter: "synthetic",
+      persona: "alice",
+      status: "active",
+      // session_protocol and acp_session_id initially unknown (null/omitted).
+    });
+
+    // Case A: /transcript 200 OK with queue_unavailable: true enriches null -> acp_v1_stdio / acp-1.
+    {
+      const sessionId = "hosted-alice-cold-200";
+      const coldSession = makeColdSession(sessionId);
+      let stage: "cold" | "enrich-200-qu" = "cold";
+      const h = mountAppHarness({
+        initialSessions: [coldSession],
+        initialAgent: "alice",
+        onTranscript: () => {
+          if (stage === "cold") {
+            return jsonResponse({
+              session_id: sessionId,
+              resolved_session_id: sessionId,
+              turns: [
+                {
+                  index: 0,
+                  role: "assistant",
+                  content: "Cold start initial 200",
+                  thinking: null,
+                  tool_calls: [],
+                  created_at: null,
+                },
+              ],
+              is_busy: false,
+              queue: [],
+            });
+          }
+          return jsonResponse({
+            session_id: sessionId,
+            resolved_session_id: sessionId,
+            acp_session_id: "acp-1",
+            transcript_epoch: "epoch-1",
+            transcript_availability: "available",
+            transcript_truncated: false,
+            transcript_revision: 1,
+            total_turns: 1,
+            turns: [acpTurn(0, "assistant", "Enriched via 200 queue_unavailable", "acp-enr-200", false)],
+            queue_unavailable: true,
+          });
+        },
+        onSendPrompt: () => {
+          stage = "enrich-200-qu";
+          return jsonResponse({
+            session_id: sessionId,
+            queued: false,
+            delivered: false,
+            delivery_stage: "unconfirmed",
+            is_busy: true,
+            in_flight_unconfirmed: true,
+            queue: [],
+            queue_epoch: "q-1",
+          });
+        },
+      });
+
+      try {
+        await screen.findByText("Cold start initial 200");
+        fireEvent.change(screen.getByLabelText("Message"), { target: { value: "Prompt timing out" } });
+        fireEvent.click(screen.getByRole("button", { name: /Send Message/i }));
+
+        await screen.findByText("Enriched via 200 queue_unavailable");
+        expect(screen.getByTestId("queue-unavailable-banner")).toBeInTheDocument();
+        expect(screen.getByText(/Previous send could not be confirmed/i)).toBeInTheDocument();
+      } finally {
+        h.unmount();
+      }
+    }
+
+    // Case B: /transcript 503 omitting in_flight_unconfirmed enriches null -> acp_v1_stdio / acp-1.
+    {
+      const sessionId = "hosted-alice-cold-503";
+      const coldSession = makeColdSession(sessionId);
+      let stage: "cold" | "enrich-503" = "cold";
+      const h = mountAppHarness({
+        initialSessions: [coldSession],
+        initialAgent: "alice",
+        onTranscript: () => {
+          if (stage === "cold") {
+            return jsonResponse({
+              session_id: sessionId,
+              resolved_session_id: sessionId,
+              turns: [
+                {
+                  index: 0,
+                  role: "assistant",
+                  content: "Cold start initial 503",
+                  thinking: null,
+                  tool_calls: [],
+                  created_at: null,
+                },
+              ],
+              is_busy: false,
+              queue: [],
+            });
+          }
+          return jsonResponse(
+            {
+              code: "transcript_unavailable",
+              reason: "protocol_integrity_fenced",
+              resolved_session_id: sessionId,
+              acp_session_id: "acp-1",
+              transcript_epoch: "epoch-1",
+            },
+            503,
+          );
+        },
+        onSendPrompt: () => {
+          stage = "enrich-503";
+          return jsonResponse({
+            session_id: sessionId,
+            queued: false,
+            delivered: false,
+            delivery_stage: "unconfirmed",
+            is_busy: true,
+            in_flight_unconfirmed: true,
+            queue: [],
+            queue_epoch: "q-1",
+          });
+        },
+      });
+
+      try {
+        await screen.findByText("Cold start initial 503");
+        fireEvent.change(screen.getByLabelText("Message"), { target: { value: "Prompt before 503 enrich" } });
+        fireEvent.click(screen.getByRole("button", { name: /Send Message/i }));
+
+        await screen.findByTestId("chat-history-unavailable");
+        expect(screen.getByText(/Previous send could not be confirmed/i)).toBeInTheDocument();
+      } finally {
+        h.unmount();
+      }
+    }
+
+    // Case C: /sessions poll enriches null -> acp_v1_stdio / acp-1 via advanceTranscriptSelection.
+    {
+      const sessionId = "hosted-alice-cold-sessions";
+      const coldSession = makeColdSession(sessionId);
+      let stage: "cold" | "enrich-sessions" = "cold";
+      const h = mountAppHarness({
+        initialSessions: [coldSession],
+        initialAgent: "alice",
+        onTranscript: () => {
+          if (stage === "cold") {
+            return jsonResponse({
+              session_id: sessionId,
+              resolved_session_id: sessionId,
+              turns: [
+                {
+                  index: 0,
+                  role: "assistant",
+                  content: "Cold start initial sessions",
+                  thinking: null,
+                  tool_calls: [],
+                  created_at: null,
+                },
+              ],
+              is_busy: false,
+              queue: [],
+            });
+          }
+          return jsonResponse({
+            session_id: sessionId,
+            resolved_session_id: sessionId,
+            acp_session_id: "acp-1",
+            transcript_epoch: "epoch-1",
+            transcript_availability: "available",
+            transcript_truncated: false,
+            transcript_revision: 1,
+            total_turns: 1,
+            turns: [acpTurn(0, "assistant", "Enriched via sessions poll", "acp-enr-sess", false)],
+            queue_unavailable: true,
+          });
+        },
+        onSendPrompt: () => {
+          stage = "enrich-sessions";
+          h.setSessions([
+            {
+              ...coldSession,
+              session_protocol: "acp_v1_stdio",
+              acp_session_id: "acp-1",
+              acp_generation: 1,
+              acp_transcript_epoch: "epoch-1",
+              queue_unavailable: true,
+            },
+          ]);
+          return jsonResponse({
+            session_id: sessionId,
+            queued: false,
+            delivered: false,
+            delivery_stage: "unconfirmed",
+            is_busy: true,
+            in_flight_unconfirmed: true,
+            queue: [],
+            queue_epoch: "q-1",
+          });
+        },
+      });
+
+      try {
+        await screen.findByText("Cold start initial sessions");
+        fireEvent.change(screen.getByLabelText("Message"), { target: { value: "Prompt before sessions enrich" } });
+        fireEvent.click(screen.getByRole("button", { name: /Send Message/i }));
+
+        await screen.findByText("Enriched via sessions poll");
+        expect(screen.getByTestId("queue-unavailable-banner")).toBeInTheDocument();
+        expect(screen.getByText(/Previous send could not be confirmed/i)).toBeInTheDocument();
+      } finally {
+        h.unmount();
+      }
+    }
+  });
+
+  it("clears unconfirmedBySession when a background session is replaced in-place or rolled back while viewing another agent", async () => {
+    const aliceV1Unconfirmed: DiscoveredSessionSummary = {
+      id: "hosted-alice",
+      source: "route",
+      adapter: "synthetic",
+      persona: "alice",
+      status: "active",
+      session_protocol: "acp_v1_stdio",
+      acp_session_id: "acp-v1",
+      acp_generation: 1,
+      acp_transcript_epoch: "epoch-1",
+      is_busy: true,
+      is_working: false,
+      in_flight_unconfirmed: true,
+    };
+    const aliceV2Replaced: DiscoveredSessionSummary = {
+      id: "hosted-alice",
+      source: "route",
+      adapter: "synthetic",
+      persona: "alice",
+      status: "active",
+      session_protocol: "acp_v1_stdio",
+      acp_session_id: "acp-v2",
+      acp_generation: 2,
+      acp_transcript_epoch: "epoch-2",
+      is_busy: false,
+      is_working: false,
+      in_flight_unconfirmed: false,
+    };
+    const aliceNativeRollback: DiscoveredSessionSummary = {
+      id: "hosted-alice",
+      source: "route",
+      adapter: "synthetic",
+      persona: "alice",
+      status: "active",
+      session_protocol: "native",
+      updated_at: "2027-01-01T12:20:00Z",
+    };
+    const bobSession: DiscoveredSessionSummary = {
+      id: "hosted-bob",
+      source: "route",
+      adapter: "synthetic",
+      persona: "bob",
+      status: "active",
+      session_protocol: "native",
+      updated_at: "2027-01-01T12:00:00Z",
+    };
+
+    let bobSeq = 1;
+    let aliceStage: "v1-unconfirmed" | "v2-qu" | "v2-unconfirmed" | "native-503" = "v1-unconfirmed";
+
+    const h = mountAppHarness({
+      initialSessions: [aliceV1Unconfirmed, bobSession],
+      initialAgent: "alice",
+      onTranscript: (target) => {
+        if (target === "hosted-bob") {
+          return jsonResponse({
+            session_id: "hosted-bob",
+            resolved_session_id: "hosted-bob",
+            turns: [
+              {
+                index: 0,
+                role: "assistant",
+                content: `Bob foreground seq ${bobSeq}`,
+                thinking: null,
+                tool_calls: [],
+                created_at: "2027-01-01T12:00:00Z",
+              },
+            ],
+            is_busy: false,
+            queue: [],
+          });
+        }
+        if (aliceStage === "v1-unconfirmed") {
+          return jsonResponse({
+            session_id: "hosted-alice",
+            resolved_session_id: "hosted-alice",
+            acp_session_id: "acp-v1",
+            transcript_epoch: "epoch-1",
+            transcript_availability: "available",
+            transcript_truncated: false,
+            transcript_revision: 1,
+            total_turns: 1,
+            turns: [acpTurn(0, "assistant", "Alice v1 unconfirmed turn", "acp-bg-a1", false)],
+            is_busy: true,
+            is_working: false,
+            in_flight_unconfirmed: true,
+            queue: [],
+            queue_epoch: "q-1",
+          });
+        }
+        if (aliceStage === "v2-qu") {
+          return jsonResponse({
+            session_id: "hosted-alice",
+            resolved_session_id: "hosted-alice",
+            acp_session_id: "acp-v2",
+            transcript_epoch: "epoch-2",
+            transcript_availability: "available",
+            transcript_truncated: false,
+            transcript_revision: 1,
+            total_turns: 1,
+            turns: [acpTurn(0, "assistant", "Alice v2 after background replace", "acp-bg-a2", false)],
+            queue_unavailable: true,
+          });
+        }
+        if (aliceStage === "v2-unconfirmed") {
+          return jsonResponse({
+            session_id: "hosted-alice",
+            resolved_session_id: "hosted-alice",
+            acp_session_id: "acp-v2",
+            transcript_epoch: "epoch-2",
+            transcript_availability: "available",
+            transcript_truncated: false,
+            transcript_revision: 2,
+            total_turns: 1,
+            turns: [acpTurn(0, "assistant", "Alice v2 latched unconfirmed", "acp-bg-a2u", false)],
+            is_busy: true,
+            is_working: false,
+            in_flight_unconfirmed: true,
+            queue: [],
+            queue_epoch: "q-2",
+          });
+        }
+        return jsonResponse(
+          {
+            code: "transcript_unavailable",
+            reason: "unstable_or_unreadable",
+          },
+          503,
+        );
+      },
+    });
+
+    try {
+      // 1. Alice starts on acp-v1/epoch-1 with live in_flight_unconfirmed: true.
+      await screen.findByText("Alice v1 unconfirmed turn");
+      expect(screen.getByText(/Previous send could not be confirmed/i)).toBeInTheDocument();
+
+      // 2. Switch to Bob.
+      fireEvent.click(screen.getByTestId("agent-row-bob"));
+      await screen.findByText("Bob foreground seq 1");
+
+      // 3. While viewing Bob, /sessions poll reports hosted-alice replaced in-place to acp-v2/epoch-2.
+      // Alice's v2 transcript returns queue_unavailable: true so switch-back does not overwrite unconfirmedBySession.
+      bobSeq = 2;
+      aliceStage = "v2-qu";
+      h.setSessions([aliceV2Replaced, bobSession]);
+      h.refresh();
+      await screen.findByText("Bob foreground seq 2");
+
+      // 4. Switch back to Alice -> stale acp-v1 unconfirmed warning MUST be gone!
+      fireEvent.click(screen.getByTestId("agent-row-alice"));
+      await screen.findByText("Alice v2 after background replace");
+      expect(screen.getByTestId("queue-unavailable-banner")).toBeInTheDocument();
+      expect(screen.queryByText(/Previous send could not be confirmed/i)).toBeNull();
+
+      // 5. Latch unconfirmed on v2, switch to Bob, roll Alice back to native in background -> switch back stays clear!
+      aliceStage = "v2-unconfirmed";
+      h.setSessions([{ ...aliceV2Replaced, is_busy: true, in_flight_unconfirmed: true }, bobSession]);
+      h.refresh();
+      await screen.findByText("Alice v2 latched unconfirmed");
+      expect(screen.getByText(/Previous send could not be confirmed/i)).toBeInTheDocument();
+
+      bobSeq = 3;
+      fireEvent.click(screen.getByTestId("agent-row-bob"));
+      await screen.findByText("Bob foreground seq 3");
+
+      bobSeq = 4;
+      aliceStage = "native-503";
+      h.setSessions([aliceNativeRollback, bobSession]);
+      h.refresh();
+      await screen.findByText("Bob foreground seq 4");
+
+      fireEvent.click(screen.getByTestId("agent-row-alice"));
+      await screen.findByTestId("chat-history-unavailable");
+      expect(screen.queryByText(/Previous send could not be confirmed/i)).toBeNull();
+    } finally {
+      h.unmount();
+    }
+  });
+
+  it("does not let a stale in-flight /sessions poll with mayReadTranscript === false resurrect cleared in_flight_unconfirmed", async () => {
+    const queuedItem: QueuedOperatorPrompt = {
+      id: "q-stale-poll-1",
+      session_id: "hosted-alice",
+      prompt: "Queued item triggering fresher /queue refresh",
+      by: "owner",
+      created_at: "2027-01-01T12:00:00Z",
+    };
+    const aliceUnconfirmedSession: DiscoveredSessionSummary = {
+      id: "hosted-alice",
+      source: "route",
+      adapter: "synthetic",
+      persona: "alice",
+      status: "active",
+      session_protocol: "acp_v1_stdio",
+      acp_session_id: "acp-v1",
+      acp_generation: 1,
+      acp_transcript_epoch: "epoch-1",
+      is_busy: true,
+      is_working: false,
+      in_flight_unconfirmed: true,
+    };
+
+    let releaseStaleSessionsPoll: ((res: Response) => void) | null = null;
+    let holdNextSessionsPoll = false;
+
+    const h = mountAppHarness({
+      initialSessions: [aliceUnconfirmedSession],
+      initialAgent: "alice",
+      onSessions: () => {
+        if (holdNextSessionsPoll) {
+          holdNextSessionsPoll = false;
+          return new Promise<Response>((resolve) => {
+            releaseStaleSessionsPoll = resolve;
+          });
+        }
+        return jsonResponse({ sessions: [aliceUnconfirmedSession] });
+      },
+      onTranscript: () =>
+        jsonResponse({
+          session_id: "hosted-alice",
+          resolved_session_id: "hosted-alice",
+          acp_session_id: "acp-v1",
+          transcript_epoch: "epoch-1",
+          transcript_availability: "available",
+          transcript_truncated: false,
+          transcript_revision: 1,
+          total_turns: 1,
+          turns: [acpTurn(0, "assistant", "Alice initial unconfirmed", "acp-stale-0", false)],
+          is_busy: true,
+          is_working: false,
+          in_flight_unconfirmed: true,
+          queue: [queuedItem],
+          queue_epoch: "q-1",
+        }),
+      onCancelQueued: () =>
+        jsonResponse({
+          session_id: "hosted-alice",
+          status: "cancelled",
+          prompt_id: "q-stale-poll-1",
+          is_busy: false,
+          queue: [],
+          queue_epoch: "q-2",
+        }),
+      onQueue: () =>
+        jsonResponse({
+          session_id: "hosted-alice",
+          is_busy: false,
+          is_working: false,
+          in_flight_unconfirmed: false,
+          queue: [],
+          queue_epoch: "q-2",
+        }),
+    });
+
+    try {
+      // 1. Alice starts with live in_flight_unconfirmed: true and a queued prompt.
+      await screen.findByText("Alice initial unconfirmed");
+      expect(screen.getByText(/Previous send could not be confirmed/i)).toBeInTheDocument();
+      expect(screen.getByTestId("queued-cancel-q-stale-poll-1")).toBeInTheDocument();
+
+      // 2. Start a refresh whose /api/v1/sessions request is held in-flight.
+      holdNextSessionsPoll = true;
+      h.refresh();
+      await waitFor(() => expect(releaseStaleSessionsPoll).not.toBeNull());
+
+      // 3. While /sessions is in-flight, complete a fresher /queue refresh returning in_flight_unconfirmed: false
+      // (clearing the banner and invalidating the held poll's transcriptGuard ticket so mayReadTranscript === false).
+      fireEvent.click(screen.getByTestId("queued-cancel-q-stale-poll-1"));
+      await waitFor(() => {
+        expect(screen.queryByText(/Previous send could not be confirmed/i)).toBeNull();
+        expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Idle");
+      });
+
+      // 4. Release the stale in-flight /sessions poll returning stale in_flight_unconfirmed: true.
+      // Because mayReadTranscript is false, unconfirmedBySession MUST NOT be overwritten back to true!
+      await act(async () => {
+        releaseStaleSessionsPoll!(jsonResponse({ sessions: [aliceUnconfirmedSession] }));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(screen.queryByText(/Previous send could not be confirmed/i)).toBeNull();
+      expect(screen.getByTestId("session-busy-badge")).toHaveTextContent("Idle");
     } finally {
       h.unmount();
     }

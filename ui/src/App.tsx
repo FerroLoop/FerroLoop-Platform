@@ -1450,6 +1450,15 @@ export const App: React.FC<AppProps> = ({
       status: previous && sameTranscriptOwner(previous.owner, owner) ? previous.status : "loading",
     }));
   }, []);
+  const [unconfirmedBySession, setUnconfirmedBySession] = useState<Record<string, boolean>>({});
+  const clearUnconfirmedForSession = useCallback((sessionId: string) => {
+    setUnconfirmedBySession((prev) => {
+      if (!(sessionId in prev)) return prev;
+      const next = { ...prev };
+      delete next[sessionId];
+      return next;
+    });
+  }, []);
   const advanceTranscriptSelection = useCallback((
     agentKey: string,
     sessionId: string | null,
@@ -1457,6 +1466,7 @@ export const App: React.FC<AppProps> = ({
       sessionProtocol?: SessionProtocolKind | null;
       acpSessionId?: string | null;
       acpTranscriptEpoch?: string | null;
+      replaced?: boolean;
     },
   ) => {
     const previousOwner = ownerRef.current;
@@ -1502,18 +1512,21 @@ export const App: React.FC<AppProps> = ({
         (item) => (item.agentKey ?? "").trim().toLowerCase() !== normalizedKey,
       );
     }
+    const protocolReplaced =
+      previousOwner.sessionProtocol != null &&
+      nextProtocol != null &&
+      previousOwner.sessionProtocol !== nextProtocol;
+    const acpSessionReplaced =
+      previousOwner.acpSessionId != null &&
+      nextAcpSessionId != null &&
+      previousOwner.acpSessionId !== nextAcpSessionId;
     if (
       sessionId !== null &&
-      previousOwner.sessionId === sessionId &&
-      ((previousOwner.sessionProtocol ?? null) !== nextProtocol ||
-        (previousOwner.acpSessionId ?? null) !== nextAcpSessionId)
+      (incarnation?.replaced ||
+        (previousOwner.sessionId === sessionId &&
+          (protocolReplaced || acpSessionReplaced)))
     ) {
-      setUnconfirmedBySession((prev) => {
-        if (!(sessionId in prev)) return prev;
-        const next = { ...prev };
-        delete next[sessionId];
-        return next;
-      });
+      clearUnconfirmedForSession(sessionId);
     }
     ownerRef.current = nextOwner;
     transcriptGuard.invalidate();
@@ -1525,7 +1538,7 @@ export const App: React.FC<AppProps> = ({
     setTranscriptSnapshot((previous) => sessionId && previous && sameTranscriptOwner(previous.owner, previousOwner) &&
       sameIncarnation
       ? { ...previous, owner: nextOwner } : previous);
-  }, [transcriptGuard]);
+  }, [transcriptGuard, clearUnconfirmedForSession]);
   const selectTranscriptAgent = useCallback((nameKey: string) => {
     const key = nameKey.trim().toLowerCase();
     const matched =
@@ -1542,6 +1555,7 @@ export const App: React.FC<AppProps> = ({
       sessionProtocol: incarnationObs.effectiveProtocol,
       acpSessionId: incarnationObs.effectiveAcpSessionId,
       acpTranscriptEpoch: incarnationObs.effectiveEpoch,
+      replaced: incarnationObs.replaced,
     });
   }, [sessions, routes, advanceTranscriptSelection]);
   useEffect(() => { mountedRef.current = true; return () => {
@@ -1574,7 +1588,6 @@ export const App: React.FC<AppProps> = ({
   const [rawIsSessionWorking, setRawIsSessionWorking] = useState<boolean | undefined>(undefined);
   /** Latest busy-or-unconfirmed flag, for callbacks that keep optimistic prompts alive. */
   const sessionBusyRef = useRef<boolean>(false);
-  const [unconfirmedBySession, setUnconfirmedBySession] = useState<Record<string, boolean>>({});
   const [rawSessionContextUsage, setSessionContextUsage] =
     useState<SessionContextUsage | null>(null);
   const [rawSessionQuotaUsage, setSessionQuotaUsage] =
@@ -1970,18 +1983,6 @@ export const App: React.FC<AppProps> = ({
           const nextAcpEpoch = acpEval.transcriptEpoch ?? owner.acpTranscriptEpoch ?? null;
           if (
             (owner.sessionProtocol ?? null) !== nextProtocol ||
-            (owner.acpSessionId ?? null) !== nextAcpSessionId
-          ) {
-            const replacedSessionId = owner.sessionId;
-            setUnconfirmedBySession((prev) => {
-              if (!(replacedSessionId in prev)) return prev;
-              const next = { ...prev };
-              delete next[replacedSessionId];
-              return next;
-            });
-          }
-          if (
-            (owner.sessionProtocol ?? null) !== nextProtocol ||
             (owner.acpSessionId ?? null) !== nextAcpSessionId ||
             (owner.acpTranscriptEpoch ?? null) !== nextAcpEpoch
           ) {
@@ -2124,18 +2125,6 @@ export const App: React.FC<AppProps> = ({
             const nextProtocol: SessionProtocolKind = "acp_v1_stdio";
             const nextAcpSessionId = errEval.acpSessionId ?? owner.acpSessionId ?? null;
             const nextAcpEpoch = errEval.transcriptEpoch ?? owner.acpTranscriptEpoch ?? null;
-            if (
-              (owner.sessionProtocol ?? null) !== nextProtocol ||
-              (owner.acpSessionId ?? null) !== nextAcpSessionId
-            ) {
-              const replacedSessionId = owner.sessionId;
-              setUnconfirmedBySession((prev) => {
-                if (!(replacedSessionId in prev)) return prev;
-                const next = { ...prev };
-                delete next[replacedSessionId];
-                return next;
-              });
-            }
             if (
               (owner.sessionProtocol ?? null) !== nextProtocol ||
               (owner.acpSessionId ?? null) !== nextAcpSessionId ||
@@ -2414,6 +2403,7 @@ export const App: React.FC<AppProps> = ({
             })
           : {
               changed: false,
+              replaced: false,
               rejected: false,
               effectiveProtocol: session.session_protocol ?? null,
               effectiveAcpSessionId: session.acp_session_id ?? null,
@@ -2422,6 +2412,9 @@ export const App: React.FC<AppProps> = ({
         if (incarnationObs.rejected) {
           scannedPersonas.add(persona);
           continue;
+        }
+        if (incarnationObs.replaced) {
+          clearUnconfirmedForSession(session.id);
         }
         const effectiveProtocol = incarnationObs.effectiveProtocol;
         const effectiveAcpSessionId = incarnationObs.effectiveAcpSessionId;
@@ -2559,7 +2552,7 @@ export const App: React.FC<AppProps> = ({
         }
       }
     },
-    [apiClient, recordTranscript, recordAgentBusy, recordAgentContextUsage, recordAgentQuotaUsage, isTranscriptResetPending],
+    [apiClient, recordTranscript, recordAgentBusy, recordAgentContextUsage, recordAgentQuotaUsage, isTranscriptResetPending, clearUnconfirmedForSession],
   );
 
   // A refresh requested while one is in flight is coalesced into a single
@@ -2676,10 +2669,16 @@ export const App: React.FC<AppProps> = ({
               sessionProtocol: nextProtocol,
               acpSessionId: nextAcpSessionId,
               acpTranscriptEpoch: nextAcpEpoch,
+              replaced: incarnationObs.replaced,
             });
+          }
+          if (incarnationObs.replaced && concrete) {
+            clearUnconfirmedForSession(concrete);
           }
           if (
             !incarnationObs.rejected &&
+            mayReadTranscript &&
+            !queueRefreshPending(ownerRef.current, concrete ?? undefined) &&
             matchedSession &&
             matchedSession.session_protocol === "acp_v1_stdio" &&
             matchedSession.queue_unavailable !== true &&
@@ -2710,7 +2709,7 @@ export const App: React.FC<AppProps> = ({
         }
       }
     },
-    [apiClient, scanBackgroundTranscripts, readSelectedTranscript, advanceTranscriptSelection, refreshHostedSessions],
+    [apiClient, scanBackgroundTranscripts, readSelectedTranscript, advanceTranscriptSelection, refreshHostedSessions, clearUnconfirmedForSession, queueRefreshPending],
   );
   refreshSessionsAndTranscriptRef.current = refreshSessionsAndTranscript;
 
@@ -2874,6 +2873,7 @@ export const App: React.FC<AppProps> = ({
             sessionProtocol: initialProtocol,
             acpSessionId: initialAcpSessionId,
             acpTranscriptEpoch: incarnationObs.effectiveEpoch,
+            replaced: incarnationObs.replaced,
           });
         }
         activeSessionIdRef.current = concrete;
@@ -3394,6 +3394,7 @@ export const App: React.FC<AppProps> = ({
       sessionProtocol: derivedSessionProtocol,
       acpSessionId: derivedAcpSessionId,
       acpTranscriptEpoch: derivedAcpEpoch,
+      replaced: activeIncarnationObs.replaced,
     });
   }
   activeSessionIdRef.current = concreteSessionId;
@@ -5017,6 +5018,7 @@ export const App: React.FC<AppProps> = ({
       sessionProtocol: nextProtocol,
       acpSessionId: nextAcpSessionId,
       acpTranscriptEpoch: incarnationObs.effectiveEpoch,
+      replaced: incarnationObs.replaced,
     });
     selectedSessionIdRef.current = sessionId;
     activeSessionIdRef.current = sessionId;

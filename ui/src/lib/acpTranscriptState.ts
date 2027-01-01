@@ -277,6 +277,8 @@ export interface ObserveSessionIncarnationInput {
 
 export interface ObserveSessionIncarnationResult {
   changed: boolean;
+  /** `true` only when an existing tracked non-null protocol or `acp_session_id` changed to a different non-null value (in-place replacement or rollback). */
+  replaced: boolean;
   /** `true` only when a delayed observation carrying an already-retired epoch was rejected without mutating state. */
   rejected: boolean;
   /** Authoritative session protocol (never regresses on a rejected retired-epoch poll). */
@@ -306,6 +308,7 @@ export function observeSessionIncarnation(
   if (!nextSessionId) {
     return {
       changed: false,
+      replaced: false,
       rejected: false,
       effectiveProtocol: nextProtocol,
       effectiveAcpSessionId: nextAcpSessionId,
@@ -322,6 +325,7 @@ export function observeSessionIncarnation(
     state.lastObservedSessionEpoch = hasExplicitEpoch ? rawNextEpoch : undefined;
     return {
       changed: true,
+      replaced: false,
       rejected: false,
       effectiveProtocol: state.sessionProtocol,
       effectiveAcpSessionId: state.acpSessionId,
@@ -333,6 +337,7 @@ export function observeSessionIncarnation(
     // Stale `/sessions` observation carrying an already-superseded epoch — reject without mutating state.
     return {
       changed: false,
+      replaced: false,
       rejected: true,
       effectiveProtocol: state.sessionProtocol,
       effectiveAcpSessionId: state.acpSessionId,
@@ -370,6 +375,7 @@ export function observeSessionIncarnation(
       : undefined;
     return {
       changed: true,
+      replaced: true,
       rejected: false,
       effectiveProtocol: state.sessionProtocol,
       effectiveAcpSessionId: state.acpSessionId,
@@ -392,6 +398,7 @@ export function observeSessionIncarnation(
     }
     return {
       changed: false,
+      replaced: false,
       rejected: false,
       effectiveProtocol: state.sessionProtocol,
       effectiveAcpSessionId: state.acpSessionId,
@@ -402,6 +409,7 @@ export function observeSessionIncarnation(
   if (!hasExplicitEpoch) {
     return {
       changed: false,
+      replaced: false,
       rejected: false,
       effectiveProtocol: state.sessionProtocol,
       effectiveAcpSessionId: state.acpSessionId,
@@ -423,6 +431,7 @@ export function observeSessionIncarnation(
       state.watermark = null;
       return {
         changed: true,
+        replaced: false,
         rejected: false,
         effectiveProtocol: state.sessionProtocol,
         effectiveAcpSessionId: state.acpSessionId,
@@ -433,6 +442,7 @@ export function observeSessionIncarnation(
     // discovered a live epoch ahead of `/sessions` — preserve `state.currentEpoch`.
     return {
       changed: false,
+      replaced: false,
       rejected: false,
       effectiveProtocol: state.sessionProtocol,
       effectiveAcpSessionId: state.acpSessionId,
@@ -444,6 +454,7 @@ export function observeSessionIncarnation(
     state.lastObservedSessionEpoch = rawNextEpoch;
     return {
       changed: false,
+      replaced: false,
       rejected: false,
       effectiveProtocol: state.sessionProtocol,
       effectiveAcpSessionId: state.acpSessionId,
@@ -459,6 +470,7 @@ export function observeSessionIncarnation(
   state.watermark = null;
   return {
     changed: true,
+    replaced: false,
     rejected: false,
     effectiveProtocol: state.sessionProtocol,
     effectiveAcpSessionId: state.acpSessionId,
