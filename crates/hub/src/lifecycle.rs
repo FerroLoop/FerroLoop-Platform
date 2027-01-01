@@ -1633,7 +1633,27 @@ thread_local! {
     static TEST_DECOMMISSIONED_SAVE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TEST_RUNNING_RECORD_SAVE_FAILURE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     static TEST_CLEAN_EXIT_RECORD_SAVE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_NEXT_HOSTED_PERSIST_FAILURE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static TEST_CODEX_HOME: std::cell::RefCell<Option<Option<std::ffi::OsString>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct TestHostedPersistFailure(Option<usize>);
+
+#[cfg(test)]
+impl TestHostedPersistFailure {
+    /// Fail the `skip`-th (0-indexed) subsequent `persist_hosted_session` call on this thread
+    /// once, then disarm so rollback/recovery persistence can still succeed.
+    pub(crate) fn fail_after(skip: usize) -> Self {
+        Self(TEST_NEXT_HOSTED_PERSIST_FAILURE.replace(Some(skip)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestHostedPersistFailure {
+    fn drop(&mut self) {
+        TEST_NEXT_HOSTED_PERSIST_FAILURE.set(self.0);
+    }
 }
 
 #[cfg(test)]
@@ -5159,6 +5179,99 @@ pub struct SpinUpResponse {
     pub permission_receipts: Vec<fl_wire::vendor_adapter::PermissionReceipt>,
 }
 
+/// Maximum number of unresolved uncertain ACP permission fences persisted per hosted session.
+pub const MAX_ACP_UNCERTAIN_PERMISSION_FENCES: usize = 64;
+
+/// Maximum UTF-8 byte length of a persisted uncertain ACP permission fence detail string.
+pub const MAX_ACP_PERMISSION_FENCE_DETAIL_BYTES: usize = 512;
+
+/// Sanitize a raw detail string for durable ACP permission fence persistence:
+/// maps `\r`, `\n`, and `\t` to a single ASCII space, strips all other Unicode control
+/// characters, trims surrounding whitespace, and truncates cleanly on a UTF-8 char
+/// boundary to at most [`MAX_ACP_PERMISSION_FENCE_DETAIL_BYTES`] bytes.
+pub fn sanitize_acp_permission_fence_detail(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_ACP_PERMISSION_FENCE_DETAIL_BYTES));
+    let mut started = false;
+    for ch in raw.chars() {
+        let mapped = if matches!(ch, '\r' | '\n' | '\t') {
+            ' '
+        } else if ch.is_control() {
+            continue;
+        } else {
+            ch
+        };
+        if !started {
+            if mapped.is_whitespace() {
+                continue;
+            }
+            started = true;
+        }
+        if out.len() + mapped.len_utf8() > MAX_ACP_PERMISSION_FENCE_DETAIL_BYTES {
+            break;
+        }
+        out.push(mapped);
+    }
+    while out.ends_with(char::is_whitespace) {
+        out.pop();
+    }
+    out
+}
+
+/// Exact ownership key for a single write-ahead ACP permission response attempt.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct AcpPermissionFenceKey {
+    pub hosted_session_id: String,
+    pub vendor_session_id: String,
+    pub agent_id: String,
+    pub generation: u64,
+    pub turn_id: String,
+    pub permission_id: String,
+    pub attempt_id: String,
+}
+
+impl AcpPermissionFenceKey {
+    /// Whether this fence key belongs to the exact live session incarnation in `binding`.
+    pub fn matches_binding(
+        &self,
+        binding: &fl_core::vendor_adapter::AdapterIdentityBinding,
+    ) -> bool {
+        !self.hosted_session_id.is_empty()
+            && !self.vendor_session_id.is_empty()
+            && !self.agent_id.is_empty()
+            && self.generation > 0
+            && self.hosted_session_id == binding.host_session
+            && binding.vendor_session_id.as_deref() == Some(self.vendor_session_id.as_str())
+            && self.agent_id == binding.agent_id
+            && self.generation == binding.generation
+    }
+
+    /// Whether this fence key belongs to the exact ACP hosted session incarnation in `record`.
+    pub fn matches_record_session(&self, record: &HostedSessionRecord) -> bool {
+        !self.hosted_session_id.is_empty()
+            && !self.vendor_session_id.is_empty()
+            && !self.agent_id.is_empty()
+            && self.generation > 0
+            && record.session_protocol == SessionProtocolKind::AcpV1Stdio
+            && self.hosted_session_id == record.session_id
+            && record.acp_session_id.as_deref() == Some(self.vendor_session_id.as_str())
+            && record
+                .acp_assignment
+                .as_ref()
+                .and_then(|anchor| anchor.agent_id())
+                .is_some_and(|agent_id| agent_id.as_str() == self.agent_id)
+            && record.acp_generation == Some(self.generation)
+    }
+}
+
+/// Durable record of a permission response whose transport outcome is still uncertain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpUncertainPermissionFence {
+    pub key: AcpPermissionFenceKey,
+    pub decision: String,
+    pub detail: String,
+    pub latched_at_ms: u64,
+}
+
 /// Durable record of a hosted session, one `hosted-session-*` workspace runtime entry each.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostedSessionRecord {
@@ -5173,6 +5286,10 @@ pub struct HostedSessionRecord {
     /// Authority at launch, checked against the local registry journal before reattachment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_assignment: Option<HostedRegistryAssignment>,
+    /// Write-ahead uncertain ACP permission response fences retained across Hub reboots until
+    /// authoritatively settled or explicitly recovered by the Owner.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acp_uncertain_permission_fences: Vec<AcpUncertainPermissionFence>,
     pub session_id: String,
     pub persona: String,
     pub project: String,
@@ -6270,6 +6387,16 @@ pub fn persist_hosted_session<S: StateStore>(
             "injected clean-exit record save failure".into(),
         ));
     }
+    #[cfg(test)]
+    if let Some(remaining) = TEST_NEXT_HOSTED_PERSIST_FAILURE.get() {
+        if remaining == 0 {
+            TEST_NEXT_HOSTED_PERSIST_FAILURE.set(None);
+            return Err(LifecycleError::Store(
+                "injected hosted session persist failure".into(),
+            ));
+        }
+        TEST_NEXT_HOSTED_PERSIST_FAILURE.set(Some(remaining - 1));
+    }
     let mut normalized = record.clone();
     normalized.host_session_id = host_session_id_for_target(normalized.tmux_target.as_deref());
     if let Err(e) = promote_confirmed_hydration(store, &mut normalized) {
@@ -6479,6 +6606,9 @@ pub fn set_hosted_session_model<S: StateStore>(
     let Some(mut record) = find_hosted_session(store, keys)? else {
         return Ok(None);
     };
+    if record.session_protocol != SessionProtocolKind::Native {
+        return Err(acp_native_lifecycle_refusal());
+    }
     record.model = Some(model.to_string());
     // The API always sends the full model/level pair, so `None` means "no level": a stale one
     // (Claude `--effort high`, then a switch to `sonnet`) must not be relaunched on restart.
@@ -9286,6 +9416,7 @@ where
         acp_generation: None,
         acp_profile_fingerprint: None,
         acp_assignment: None,
+        acp_uncertain_permission_fences: Vec::new(),
         session_id: session_id.clone(),
         persona: v.persona.clone(),
         project: v.project.clone(),
@@ -9914,6 +10045,7 @@ fn record_for_target<S: AgentRegistry>(
         acp_generation: None,
         acp_profile_fingerprint: None,
         acp_assignment: None,
+        acp_uncertain_permission_fences: Vec::new(),
         session_id: target.session_id.clone(),
         persona: target.persona.clone(),
         project,
@@ -21136,6 +21268,7 @@ mod tests {
             acp_generation: None,
             acp_profile_fingerprint: None,
             acp_assignment: None,
+            acp_uncertain_permission_fences: Vec::new(),
             session_id: format!("{vendor}:{persona}"),
             persona: persona.into(),
             project: "FerroLoop".into(),
@@ -33146,5 +33279,61 @@ mod tests {
                 skipped.session_id
             );
         }
+    }
+
+    #[test]
+    fn set_hosted_session_model_refuses_acp_record_without_mutating_model_or_fences() {
+        let store = MemStore::default();
+        let mut rec = hosted_record("claude", "acp-model-guard", STATUS_RUNNING, true);
+        rec.session_protocol = SessionProtocolKind::AcpV1Stdio;
+        rec.acp_session_id = Some("acp-native-1".into());
+        rec.acp_generation = Some(1);
+        rec.model = Some("sonnet".into());
+        rec.thinking_level = Some("medium".into());
+        rec.acp_uncertain_permission_fences = vec![AcpUncertainPermissionFence {
+            key: AcpPermissionFenceKey {
+                hosted_session_id: rec.session_id.clone(),
+                vendor_session_id: "acp-native-1".into(),
+                agent_id: "acp-model-guard".into(),
+                generation: 1,
+                turn_id: "turn-1".into(),
+                permission_id: "perm-1".into(),
+                attempt_id: "att-1".into(),
+            },
+            decision: "allow_once".into(),
+            detail: "write-ahead fence latched".into(),
+            latched_at_ms: 1_700_000_000_000,
+        }];
+        persist_hosted_session(&store, &rec, "test").unwrap();
+
+        let err = set_hosted_session_model(
+            &store,
+            &[rec.session_id.as_str()],
+            "opus",
+            Some("high"),
+            "owner",
+        )
+        .expect_err("ACP record must refuse native set_hosted_session_model");
+        assert!(
+            matches!(
+                err,
+                LifecycleError::ProtocolConflict {
+                    code: "acp_managed_session",
+                    ..
+                }
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        let reloaded = get_hosted_session_by_id(&store, &rec.session_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reloaded.model.as_deref(), Some("sonnet"));
+        assert_eq!(reloaded.thinking_level.as_deref(), Some("medium"));
+        assert_eq!(
+            reloaded.acp_uncertain_permission_fences,
+            rec.acp_uncertain_permission_fences
+        );
+        assert_eq!(reloaded, rec);
     }
 }

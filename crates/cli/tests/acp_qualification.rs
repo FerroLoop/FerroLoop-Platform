@@ -396,6 +396,12 @@ def main():
                 turn_num = pending_perm["turn_num"]
                 pending_perm = None
 
+                reply_stop_reason = read_control().get("permission_reply_stop_reason")
+                if reply_stop_reason:
+                    finish_active_prompt_counter()
+                    send_result(prompt_rpc_id, {"stopReason": reply_stop_reason})
+                    continue
+
                 if option_id == "opt-allow-once":
                     send_update(
                         sid,
@@ -542,7 +548,7 @@ def main():
                 return build_config_options(st)
 
             cfg_opts = mutate_state(_on_resume)
-            if ctrl.get("fail_load_not_found"):
+            if ctrl.get("fail_load_not_found") or ctrl.get("fail_resume_not_found"):
                 send_error(rpc_id, -32002, "Session not found")
                 continue
             send_result(rpc_id, {"sessionId": req_sid, "configOptions": cfg_opts})
@@ -2023,6 +2029,24 @@ fn acp_qualification_pending_permissions_allow_once_deny_no_escalation() {
     assert_eq!(perm_responses.len(), 1);
     assert_eq!(perm_responses[0]["optionId"], "opt-allow-once");
 
+    // Clean S6 allow_once clears its exact attempt fence cleanly in both /queue and /sessions.
+    let t1_queue = check(
+        fx.owner_request("GET", &format!("{SESSIONS}/{hosted_id}/queue"), None),
+        200,
+    );
+    assert_eq!(t1_queue["uncertain_permission_fences_count"], 0);
+    assert_eq!(t1_queue["uncertain_permission_fences"], json!([]));
+    let t1_sessions = check(fx.owner_request("GET", SESSIONS, None), 200);
+    let t1_row = t1_sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == hosted_id)
+        .unwrap();
+    assert_eq!(t1_row["uncertain_permission_fences_count"], 0);
+    assert_eq!(t1_row["acp_permission_fenced"], false);
+    assert_eq!(t1_row["is_busy"], false);
+
     // Turn 2: Owner responds with {"decision": "deny"} -> mock receives opt-reject-once & finishes cleanly.
     check(
         fx.owner_request(
@@ -2076,6 +2100,24 @@ fn acp_qualification_pending_permissions_allow_once_deny_no_escalation() {
         .clone();
     assert_eq!(perm_responses.len(), 2);
     assert_eq!(perm_responses[1]["optionId"], "opt-reject-once");
+
+    // Clean S6 deny also leaves zero durable permission fences across /queue and /sessions.
+    let t2_queue = check(
+        fx.owner_request("GET", &format!("{SESSIONS}/{hosted_id}/queue"), None),
+        200,
+    );
+    assert_eq!(t2_queue["uncertain_permission_fences_count"], 0);
+    assert_eq!(t2_queue["uncertain_permission_fences"], json!([]));
+    let t2_sessions = check(fx.owner_request("GET", SESSIONS, None), 200);
+    let t2_row = t2_sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == hosted_id)
+        .unwrap();
+    assert_eq!(t2_row["uncertain_permission_fences_count"], 0);
+    assert_eq!(t2_row["acp_permission_fenced"], false);
+    assert_eq!(t2_row["is_busy"], false);
 
     // Turn 3: mock records the permission reply and exits immediately before emitting any tool
     // progress or PromptResult -> HTTP returns 200 with outcome == "outcome_unknown" and a
@@ -2159,6 +2201,33 @@ fn acp_qualification_pending_permissions_allow_once_deny_no_escalation() {
             q["in_flight_unconfirmed"] == true
         },
     );
+
+    // Post-EOF outcome_unknown retains the durable permission fence alongside the unconfirmed head.
+    let t3_queue = check(
+        fx.owner_request("GET", &format!("{SESSIONS}/{hosted_id}/queue"), None),
+        200,
+    );
+    assert_eq!(t3_queue["in_flight_unconfirmed"], true);
+    assert_eq!(t3_queue["is_busy"], true);
+    assert_eq!(t3_queue["uncertain_permission_fences_count"], 1);
+    assert_eq!(
+        t3_queue["uncertain_permission_fences"][0]["key"]["permission_id"],
+        "perm-3"
+    );
+    assert_eq!(
+        t3_queue["uncertain_permission_fences"][0]["decision"],
+        "allow_once"
+    );
+    let t3_sessions = check(fx.owner_request("GET", SESSIONS, None), 200);
+    let t3_row = t3_sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == hosted_id)
+        .unwrap();
+    assert_eq!(t3_row["uncertain_permission_fences_count"], 1);
+    assert_eq!(t3_row["acp_permission_fenced"], true);
+    assert_eq!(t3_row["is_busy"], true);
 
     // Explicit safe recovery after post-write EOF `outcome_unknown`:
     // - GET /permissions is empty (no blind retry)
@@ -2263,6 +2332,18 @@ fn acp_qualification_pending_permissions_allow_once_deny_no_escalation() {
     );
     assert_eq!(post_restart_queue["is_busy"], true);
     assert_eq!(post_restart_queue["in_flight_unconfirmed"], true);
+    assert_eq!(post_restart_queue["uncertain_permission_fences_count"], 0);
+    assert_eq!(post_restart_queue["uncertain_permission_fences"], json!([]));
+    let post_restart_sessions = check(fx.owner_request("GET", SESSIONS, None), 200);
+    let post_restart_row = post_restart_sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == hosted_id)
+        .unwrap();
+    assert_eq!(post_restart_row["uncertain_permission_fences_count"], 0);
+    assert_eq!(post_restart_row["acp_permission_fenced"], false);
+    assert_eq!(post_restart_row["is_busy"], true);
     let delivery_states: Vec<&str> = post_restart_queue["queue"]
         .as_array()
         .unwrap()
@@ -2296,6 +2377,11 @@ fn acp_qualification_pending_permissions_allow_once_deny_no_escalation() {
     );
     assert_eq!(post_reconcile_queue["is_busy"], true);
     assert_eq!(post_reconcile_queue["in_flight_unconfirmed"], true);
+    assert_eq!(post_reconcile_queue["uncertain_permission_fences_count"], 0);
+    assert_eq!(
+        post_reconcile_queue["uncertain_permission_fences"],
+        json!([])
+    );
     let post_reconcile_states: Vec<&str> = post_reconcile_queue["queue"]
         .as_array()
         .unwrap()
@@ -3633,4 +3719,667 @@ fn acp_qualification_assignment_change_blocked_during_live_control() {
         model_resp["config"]["model"]["current_value"],
         "gemini-4-neon"
     );
+}
+
+// ===========================================================================
+// Scenario 11: Durable S5 Permission Fence Across Real Hub Reboot & Explicit Recovery
+// ===========================================================================
+
+#[test]
+fn acp_qualification_s5_permission_fence_survives_hub_reboot_and_recovers_explicitly() {
+    // -----------------------------------------------------------------------
+    // Subcase A: `allow_once` + unrequested `cancelled`, Operator + Wire queued
+    // prompts, real Hub reboot (`session/load`), `DELETE /queue/:id`, explicit
+    // Owner `/restart` (`session/resume`) clearing the fence and draining the
+    // retained Operator follow-up exactly once.
+    // -----------------------------------------------------------------------
+    {
+        let session_uuid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1";
+        let mut fx = QualificationFixture::new(json!({
+            "session_id": session_uuid,
+            "prompt_mode": "permission",
+            "permission_reply_stop_reason": "cancelled",
+        }));
+
+        fx.set_acp_opt_in(true);
+        let hosted_id = fx.spin_up_acp_ok("qual-s5-reboot-a");
+        let prompt_path = format!("{SESSIONS}/{hosted_id}/prompt");
+        let queue_path = format!("{SESSIONS}/{hosted_id}/queue");
+        let perms_path = format!("{SESSIONS}/{hosted_id}/permissions");
+
+        // 1. Start Turn 1, wait for perm-1, respond allow_once -> deterministic 200 outcome_unknown
+        //    with WrittenOrUnknown (permission reply written, turn immediately cancelled without
+        //    tool_call_update).
+        check(
+            fx.owner_request(
+                "POST",
+                &prompt_path,
+                Some(json!({"prompt": "Turn 1 S5 allow_once cancelled"})),
+            ),
+            200,
+        );
+        wait_until(Duration::from_secs(5), "perm-1 arrives (Subcase A)", || {
+            drain_ready_session_queues(fx.state());
+            let p = check(fx.owner_request("GET", &perms_path, None), 200);
+            p["permissions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["request"]["request_id"] == "perm-1")
+        });
+
+        let respond = check(
+            fx.owner_request(
+                "POST",
+                &format!("{perms_path}/perm-1/respond"),
+                Some(json!({"decision": "allow_once"})),
+            ),
+            200,
+        );
+        assert_eq!(respond["session_id"], hosted_id);
+        assert_eq!(respond["permission_id"], "perm-1");
+        assert_eq!(respond["outcome"], "outcome_unknown");
+        assert!(
+            respond["detail"]
+                .as_str()
+                .is_some_and(|detail| !detail.trim().is_empty()),
+            "outcome_unknown response must include non-empty detail: {respond}"
+        );
+        let perm_responses = fx.mock_state()["permission_responses"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(perm_responses.len(), 1);
+        assert_eq!(perm_responses[0]["id"], "perm-1");
+        assert_eq!(perm_responses[0]["optionId"], "opt-allow-once");
+
+        // 2. Wait for Turn 1 to finish cleanly (in_flight_unconfirmed == false), verify durable
+        //    permission fence is projected in GET /queue and GET /sessions.
+        wait_until(
+            Duration::from_secs(5),
+            "Turn 1 settles with S5 fence latched (Subcase A)",
+            || {
+                drain_ready_session_queues(fx.state());
+                let q = check(fx.owner_request("GET", &queue_path, None), 200);
+                q["queue"].as_array().unwrap().is_empty() && q["in_flight_unconfirmed"] == false
+            },
+        );
+        let q_fenced = check(fx.owner_request("GET", &queue_path, None), 200);
+        assert_eq!(q_fenced["is_busy"], true);
+        assert_eq!(q_fenced["in_flight_unconfirmed"], false);
+        assert_eq!(q_fenced["uncertain_permission_fences_count"], 1);
+        let q_fences = q_fenced["uncertain_permission_fences"].as_array().unwrap();
+        assert_eq!(q_fences.len(), 1);
+        assert_eq!(q_fences[0]["key"]["hosted_session_id"], hosted_id);
+        assert_eq!(q_fences[0]["key"]["vendor_session_id"], session_uuid);
+        assert_eq!(q_fences[0]["key"]["permission_id"], "perm-1");
+        assert_eq!(q_fences[0]["decision"], "allow_once");
+
+        let sessions_fenced = check(fx.owner_request("GET", SESSIONS, None), 200);
+        let row_fenced = sessions_fenced["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == hosted_id)
+            .expect("fenced ACP session row in /api/v1/sessions");
+        assert_eq!(row_fenced["status"], "active");
+        assert_eq!(row_fenced["acp_permission_fenced"], true);
+        assert_eq!(row_fenced["is_busy"], true);
+        assert_eq!(row_fenced["uncertain_permission_fences_count"], 1);
+        assert_eq!(
+            row_fenced["acp_uncertain_permission_fences"][0]["key"]["permission_id"],
+            "perm-1"
+        );
+        assert_eq!(
+            row_fenced["acp_uncertain_permission_fences"][0]["decision"],
+            "allow_once"
+        );
+
+        // 3. Switch mock to normal mode and enqueue BOTH an Operator follow-up and a Wire
+        //    follow-up through the Hub's real WireIngress socket.
+        fx.update_control(json!({
+            "session_id": session_uuid,
+            "prompt_mode": "normal",
+        }));
+
+        let op_enqueued = check(
+            fx.owner_request(
+                "POST",
+                &prompt_path,
+                Some(json!({"prompt": "Operator follow-up retained across reboot"})),
+            ),
+            200,
+        );
+        let op_prompt_id = op_enqueued["prompt_id"].as_str().unwrap().to_owned();
+
+        let routes = RouteTable::read_writer_file(&fx.routes_path())
+            .unwrap()
+            .expect("saved route table");
+        let route = routes
+            .get("qual-s5-reboot-a")
+            .expect("qual-s5-reboot-a route")
+            .route
+            .clone();
+        assert!(
+            matches!(
+                route,
+                VendorRoute::HubManaged {
+                    session_protocol: SessionProtocolKind::AcpV1Stdio,
+                    ref native_session_id,
+                    ..
+                } if native_session_id == session_uuid
+            ),
+            "expected HubManaged ACP route, got {route:?}"
+        );
+        let wire_msg = fl_core::mem::MemStore::default()
+            .send_wire(SendWireArgs {
+                id: None,
+                sender_id: None,
+                sender_name: "qual-peer".into(),
+                sender_host: None,
+                to: WireAddress::AgentName("qual-s5-reboot-a".into()),
+                kind: MessageKind::Mail,
+                urgency: MessageUrgency::Normal,
+                durable: false,
+                subject: "S5 fence Wire follow-up".into(),
+                body: "Wire follow-up cancelled before restart".into(),
+                reply_to: None,
+                thread_id: None,
+                deadline_at: None,
+                at: At::from_unix_millis(1_700_000_000_000),
+            })
+            .unwrap()
+            .0;
+        let wire_msg_id = wire_msg.id.to_string();
+        assert_eq!(
+            dispatch_to_route_with_status(&route, &wire_msg).unwrap(),
+            DeliveryStatus::Delivered
+        );
+
+        // 4. Drive queue drains -> prompt_count stays 1 and BOTH follow-ups remain pending.
+        for _ in 0..3 {
+            drain_ready_session_queues(fx.state());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(fx.mock_state()["prompt_count"], 1);
+        let pre_reboot_q = check(fx.owner_request("GET", &queue_path, None), 200);
+        let pre_reboot_items = pre_reboot_q["queue"].as_array().unwrap();
+        assert_eq!(pre_reboot_items.len(), 2);
+        assert!(
+            pre_reboot_items
+                .iter()
+                .all(|item| item["delivery_state"] == "pending"),
+            "both follow-ups must stay pending while fenced: {pre_reboot_items:?}"
+        );
+        let wire_prompt_id = pre_reboot_items
+            .iter()
+            .find(|item| item["source"] == "wire" && item["wire_message_id"] == wire_msg_id)
+            .expect("wire item queued in shared FIFO")["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // 5. Simulate real Hub reboot -> automatic boot reconciliation calls session/load (NOT
+        //    session/resume), preserves durable fence, and performs ZERO auto-drains.
+        fx.simulate_hub_restart_and_reconcile();
+
+        let post_reboot_mock = fx.mock_state();
+        assert_eq!(post_reboot_mock["session_new_count"], 1);
+        assert_eq!(post_reboot_mock["session_load_count"], 1);
+        assert_eq!(post_reboot_mock["session_load_ids"], json!([session_uuid]));
+        assert_eq!(post_reboot_mock["session_resume_count"], 0);
+
+        for _ in 0..4 {
+            drain_ready_session_queues(fx.state());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let post_reboot_q = check(fx.owner_request("GET", &queue_path, None), 200);
+        assert_eq!(post_reboot_q["uncertain_permission_fences_count"], 1);
+        assert_eq!(
+            post_reboot_q["uncertain_permission_fences"][0]["key"]["permission_id"],
+            "perm-1"
+        );
+        assert_eq!(
+            post_reboot_q["uncertain_permission_fences"][0]["decision"],
+            "allow_once"
+        );
+        assert_eq!(post_reboot_q["is_busy"], true);
+        assert_eq!(post_reboot_q["in_flight_unconfirmed"], false);
+        let post_reboot_items = post_reboot_q["queue"].as_array().unwrap();
+        assert_eq!(post_reboot_items.len(), 2);
+        assert!(
+            post_reboot_items
+                .iter()
+                .all(|item| item["delivery_state"] == "pending"),
+            "both Operator and Wire prompts must remain pending after Hub reboot: {post_reboot_items:?}"
+        );
+        assert!(
+            post_reboot_items
+                .iter()
+                .any(|item| item["source"] == "operator" && item["id"] == op_prompt_id)
+        );
+        assert!(
+            post_reboot_items
+                .iter()
+                .any(|item| item["source"] == "wire" && item["id"] == wire_prompt_id)
+        );
+
+        let post_reboot_sessions = check(fx.owner_request("GET", SESSIONS, None), 200);
+        let post_reboot_row = post_reboot_sessions["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == hosted_id)
+            .expect("reattached ACP row after Hub reboot");
+        assert_eq!(post_reboot_row["status"], "active");
+        assert_eq!(post_reboot_row["acp_permission_fenced"], true);
+        assert_eq!(post_reboot_row["is_busy"], true);
+        assert_eq!(post_reboot_row["uncertain_permission_fences_count"], 1);
+
+        assert_eq!(
+            fx.mock_state()["prompt_count"],
+            1,
+            "automatic boot session/load must perform ZERO auto-drains while S5 fence is latched"
+        );
+
+        // 6. Cancel the queued Wire prompt via DELETE /queue/:id while session stays fenced.
+        let cancelled = check(
+            fx.owner_request("DELETE", &format!("{queue_path}/{wire_prompt_id}"), None),
+            200,
+        );
+        assert_eq!(cancelled["status"], "cancelled");
+        assert_eq!(cancelled["prompt_id"], wire_prompt_id);
+        assert_eq!(cancelled["is_busy"], true);
+        assert_eq!(cancelled["in_flight_unconfirmed"], false);
+        let remaining_after_cancel = cancelled["queue"].as_array().unwrap();
+        assert_eq!(remaining_after_cancel.len(), 1);
+        assert_eq!(remaining_after_cancel[0]["id"], op_prompt_id);
+        assert_eq!(remaining_after_cancel[0]["delivery_state"], "pending");
+
+        drain_ready_session_queues(fx.state());
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(fx.mock_state()["prompt_count"], 1);
+
+        // 7. Explicit Owner recovery via POST /api/v1/hosted-sessions/:id/restart (retrying
+        //    boundedly on transient 409 acp_queue_busy) -> session/resume clears durable fence
+        //    and drains the retained Operator prompt exactly once.
+        let mut restarted = None;
+        wait_until(
+            Duration::from_secs(5),
+            "POST /restart succeeds once transient queue claim releases (Subcase A)",
+            || {
+                let resp = fx.owner_request(
+                    "POST",
+                    &format!("/api/v1/hosted-sessions/{hosted_id}/restart"),
+                    None,
+                );
+                let body = resp.json_value().unwrap();
+                if resp.status == 409 && body["code"] == "acp_queue_busy" {
+                    return false;
+                }
+                assert_eq!(resp.status, 200, "{body:?}");
+                restarted = Some(body);
+                true
+            },
+        );
+        let restarted = restarted.expect("explicit Owner restart succeeded");
+        assert_eq!(restarted["runtime_live"], true);
+
+        let after_restart_mock = fx.mock_state();
+        assert_eq!(after_restart_mock["session_new_count"], 1);
+        assert_eq!(after_restart_mock["session_load_count"], 1);
+        assert_eq!(after_restart_mock["session_resume_count"], 1);
+        assert_eq!(
+            after_restart_mock["session_resume_ids"],
+            json!([session_uuid])
+        );
+
+        {
+            let store = fx.state().open_store().unwrap();
+            let rec = lifecycle::get_hosted_session_by_id(&*store, &hosted_id)
+                .unwrap()
+                .expect("persisted hosted record after explicit restart");
+            assert!(
+                rec.acp_uncertain_permission_fences.is_empty(),
+                "explicit Owner restart must clear durable permission fences: {:?}",
+                rec.acp_uncertain_permission_fences
+            );
+        }
+
+        let after_restart_sessions = check(fx.owner_request("GET", SESSIONS, None), 200);
+        let after_restart_row = after_restart_sessions["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == hosted_id)
+            .expect("resumed ACP row in /api/v1/sessions");
+        assert_eq!(after_restart_row["uncertain_permission_fences_count"], 0);
+        assert_eq!(after_restart_row["acp_permission_fenced"], false);
+
+        wait_until(
+            Duration::from_secs(5),
+            "retained Operator follow-up drains cleanly after explicit restart",
+            || {
+                drain_ready_session_queues(fx.state());
+                let q = check(fx.owner_request("GET", &queue_path, None), 200);
+                fx.mock_state()["prompt_count"] == 2
+                    && q["queue"].as_array().unwrap().is_empty()
+                    && q["is_busy"] == false
+                    && q["uncertain_permission_fences_count"] == 0
+            },
+        );
+
+        let final_mock = fx.mock_state();
+        assert_eq!(final_mock["prompt_count"], 2);
+        let prompts = final_mock["prompts"].as_array().unwrap();
+        assert_eq!(prompts.len(), 2);
+        assert_eq!(
+            prompts[1]["text"],
+            "Operator follow-up retained across reboot"
+        );
+        assert_eq!(final_mock["session_new_count"], 1);
+        assert_eq!(final_mock["session_load_count"], 1);
+        assert_eq!(final_mock["session_resume_count"], 1);
+        assert_eq!(
+            final_mock["permission_responses"].as_array().unwrap().len(),
+            1
+        );
+
+        let settled_sessions = check(fx.owner_request("GET", SESSIONS, None), 200);
+        let settled_row = settled_sessions["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == hosted_id)
+            .unwrap();
+        assert_eq!(settled_row["is_busy"], false);
+        assert_eq!(settled_row["acp_permission_fenced"], false);
+        assert_eq!(settled_row["uncertain_permission_fences_count"], 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // Subcase B: `deny` + unrequested `cancelled`, real Hub reboot (`session/load`),
+    // failed explicit restart (`session/resume` fails -> durable fence preserved),
+    // and explicit Owner `decommission(teardown)` clearing the fence and retiring
+    // the queued follow-up as `retired_acp: true` audit history.
+    // -----------------------------------------------------------------------
+    {
+        let session_uuid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2";
+        let mut fx = QualificationFixture::new(json!({
+            "session_id": session_uuid,
+            "prompt_mode": "permission",
+            "permission_reply_stop_reason": "cancelled",
+        }));
+
+        fx.set_acp_opt_in(true);
+        let hosted_id = fx.spin_up_acp_ok("qual-s5-reboot-b");
+        let prompt_path = format!("{SESSIONS}/{hosted_id}/prompt");
+        let queue_path = format!("{SESSIONS}/{hosted_id}/queue");
+        let perms_path = format!("{SESSIONS}/{hosted_id}/permissions");
+
+        // 1. Trigger perm-1 with permission_reply_stop_reason == "cancelled", respond deny ->
+        //    200 outcome_unknown, enqueue Operator follow-up, reboot Hub (session/load == 1,
+        //    session/resume == 0) -> durable fence persists with decision == "deny" and 0 drains.
+        check(
+            fx.owner_request(
+                "POST",
+                &prompt_path,
+                Some(json!({"prompt": "Turn 1 S5 deny cancelled"})),
+            ),
+            200,
+        );
+        wait_until(Duration::from_secs(5), "perm-1 arrives (Subcase B)", || {
+            drain_ready_session_queues(fx.state());
+            let p = check(fx.owner_request("GET", &perms_path, None), 200);
+            p["permissions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["request"]["request_id"] == "perm-1")
+        });
+
+        let respond = check(
+            fx.owner_request(
+                "POST",
+                &format!("{perms_path}/perm-1/respond"),
+                Some(json!({"decision": "deny"})),
+            ),
+            200,
+        );
+        assert_eq!(respond["session_id"], hosted_id);
+        assert_eq!(respond["permission_id"], "perm-1");
+        assert_eq!(respond["outcome"], "outcome_unknown");
+        assert!(
+            respond["detail"]
+                .as_str()
+                .is_some_and(|detail| !detail.trim().is_empty()),
+            "outcome_unknown response must include non-empty detail: {respond}"
+        );
+        let perm_responses = fx.mock_state()["permission_responses"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(perm_responses.len(), 1);
+        assert_eq!(perm_responses[0]["id"], "perm-1");
+        assert_eq!(perm_responses[0]["optionId"], "opt-reject-once");
+
+        wait_until(
+            Duration::from_secs(5),
+            "Turn 1 settles with S5 deny fence latched (Subcase B)",
+            || {
+                drain_ready_session_queues(fx.state());
+                let q = check(fx.owner_request("GET", &queue_path, None), 200);
+                q["queue"].as_array().unwrap().is_empty() && q["in_flight_unconfirmed"] == false
+            },
+        );
+
+        fx.update_control(json!({
+            "session_id": session_uuid,
+            "prompt_mode": "normal",
+        }));
+        let followup = check(
+            fx.owner_request(
+                "POST",
+                &prompt_path,
+                Some(json!({"prompt": "Operator follow-up retired on teardown"})),
+            ),
+            200,
+        );
+        let followup_id = followup["prompt_id"].as_str().unwrap().to_owned();
+
+        fx.simulate_hub_restart_and_reconcile();
+
+        let post_reboot_mock = fx.mock_state();
+        assert_eq!(post_reboot_mock["session_new_count"], 1);
+        assert_eq!(post_reboot_mock["session_load_count"], 1);
+        assert_eq!(post_reboot_mock["session_load_ids"], json!([session_uuid]));
+        assert_eq!(post_reboot_mock["session_resume_count"], 0);
+
+        for _ in 0..4 {
+            drain_ready_session_queues(fx.state());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        assert_eq!(fx.mock_state()["prompt_count"], 1);
+        let post_reboot_q = check(fx.owner_request("GET", &queue_path, None), 200);
+        assert_eq!(post_reboot_q["is_busy"], true);
+        assert_eq!(post_reboot_q["in_flight_unconfirmed"], false);
+        assert_eq!(post_reboot_q["uncertain_permission_fences_count"], 1);
+        assert_eq!(
+            post_reboot_q["uncertain_permission_fences"][0]["key"]["permission_id"],
+            "perm-1"
+        );
+        assert_eq!(
+            post_reboot_q["uncertain_permission_fences"][0]["decision"],
+            "deny"
+        );
+        assert_eq!(post_reboot_q["queue"].as_array().unwrap().len(), 1);
+        assert_eq!(post_reboot_q["queue"][0]["id"], followup_id);
+        assert_eq!(post_reboot_q["queue"][0]["delivery_state"], "pending");
+
+        let post_reboot_sessions = check(fx.owner_request("GET", SESSIONS, None), 200);
+        let post_reboot_row = post_reboot_sessions["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == hosted_id)
+            .unwrap();
+        assert_eq!(post_reboot_row["status"], "active");
+        assert_eq!(post_reboot_row["acp_permission_fenced"], true);
+        assert_eq!(post_reboot_row["is_busy"], true);
+        assert_eq!(post_reboot_row["uncertain_permission_fences_count"], 1);
+        assert_eq!(
+            post_reboot_row["acp_uncertain_permission_fences"][0]["decision"],
+            "deny"
+        );
+
+        // 2. Trigger a failed explicit restart (`fail_resume_not_found: true`) -> /restart fails,
+        //    durable fence STILL persists on HostedSessionRecord and in GET /queue & GET /sessions,
+        //    and prompt_count remains 1.
+        fx.update_control(json!({
+            "session_id": session_uuid,
+            "prompt_mode": "normal",
+            "fail_resume_not_found": true,
+        }));
+        let mut failed_restart = None;
+        wait_until(
+            Duration::from_secs(5),
+            "POST /restart fails with acp_resume_failed once transient queue claim releases",
+            || {
+                let resp = fx.owner_request(
+                    "POST",
+                    &format!("/api/v1/hosted-sessions/{hosted_id}/restart"),
+                    None,
+                );
+                let body = resp.json_value().unwrap();
+                if resp.status == 409 && body["code"] == "acp_queue_busy" {
+                    return false;
+                }
+                assert_eq!(resp.status, 409, "{body:?}");
+                assert_eq!(body["code"], "acp_resume_failed", "{body:?}");
+                failed_restart = Some(body);
+                true
+            },
+        );
+        assert!(failed_restart.is_some());
+
+        let after_fail_mock = fx.mock_state();
+        assert_eq!(after_fail_mock["session_new_count"], 1);
+        assert_eq!(after_fail_mock["session_load_count"], 1);
+        assert_eq!(after_fail_mock["session_resume_count"], 1);
+        assert_eq!(after_fail_mock["prompt_count"], 1);
+
+        {
+            let store = fx.state().open_store().unwrap();
+            let rec = lifecycle::get_hosted_session_by_id(&*store, &hosted_id)
+                .unwrap()
+                .expect("persisted hosted record after failed restart");
+            assert_eq!(rec.status, "stopped");
+            assert_eq!(rec.stop_reason.as_deref(), Some("acp_resume_failed"));
+            assert_eq!(rec.acp_uncertain_permission_fences.len(), 1);
+            assert_eq!(
+                rec.acp_uncertain_permission_fences[0].key.permission_id,
+                "perm-1"
+            );
+            assert_eq!(rec.acp_uncertain_permission_fences[0].decision, "deny");
+        }
+
+        drain_ready_session_queues(fx.state());
+        let after_fail_q = check(fx.owner_request("GET", &queue_path, None), 200);
+        assert_eq!(after_fail_q["is_busy"], true);
+        assert_eq!(after_fail_q["in_flight_unconfirmed"], false);
+        assert_eq!(after_fail_q["uncertain_permission_fences_count"], 1);
+        assert_eq!(
+            after_fail_q["uncertain_permission_fences"][0]["decision"],
+            "deny"
+        );
+        assert_eq!(after_fail_q["queue"].as_array().unwrap().len(), 1);
+        assert_eq!(after_fail_q["queue"][0]["id"], followup_id);
+        assert_eq!(after_fail_q["queue"][0]["delivery_state"], "pending");
+
+        let after_fail_sessions = check(fx.owner_request("GET", SESSIONS, None), 200);
+        let after_fail_row = after_fail_sessions["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == hosted_id)
+            .expect("stopped ACP row after failed restart");
+        assert_eq!(after_fail_row["status"], "stopped");
+        assert_eq!(after_fail_row["stop_reason"], "acp_resume_failed");
+        assert_eq!(after_fail_row["is_busy"], true);
+        assert_eq!(after_fail_row["acp_permission_fenced"], true);
+        assert_eq!(after_fail_row["uncertain_permission_fences_count"], 1);
+        assert_eq!(fx.mock_state()["prompt_count"], 1);
+
+        // 3. Explicit Owner decommission(teardown) -> succeeds 200, status == "decommissioned",
+        //    durable fence cleared on decommissioned record, queued follow-up retired as
+        //    `retired_acp: true` audit history.
+        let mut teardown = None;
+        wait_until(
+            Duration::from_secs(5),
+            "POST /decommission teardown succeeds cleanly (Subcase B)",
+            || {
+                let resp = fx.owner_request(
+                    "POST",
+                    &format!("{SESSIONS}/{hosted_id}/decommission"),
+                    Some(json!({"mode": "teardown"})),
+                );
+                let body = resp.json_value().unwrap();
+                if resp.status == 409 && body["code"] == "acp_queue_busy" {
+                    return false;
+                }
+                assert_eq!(resp.status, 200, "{body:?}");
+                teardown = Some(body);
+                true
+            },
+        );
+        let teardown = teardown.expect("explicit Owner teardown succeeded");
+        assert_eq!(teardown["status"], "decommissioned");
+        assert_eq!(teardown["unregistered"], true);
+        assert_eq!(teardown["runtime_stopped"], false);
+
+        {
+            let store = fx.state().open_store().unwrap();
+            let rec = lifecycle::get_hosted_session_by_id(&*store, &hosted_id)
+                .unwrap()
+                .expect("decommissioned hosted record persisted");
+            assert_eq!(rec.status, "decommissioned");
+            assert!(
+                rec.acp_uncertain_permission_fences.is_empty(),
+                "decommission(teardown) must clear durable permission fences: {:?}",
+                rec.acp_uncertain_permission_fences
+            );
+        }
+
+        let after_teardown_sessions = check(fx.owner_request("GET", SESSIONS, None), 200);
+        assert!(
+            after_teardown_sessions["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|s| s["id"] != hosted_id),
+            "decommissioned ACP session must disappear from /api/v1/sessions: {after_teardown_sessions}"
+        );
+
+        let retired_q = check(fx.owner_request("GET", &queue_path, None), 200);
+        let retired_items = retired_q["queue"].as_array().unwrap();
+        assert_eq!(retired_items.len(), 1);
+        assert_eq!(retired_items[0]["id"], followup_id);
+        assert_eq!(retired_items[0]["retired_acp"], true);
+        assert_eq!(
+            retired_items[0]["prompt"],
+            "Operator follow-up retired on teardown"
+        );
+
+        let final_mock = fx.mock_state();
+        assert_eq!(final_mock["prompt_count"], 1);
+        assert_eq!(final_mock["session_new_count"], 1);
+        assert_eq!(final_mock["session_load_count"], 1);
+        assert_eq!(final_mock["session_resume_count"], 1);
+        assert_eq!(
+            final_mock["permission_responses"].as_array().unwrap().len(),
+            1
+        );
+    }
 }

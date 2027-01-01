@@ -255,6 +255,30 @@ impl PermissionResponse {
     }
 }
 
+/// Explicit per-attempt transport write evidence for a permission response.
+///
+/// Callers MUST NOT infer [`Self::ProvedZeroBytesWritten`] from observed readiness,
+/// empty pending permission snapshots, or error message strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PermissionWriteDisposition {
+    /// The adapter proved zero bytes of the permission response were written to the
+    /// transport (pre-flight rejection before any write attempt, or a proved zero-byte
+    /// transport error before local publication).
+    ProvedZeroBytesWritten,
+    /// Bytes were written, may have been partially written, or zero-byte non-transmission
+    /// could not be proved. This is the fail-closed default.
+    #[default]
+    WrittenOrUnknown,
+}
+
+/// Result of a single [`PermissionResponder::respond_with_disposition`] attempt, pairing
+/// the delivery outcome with explicit per-attempt transport write evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionRespondResult {
+    pub outcome: TurnDeliveryOutcome,
+    pub write_disposition: PermissionWriteDisposition,
+}
+
 /// Send one correlated response. Check the request is still pending on this
 /// connection. A lost reply leaves its outcome unknown.
 ///
@@ -271,6 +295,36 @@ pub trait PermissionResponder: Adapter {
     /// for a distinct tool call within the same turn and MUST reject stale or
     /// mismatched responses rather than applying them to a different tool call.
     fn respond(&self, response: PermissionResponse, timeout: Duration) -> TurnDeliveryOutcome;
+
+    /// Respond to the exact pending permission instance identified by
+    /// `(binding, turn_id, request_id)` and propagate explicit per-attempt
+    /// transport write evidence alongside the [`TurnDeliveryOutcome`].
+    ///
+    /// The default implementation fails closed: [`TurnDeliveryOutcome::Rejected`] maps to
+    /// [`PermissionWriteDisposition::ProvedZeroBytesWritten`], while both
+    /// [`TurnDeliveryOutcome::Accepted`] and [`TurnDeliveryOutcome::OutcomeUnknown`] map to
+    /// [`PermissionWriteDisposition::WrittenOrUnknown`]. Adapters that can prove a zero-byte
+    /// transport failure on [`TurnDeliveryOutcome::OutcomeUnknown`] (and wrapper drivers
+    /// forwarding to them) MUST override this method directly.
+    fn respond_with_disposition(
+        &self,
+        response: PermissionResponse,
+        timeout: Duration,
+    ) -> PermissionRespondResult {
+        let outcome = self.respond(response, timeout);
+        let write_disposition = match outcome {
+            TurnDeliveryOutcome::Rejected { .. } => {
+                PermissionWriteDisposition::ProvedZeroBytesWritten
+            }
+            TurnDeliveryOutcome::Accepted { .. } | TurnDeliveryOutcome::OutcomeUnknown { .. } => {
+                PermissionWriteDisposition::WrittenOrUnknown
+            }
+        };
+        PermissionRespondResult {
+            outcome,
+            write_disposition,
+        }
+    }
 }
 
 #[cfg(test)]

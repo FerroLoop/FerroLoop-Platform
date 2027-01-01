@@ -10,8 +10,9 @@ use ferrohost_antigravity_acp_protocol::{
     AcpStopReason, encode_permission_cancelled, encode_permission_selected, encode_session_cancel,
 };
 use ferrohost_contracts::interactive::{
-    PermissionDecision, PermissionResponder, PermissionResponse, SessionObserver, TurnDelivery,
-    TurnInterrupt, TurnReconciliation, TurnRequest,
+    PermissionDecision, PermissionRespondResult, PermissionResponder, PermissionResponse,
+    PermissionWriteDisposition, SessionObserver, TurnDelivery, TurnInterrupt, TurnReconciliation,
+    TurnRequest,
 };
 use ferrohost_contracts::{
     Adapter, AdapterIdentityBinding, AdapterReadiness, TurnDeliveryOutcome, VendorAdapterError,
@@ -422,23 +423,41 @@ impl TurnInterrupt for AcpSession {
     }
 }
 
+fn rejected_zero_bytes(reason: impl Into<String>) -> PermissionRespondResult {
+    PermissionRespondResult {
+        outcome: TurnDeliveryOutcome::Rejected {
+            reason: reason.into(),
+        },
+        write_disposition: PermissionWriteDisposition::ProvedZeroBytesWritten,
+    }
+}
+
+fn written_or_unknown(outcome: TurnDeliveryOutcome) -> PermissionRespondResult {
+    PermissionRespondResult {
+        outcome,
+        write_disposition: PermissionWriteDisposition::WrittenOrUnknown,
+    }
+}
+
 impl PermissionResponder for AcpSession {
     fn respond(&self, response: PermissionResponse, timeout: Duration) -> TurnDeliveryOutcome {
+        self.respond_with_disposition(response, timeout).outcome
+    }
+
+    fn respond_with_disposition(
+        &self,
+        response: PermissionResponse,
+        timeout: Duration,
+    ) -> PermissionRespondResult {
         let req = response.request();
         if req.binding != self.binding {
-            return TurnDeliveryOutcome::Rejected {
-                reason: "permission response binding mismatch".to_owned(),
-            };
+            return rejected_zero_bytes("permission response binding mismatch");
         }
         if timeout.is_zero() {
-            return TurnDeliveryOutcome::Rejected {
-                reason: "permission response timeout must be non-zero".to_owned(),
-            };
+            return rejected_zero_bytes("permission response timeout must be non-zero");
         }
         let Some(deadline) = Instant::now().checked_add(timeout) else {
-            return TurnDeliveryOutcome::Rejected {
-                reason: "invalid permission response timeout".to_owned(),
-            };
+            return rejected_zero_bytes("invalid permission response timeout");
         };
 
         // Acquire the writer serialization lease FIRST (respecting the single operation
@@ -451,9 +470,7 @@ impl PermissionResponder for AcpSession {
         {
             Ok(lease) => lease,
             Err(err) => {
-                return TurnDeliveryOutcome::Rejected {
-                    reason: err.to_string(),
-                };
+                return rejected_zero_bytes(err.to_string());
             }
         };
 
@@ -471,18 +488,16 @@ impl PermissionResponder for AcpSession {
             let (lock, _) = &*self.conn.state;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             if !self.conn.is_alive(&guard) {
-                return TurnDeliveryOutcome::Rejected {
-                    reason: "ACP session process has exited".to_owned(),
-                };
+                return rejected_zero_bytes("ACP session process has exited");
             }
             let Some(pos) = guard
                 .tracked_permissions
                 .iter()
                 .position(|entry| entry.contract_request == *req)
             else {
-                return TurnDeliveryOutcome::Rejected {
-                    reason: "permission request is stale or not pending on this session".to_owned(),
-                };
+                return rejected_zero_bytes(
+                    "permission request is stale or not pending on this session",
+                );
             };
 
             let entry = &guard.tracked_permissions[pos];
@@ -492,19 +507,18 @@ impl PermissionResponder for AcpSession {
                     .ambiguous_permission_tools
                     .contains(&entry.tool_call_id)
             {
-                return TurnDeliveryOutcome::Rejected {
-                    reason: "permission request is ambiguous after colliding or corrupt server permission request".to_owned(),
-                };
+                return rejected_zero_bytes(
+                    "permission request is ambiguous after colliding or corrupt server permission request",
+                );
             }
 
             if !self
                 .conn
                 .is_permission_entry_actionable(&guard, &guard.tracked_permissions[pos])
             {
-                return TurnDeliveryOutcome::Rejected {
-                    reason: "active turn finished or was cancelled before permission decision could be sent"
-                        .to_owned(),
-                };
+                return rejected_zero_bytes(
+                    "active turn finished or was cancelled before permission decision could be sent",
+                );
             }
 
             let option_id = match decision {
@@ -515,10 +529,9 @@ impl PermissionResponder for AcpSession {
                     {
                         Some(id) => id.to_owned(),
                         None => {
-                            return TurnDeliveryOutcome::Rejected {
-                                reason: "ACP server did not offer a unique `allow_once` option; refusing to escalate"
-                                    .to_owned(),
-                            };
+                            return rejected_zero_bytes(
+                                "ACP server did not offer a unique `allow_once` option; refusing to escalate",
+                            );
                         }
                     }
                 }
@@ -529,10 +542,9 @@ impl PermissionResponder for AcpSession {
                     {
                         Some(id) => id.to_owned(),
                         None => {
-                            return TurnDeliveryOutcome::Rejected {
-                                reason: "ACP server did not offer a unique `reject_once` option"
-                                    .to_owned(),
-                            };
+                            return rejected_zero_bytes(
+                                "ACP server did not offer a unique `reject_once` option",
+                            );
                         }
                     }
                 }
@@ -549,9 +561,7 @@ impl PermissionResponder for AcpSession {
             let frame = match encode_permission_selected(rpc_id.clone(), &option_id) {
                 Ok(frame) => frame,
                 Err(err) => {
-                    return TurnDeliveryOutcome::Rejected {
-                        reason: err.to_string(),
-                    };
+                    return rejected_zero_bytes(err.to_string());
                 }
             };
             let cancelled_seq_before = guard.turn_cancelled_seq;
@@ -637,6 +647,8 @@ impl PermissionResponder for AcpSession {
             },
         );
         if let Err(err) = write_result {
+            let proved_zero_bytes_written =
+                !err.partial_bytes_written && published_seq.load(Ordering::Acquire) == 0;
             {
                 let (lock, cvar) = &*self.conn.state;
                 let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -646,7 +658,7 @@ impl PermissionResponder for AcpSession {
                     .is_some_and(|tx| Arc::ptr_eq(&tx.published_seq, &published_seq))
                 {
                     guard.transmitting_permission = None;
-                    if !err.partial_bytes_written && published_seq.load(Ordering::Acquire) == 0 {
+                    if proved_zero_bytes_written {
                         let removed_uncertain =
                             guard.uncertain_permission_fence_ids.remove(&rpc_id);
                         let still_tracked = guard
@@ -671,9 +683,17 @@ impl PermissionResponder for AcpSession {
             if err.partial_bytes_written {
                 self.conn.shutdown_with_grace(Duration::ZERO);
             }
-            return TurnDeliveryOutcome::OutcomeUnknown {
-                stage: "session/request_permission".to_owned(),
-                message: err.error.to_string(),
+            let write_disposition = if proved_zero_bytes_written {
+                PermissionWriteDisposition::ProvedZeroBytesWritten
+            } else {
+                PermissionWriteDisposition::WrittenOrUnknown
+            };
+            return PermissionRespondResult {
+                outcome: TurnDeliveryOutcome::OutcomeUnknown {
+                    stage: "session/request_permission".to_owned(),
+                    message: err.error.to_string(),
+                },
+                write_disposition,
             };
         }
         drop(lease);
@@ -688,27 +708,27 @@ impl PermissionResponder for AcpSession {
                 } else {
                     "active turn was cancelled before permission decision progress was confirmed"
                 };
-                return TurnDeliveryOutcome::OutcomeUnknown {
+                return written_or_unknown(TurnDeliveryOutcome::OutcomeUnknown {
                     stage: "session/request_permission".to_owned(),
                     message: message.to_owned(),
-                };
+                });
             }
             match guard.in_flight_permissions.get(&rpc_id) {
                 Some(in_flight) if in_flight.settled_before_write => {
                     guard.in_flight_permissions.remove(&rpc_id);
-                    return TurnDeliveryOutcome::OutcomeUnknown {
+                    return written_or_unknown(TurnDeliveryOutcome::OutcomeUnknown {
                         stage: "session/request_permission".to_owned(),
                         message: "permission decision was written, but turn completion arrived before local post-write publication could prove causality; inspect tool side effects and recover explicitly via session restart or teardown (do not blindly retry)"
                             .to_owned(),
-                    };
+                    });
                 }
                 Some(in_flight) if in_flight.ambiguous_collision => {
                     guard.in_flight_permissions.remove(&rpc_id);
-                    return TurnDeliveryOutcome::OutcomeUnknown {
+                    return written_or_unknown(TurnDeliveryOutcome::OutcomeUnknown {
                         stage: "session/request_permission".to_owned(),
                         message: "colliding permission request made decision progress ambiguous"
                             .to_owned(),
-                    };
+                    });
                 }
                 Some(in_flight) if in_flight.unprovable_receive_order => {
                     if let Some(removed) = guard.in_flight_permissions.remove(&rpc_id) {
@@ -721,11 +741,11 @@ impl PermissionResponder for AcpSession {
                             },
                         );
                     }
-                    return TurnDeliveryOutcome::OutcomeUnknown {
+                    return written_or_unknown(TurnDeliveryOutcome::OutcomeUnknown {
                         stage: "session/request_permission".to_owned(),
                         message: "receive ordering was unprovable due to unread stdout backlog or read error during publication"
                             .to_owned(),
-                    };
+                    });
                 }
                 Some(in_flight) if in_flight.confirmed => {
                     guard.in_flight_permissions.remove(&rpc_id);
@@ -734,27 +754,27 @@ impl PermissionResponder for AcpSession {
                     }
                     guard.prune_unresolved_permission_scopes();
                     cvar.notify_all();
-                    return TurnDeliveryOutcome::Accepted {
+                    return written_or_unknown(TurnDeliveryOutcome::Accepted {
                         turn_id: Some(turn_id),
-                    };
+                    });
                 }
                 None => {
-                    return TurnDeliveryOutcome::OutcomeUnknown {
+                    return written_or_unknown(TurnDeliveryOutcome::OutcomeUnknown {
                         stage: "session/request_permission".to_owned(),
                         message:
                             "active turn ended before permission decision progress was confirmed"
                                 .to_owned(),
-                    };
+                    });
                 }
                 Some(_) => {}
             }
             if guard.reader_closed {
                 guard.in_flight_permissions.remove(&rpc_id);
-                return TurnDeliveryOutcome::OutcomeUnknown {
+                return written_or_unknown(TurnDeliveryOutcome::OutcomeUnknown {
                     stage: "session/request_permission".to_owned(),
                     message: "ACP server closed stdout before acknowledging permission decision"
                         .to_owned(),
-                };
+                });
             }
             let now = Instant::now();
             if now >= deadline {
@@ -768,13 +788,13 @@ impl PermissionResponder for AcpSession {
                         },
                     );
                 }
-                return TurnDeliveryOutcome::OutcomeUnknown {
+                return written_or_unknown(TurnDeliveryOutcome::OutcomeUnknown {
                     stage: "session/request_permission".to_owned(),
                     message: format!(
                         "timed out after {}ms awaiting permission progress confirmation",
                         timeout.as_millis()
                     ),
-                };
+                });
             }
             let (new_guard, _) = cvar
                 .wait_timeout(guard, deadline - now)

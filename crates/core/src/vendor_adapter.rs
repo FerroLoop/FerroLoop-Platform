@@ -80,9 +80,9 @@ pub use ferrohost_contracts::interactive::driver::{
     InteractiveSessionDriver, InteractiveSessionFactory, InteractiveUsageSnapshot,
 };
 pub use ferrohost_contracts::interactive::{
-    PendingPermission, PermissionDecision, PermissionRequest, PermissionResponder,
-    PermissionResponse, SessionObserver, TurnDelivery, TurnInterrupt, TurnReconciliation,
-    TurnRequest,
+    PendingPermission, PermissionDecision, PermissionRequest, PermissionRespondResult,
+    PermissionResponder, PermissionResponse, PermissionWriteDisposition, SessionObserver,
+    TurnDelivery, TurnInterrupt, TurnReconciliation, TurnRequest,
 };
 
 /// Dependency-inverted port over `fl-host` session lifecycle and terminal I/O.

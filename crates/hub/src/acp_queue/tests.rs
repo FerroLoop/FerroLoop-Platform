@@ -1074,3 +1074,311 @@ fn drain_claim_drop_reschedules_prompt_enqueued_between_settle_and_drop_without_
     );
     assert_eq!(driver.deliveries.lock().unwrap().len(), 2);
 }
+
+fn shared_auth(hub: &HubState) -> RegistryAuthorityGuard {
+    let store = hub.open_store().unwrap();
+    let auth = RegistryAuthorityGuard::acquire(&store, false).unwrap();
+    drop(store);
+    auth
+}
+
+fn latch_test_fence(
+    hub: &HubState,
+    driver: &Arc<FakeDriver>,
+    turn_id: &str,
+    perm_id: &str,
+    attempt_id: &str,
+) -> lifecycle::AcpPermissionFenceKey {
+    let binding = driver.binding();
+    let key = lifecycle::AcpPermissionFenceKey {
+        hosted_session_id: HOSTED_ID.into(),
+        vendor_session_id: binding.vendor_session_id.clone().unwrap(),
+        agent_id: binding.agent_id.clone(),
+        generation: binding.generation,
+        turn_id: turn_id.into(),
+        permission_id: perm_id.into(),
+        attempt_id: attempt_id.into(),
+    };
+    let auth = shared_auth(hub);
+    let dyn_driver: Arc<dyn InteractiveSessionDriver> = driver.clone();
+    hub.latch_acp_uncertain_permission_fence(
+        &auth,
+        HOSTED_ID,
+        &dyn_driver,
+        key.clone(),
+        "allow_once",
+        "write-ahead fence latched",
+        "owner",
+    )
+    .unwrap();
+    key
+}
+
+#[test]
+fn permission_fence_blocks_operator_and_wire_pending_claims_but_allows_unconfirmed_reconciliation()
+{
+    let fixture = HostedQueueFixture::new();
+    let hub = &fixture.hub;
+    let driver = fixture.start();
+    // First driver from FakeFactory defaults to TurnDeliveryOutcome::OutcomeUnknown on deliver.
+    fixture.enqueue(&driver, "operator-first", None);
+    fixture.enqueue(&driver, "wire-second", Some(WIRE_ID));
+
+    // Latch permission fence before any delivery: claim_acp_queue_head refuses Pending Operator head.
+    let key1 = latch_test_fence(hub, &driver, "turn-0", "perm-0", "att-0");
+    assert!(
+        hub.claim_acp_queue_head(HOSTED_ID, &driver.binding, false)
+            .is_none()
+    );
+    assert!(driver.deliveries.lock().unwrap().is_empty());
+
+    // Clear fence -> deliver operator-first -> transitions to Unconfirmed.
+    {
+        let auth = shared_auth(hub);
+        let dyn_driver: Arc<dyn InteractiveSessionDriver> = driver.clone();
+        hub.clear_acp_uncertain_permission_fence(&auth, HOSTED_ID, &dyn_driver, &key1, "owner")
+            .unwrap();
+    }
+    drain_scheduled(hub);
+    assert_eq!(driver.deliveries.lock().unwrap().len(), 1);
+    let queue = hub.session_queue(HOSTED_ID);
+    assert_eq!(queue.len(), 2);
+    assert_eq!(queue[0].delivery_state, QueuedDeliveryState::Unconfirmed);
+    assert_eq!(queue[1].delivery_state, QueuedDeliveryState::Pending);
+    assert_eq!(queue[1].source, PromptSource::Wire);
+
+    // Re-latch permission fence while queue is [Unconfirmed, Pending(Wire)].
+    let _key2 = latch_test_fence(hub, &driver, "turn-1", "perm-1", "att-1");
+
+    // Read-only reconciliation of Unconfirmed head MUST still be claimable and run!
+    let mut ws_rx = hub.subscribe();
+    *driver.reconciliation_outcome.lock().unwrap() = TurnDeliveryOutcome::Rejected {
+        reason: "proved pre-execution rejection".into(),
+    };
+    let claim = hub
+        .claim_acp_queue_head(HOSTED_ID, &driver.binding, false)
+        .expect("Unconfirmed head must not be blocked by permission fence");
+    let dyn_driver: Arc<dyn InteractiveSessionDriver> = driver.clone();
+    claim.run_protected(dyn_driver);
+    drop(claim);
+    assert!(
+        !hub.prompt_queues
+            .lock()
+            .unwrap()
+            .active_queue_sends
+            .contains(HOSTED_ID)
+    );
+
+    assert_eq!(driver.reconciliations.lock().unwrap().len(), 1);
+    // Even though reconciliation returned Rejected, queue_updated broadcast MUST keep is_busy=true
+    // because the permission fence is still latched!
+    let queue_updated = std::iter::from_fn(|| ws_rx.try_recv().ok())
+        .find(|frame| frame.channel == "session" && frame.event == "queue_updated")
+        .expect("queue_updated broadcast on reconcile settlement");
+    assert_eq!(queue_updated.data["is_busy"], true);
+
+    // Now the Wire Pending row is at head, and MUST remain fenced (0 extra deliver() calls).
+    assert!(
+        hub.claim_acp_queue_head(HOSTED_ID, &driver.binding, false)
+            .is_none(),
+        "Pending Wire head must stay blocked while permission fence is latched"
+    );
+    drain_scheduled(hub);
+    assert_eq!(driver.deliveries.lock().unwrap().len(), 1);
+    let remaining = hub.session_queue(HOSTED_ID);
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].source, PromptSource::Wire);
+    assert_eq!(remaining[0].delivery_state, QueuedDeliveryState::Pending);
+}
+
+#[test]
+fn pre_dispatch_permission_fence_race_restores_sending_head_without_deliver() {
+    let fixture = HostedQueueFixture::new();
+    let hub = &fixture.hub;
+    let driver = fixture.start();
+    *driver.delivery_outcome.lock().unwrap() = accepted();
+    fixture.enqueue(&driver, "operator-raced", None);
+    fixture.enqueue(&driver, "wire-behind", Some(WIRE_ID));
+
+    // Take claim BEFORE any permission fence exists.
+    let claim = hub
+        .claim_acp_queue_head(HOSTED_ID, &driver.binding, false)
+        .expect("claim acquired before fence latches");
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let active_driver: Arc<dyn InteractiveSessionDriver> = driver.clone();
+
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let _gate = crate::acp_queue::test_hooks::arm_pre_deliver_gate(entered_tx, release_rx);
+            claim.run_protected(active_driver);
+        });
+
+        // Deterministic rendezvous AFTER prepare()/persist_sending() and BEFORE driver.deliver().
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker paused right before driver.deliver()");
+
+        // Verify head is currently persisted as Sending.
+        assert_eq!(
+            hub.session_queue(HOSTED_ID)[0].delivery_state,
+            QueuedDeliveryState::Sending
+        );
+
+        // Concurrently latch a durable write-ahead permission fence!
+        let _fence = latch_test_fence(hub, &driver, "turn-race", "perm-race", "att-race");
+
+        // Release worker; pre-dispatch fence check must abort without calling driver.deliver()
+        // and restore head cleanly from Sending back to Pending.
+        release_tx.send(()).unwrap();
+    });
+
+    assert!(
+        driver.deliveries.lock().unwrap().is_empty(),
+        "already-taken claim must NOT call driver.deliver() once permission fence latches"
+    );
+    let queue = hub.session_queue(HOSTED_ID);
+    assert_eq!(queue.len(), 2);
+    assert_eq!(queue[0].prompt, "operator-raced");
+    assert_eq!(queue[0].delivery_state, QueuedDeliveryState::Pending);
+    assert_eq!(queue[1].prompt, "wire-behind");
+    assert_eq!(queue[1].delivery_state, QueuedDeliveryState::Pending);
+
+    // Verify the persisted queue journal also reflects Pending (not Sending or Unconfirmed).
+    let journal = fixture
+        ._dir
+        .path()
+        .join("state.fls.operator-queue/queue.json");
+    let snapshot: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(journal).unwrap()).unwrap();
+    assert_eq!(snapshot["rows"][0]["item"]["delivery_state"], "pending");
+    assert_eq!(snapshot["rows"][1]["item"]["delivery_state"], "pending");
+
+    // Subsequent claim attempts stay fenced.
+    assert!(
+        hub.claim_acp_queue_head(HOSTED_ID, &driver.binding, false)
+            .is_none()
+    );
+}
+
+#[test]
+fn pre_dispatch_dispatch_authority_and_prepare_block_already_taken_claim_when_fenced() {
+    let fixture = HostedQueueFixture::new();
+    let hub = &fixture.hub;
+    let driver = fixture.start();
+    *driver.delivery_outcome.lock().unwrap() = accepted();
+    fixture.enqueue(&driver, "already-claimed-head", None);
+
+    // 1. Claim acquired before fence latches -> dispatch_authority rejects Pending head cleanly.
+    let claim = hub
+        .claim_acp_queue_head(HOSTED_ID, &driver.binding, false)
+        .expect("claim before fence");
+    let _fence = latch_test_fence(hub, &driver, "turn-auth", "perm-auth", "att-auth");
+    assert!(claim.dispatch_authority(driver.as_ref()).is_none());
+    // 2. prepare() also refuses Pending head without persisting Sending.
+    assert!(
+        claim
+            .prepare(driver.as_ref(), &driver.binding, &|| true)
+            .is_none()
+    );
+    drop(claim);
+
+    assert!(driver.deliveries.lock().unwrap().is_empty());
+    assert_eq!(
+        hub.session_queue(HOSTED_ID)[0].delivery_state,
+        QueuedDeliveryState::Pending
+    );
+}
+
+#[test]
+fn settle_rejected_fails_closed_busy_when_driver_is_closing_or_absent() {
+    let fixture = HostedQueueFixture::new();
+    let hub = &fixture.hub;
+    let driver = fixture.start();
+    let dyn_driver: Arc<dyn InteractiveSessionDriver> = driver.clone();
+    *driver.reconciliation_outcome.lock().unwrap() = TurnDeliveryOutcome::Rejected {
+        reason: "proved pre-execution rejection".into(),
+    };
+
+    // 1. Control: live non-closing driver with no permission fences -> Rejected sets is_busy=false.
+    fixture.enqueue(&driver, "control-rejected", None);
+    drain_scheduled(hub);
+    assert_eq!(
+        hub.session_queue(HOSTED_ID)[0].delivery_state,
+        QueuedDeliveryState::Unconfirmed
+    );
+    let mut ws_rx = hub.subscribe();
+    let claim = hub
+        .claim_acp_queue_head(HOSTED_ID, &driver.binding, false)
+        .expect("control unconfirmed claim");
+    claim.run_protected(Arc::clone(&dyn_driver));
+    drop(claim);
+    let control_event = std::iter::from_fn(|| ws_rx.try_recv().ok())
+        .find(|frame| frame.channel == "session" && frame.event == "queue_updated")
+        .expect("queue_updated broadcast for control reject");
+    assert_eq!(control_event.data["is_busy"], false);
+
+    // 2. Driver marked closing while reconcile is in flight (no fences latched) -> fails closed.
+    fixture.enqueue(&driver, "closing-rejected", None);
+    drain_scheduled(hub);
+    assert_eq!(
+        hub.session_queue(HOSTED_ID)[0].delivery_state,
+        QueuedDeliveryState::Unconfirmed
+    );
+    let mut ws_rx = hub.subscribe();
+    std::thread::scope(|scope| {
+        let (entered, entered_rx) = mpsc::channel();
+        let (release_tx, release) = mpsc::channel();
+        *driver.reconciliation_block.lock().unwrap() = Some(BlockedDriverCall { entered, release });
+        let claim = hub
+            .claim_acp_queue_head(HOSTED_ID, &driver.binding, false)
+            .expect("closing unconfirmed claim");
+        let worker_driver = Arc::clone(&dyn_driver);
+        scope.spawn(move || claim.run_protected(worker_driver));
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        hub.set_acp_driver_closing_for_test(HOSTED_ID, true);
+        release_tx.send(()).unwrap();
+    });
+    let closing_event = std::iter::from_fn(|| ws_rx.try_recv().ok())
+        .find(|frame| frame.channel == "session" && frame.event == "queue_updated")
+        .expect("queue_updated broadcast for closing driver reject");
+    assert_eq!(
+        closing_event.data["is_busy"], true,
+        "closing driver on Rejected settlement must fail closed to is_busy: true"
+    );
+    hub.set_acp_driver_closing_for_test(HOSTED_ID, false);
+
+    // 3. Driver removed (absent) while reconcile is in flight (no fences latched) -> fails closed.
+    fixture.enqueue(&driver, "absent-rejected", None);
+    drain_scheduled(hub);
+    assert_eq!(
+        hub.session_queue(HOSTED_ID)[0].delivery_state,
+        QueuedDeliveryState::Unconfirmed
+    );
+    let mut ws_rx = hub.subscribe();
+    std::thread::scope(|scope| {
+        let (entered, entered_rx) = mpsc::channel();
+        let (release_tx, release) = mpsc::channel();
+        *driver.reconciliation_block.lock().unwrap() = Some(BlockedDriverCall { entered, release });
+        let claim = hub
+            .claim_acp_queue_head(HOSTED_ID, &driver.binding, false)
+            .expect("absent unconfirmed claim");
+        let worker_driver = Arc::clone(&dyn_driver);
+        scope.spawn(move || claim.run_protected(worker_driver));
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        assert!(
+            hub.remove_exited_acp_driver(HOSTED_ID, &dyn_driver)
+                .is_some()
+        );
+        release_tx.send(()).unwrap();
+    });
+    let absent_event = std::iter::from_fn(|| ws_rx.try_recv().ok())
+        .find(|frame| frame.channel == "session" && frame.event == "queue_updated")
+        .expect("queue_updated broadcast for absent driver reject");
+    assert_eq!(
+        absent_event.data["is_busy"], true,
+        "absent driver on Rejected settlement must fail closed to is_busy: true"
+    );
+}

@@ -388,17 +388,22 @@ automatic draining of all queued follow-up prompts:
     `end_turn` or unrequested `cancelled` before post-write publication could prove causality, for
     `allow_once` or `deny`):** The permission decision **was written on the wire**. Do **not**
     assume the tool was blocked and do **not** blindly retry. The specific `permission_id` is no
-    longer listed in `GET "$TARGET_HUB/api/v1/sessions/:id/permissions"`, the session stays fenced
-    (`is_busy: true`), and queued `pending` follow-ups stay held without auto-draining.
+    longer listed in `GET "$TARGET_HUB/api/v1/sessions/:id/permissions"`, the durable permission
+    fence keeps the session fenced (`is_busy: true`, `uncertain_permission_fences` populated in
+    `GET "$TARGET_HUB/api/v1/sessions/:id/queue"` and `acp_permission_fenced: true` /
+    `acp_uncertain_permission_fences` in `GET "$TARGET_HUB/api/v1/sessions"`), and queued
+    `pending` Operator and Wire follow-ups stay held without auto-draining.
     - **Explicit recovery (Owner only):**
-      1. Inspect tool side effects and `GET "$TARGET_HUB/api/v1/sessions/:id/queue"`.
+      1. Inspect tool side effects, `uncertain_permission_fences` in
+         `GET "$TARGET_HUB/api/v1/sessions/:id/queue"`, and `acp_uncertain_permission_fences` in
+         `GET "$TARGET_HUB/api/v1/sessions"`.
       2. Optionally cancel unwanted queued `pending` items via
          `DELETE "$TARGET_HUB/api/v1/sessions/:id/queue/:prompt_id"`.
       3. Either call `POST "$TARGET_HUB/api/v1/hosted-sessions/:id/restart"` (Owner only — cleanly
-         closes the fenced driver and resumes the exact `acp_session_id` via `session/resume`,
-         clearing the in-memory permission fence so retained or new prompts proceed) or tear down
-         the seat via `POST "$TARGET_HUB/api/v1/sessions/:id/decommission"` with
-         `{"mode": "teardown"}`.
+         closes the fenced driver, resumes the exact `acp_session_id` via `session/resume`, and
+         clears matching durable permission fences only after exact-session activation and route
+         publication succeed so retained or new prompts proceed) or tear down the seat via
+         `POST "$TARGET_HUB/api/v1/sessions/:id/decommission"` with `{"mode": "teardown"}`.
   - **Post-write EOF / lost turn reply (`in_flight_unconfirmed: true`, queue head is
     `unconfirmed`):** See **§4.1**. Calling `POST "$TARGET_HUB/api/v1/hosted-sessions/:id/restart"`
     reattaches the process via `session/resume`, **but a fresh driver does not hold the prior
@@ -423,15 +428,37 @@ automatic draining of all queued follow-up prompts:
     `POST "$TARGET_HUB/api/v1/sessions/:id/interrupt"` when no turn is active (it returns
     `409 no_active_turn`, or `409 interrupt_rejected` if racing turn completion), and do **not**
     require the `pending` queue to be empty before retrying restart or teardown.
-  - **Current in-memory boundary & Hub-reboot precaution (`project:ferroloop/acp-s5-hub-recovery`):**
-    Unlike durable `unconfirmed` queue heads, the permission-only S5 fence currently lives **only
-    in driver memory**. An automatic Hub process restart / boot reconciliation (`session/load`)
-    attaches a fresh driver without the in-memory S5 fence and will resume draining queued
-    `pending` follow-up prompts automatically. Until durable cross-reboot retention
-    (`project:ferroloop/acp-s5-hub-recovery`, a separate pre-live prerequisite) lands, operators
-    **MUST** inspect `GET "$TARGET_HUB/api/v1/sessions/:id/queue"` and cancel unwanted queued
-    `pending` prompts (`DELETE "$TARGET_HUB/api/v1/sessions/:id/queue/:prompt_id"`) or tear down
-    the seat before restarting the Hub while an `outcome_unknown` permission is under triage.
+  - **Durable cross-reboot retention (`HostedSessionRecord`):**
+    - **Write-ahead latching (fail closed before transmission):** Before transmitting any
+      permission reply on stdin, Hub persists a bounded write-ahead fence entry on
+      `HostedSessionRecord.acp_uncertain_permission_fences` — keyed by exact
+      `(hosted_session_id, vendor_session_id, agent_id, generation, turn_id, permission_id,
+      attempt_id)`, capped at 64 entries, with sanitized `detail` truncated to `<= 512` bytes. If
+      pre-send persistence fails or the 64-entry capacity cap is exhausted, Hub fails closed with
+      `503` (`permission_fence_unavailable` / `permission_fence_capacity_exceeded`) before calling
+      the driver (`0` bytes written).
+    - **Authoritative clearing only (fail closed on cleanup failure):** Hub clears that exact
+      attempt's durable fence automatically **only** on authoritative confirmation (`confirmed`) or
+      explicit transport `ProvedZeroBytesWritten` evidence — never inferred from `ReadyIdle`, an
+      empty `GET "$TARGET_HUB/api/v1/sessions/:id/permissions"`, or error message strings. If
+      post-send cleanup persistence fails, Hub fails closed with
+      `503 permission_fence_cleanup_failed` and keeps the fence latched.
+    - **Automatic Hub reboot (`reconcile_acp_sessions_at_boot` -> `session/load`):** Durable
+      permission fences survive Hub daemon restarts, seed the live driver mirror before activation
+      becomes visible, project `is_busy: true` and `uncertain_permission_fences` on
+      `GET "$TARGET_HUB/api/v1/sessions/:id/queue"` (`acp_permission_fenced: true` and
+      `uncertain_permission_fences_count` / `acp_uncertain_permission_fences` on
+      `GET "$TARGET_HUB/api/v1/sessions"`), and hold queued Operator and Wire `pending` prompts
+      (`0` auto-drains, fenced at both queue claim and pre-dispatch) while still permitting
+      `DELETE "$TARGET_HUB/api/v1/sessions/:id/queue/:prompt_id"` and read-only `unconfirmed`
+      reconciliation.
+    - **Explicit Owner recovery:** `POST "$TARGET_HUB/api/v1/hosted-sessions/:id/restart"`
+      (`session/resume`) clears matching permission-only fences **only** after exact-session
+      activation and route publication succeed (preserving durable fences on any failed restart
+      and preserving post-EOF `[unconfirmed, pending]` heads per **§4.1**);
+      `POST "$TARGET_HUB/api/v1/sessions/:id/decommission"` (`{"mode": "teardown"}`) clears fences
+      on the decommissioned record while retiring queued items as `retired_acp: true` audit
+      history.
 
 ### 4.3 Expected `409 unsupported_operation` Refusals
 
