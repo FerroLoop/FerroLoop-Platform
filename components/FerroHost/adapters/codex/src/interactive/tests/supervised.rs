@@ -233,6 +233,15 @@ fn two_sessions_close_and_drop_without_affecting_the_other() {
     assert_eq!(open_connections(second_pid), 1);
     let socket = first.socket();
     fs::rename(&socket, socket.with_extension("original")).unwrap();
+    assert_eq!(
+        first.open().err(),
+        Some(config_error("the supervised home is already in use"))
+    );
+    assert_eq!(
+        fs::symlink_metadata(&socket).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert_eq!(first.pid(), first_pid);
     let _foreign = UnixListener::bind(&socket).unwrap();
     let foreign = VendorDaemonLaunchEvidence::socket_identity(&socket);
     assert!(first.open().is_err());
