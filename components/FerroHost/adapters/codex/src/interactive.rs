@@ -626,7 +626,9 @@ impl CodexInteractiveSession {
             if let TurnAttempt::Accepted(turn_id) = &attempt {
                 state.transcript.confirm_operator(turn_id);
             } else {
-                state.transcript.discard_operator();
+                state
+                    .transcript
+                    .discard_operator(matches!(attempt, TurnAttempt::Unknown));
             }
             state.turns.get_mut(key).expect("record retained").attempt = attempt;
             state.change();
@@ -843,7 +845,9 @@ impl TurnDelivery for CodexInteractiveSession {
         };
         let outcome = attempt.outcome();
         if write.is_err() {
-            state.transcript.discard_operator();
+            state
+                .transcript
+                .discard_operator(matches!(attempt, TurnAttempt::Unknown));
         }
         state.turns.get_mut(key).expect("record retained").attempt = attempt;
         state.change();

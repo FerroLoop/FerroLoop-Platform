@@ -276,7 +276,7 @@ impl SessionState {
         }
         if !self.conn.is_open() {
             self.transient_replies.clear();
-            self.transcript.discard_operator();
+            self.transcript.discard_operator(true);
             self.transcript.mark_gap(binding, PROJECTION_EPOCH);
             return;
         }

@@ -1,6 +1,6 @@
 //! Bounded, user-visible projection of exact-thread app-server history and events.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use chrono::{DateTime, SecondsFormat};
 use ferrohost_contracts::AdapterIdentityBinding;
@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 
 const MAX_ENTRIES: usize = 256;
 const MAX_SUPPRESSED_ITEMS: usize = 256;
+const MAX_ITEM_EVIDENCE: usize = 4096;
 const MAX_ENTRY_BYTES: usize = 16 * 1024;
 const MAX_TEXT_BYTES: usize = 512 * 1024;
 const MAX_HISTORY_TURNS: usize = 8 * 32;
@@ -140,6 +141,7 @@ pub struct CodexTranscriptProjection {
     revision: u64,
     projection: Projection,
     suppression: Suppression,
+    operator_delivery_uncertain: bool,
 }
 
 impl CodexTranscriptProjection {
@@ -151,6 +153,7 @@ impl CodexTranscriptProjection {
             revision: 0,
             projection: Projection::default(),
             suppression: Suppression::default(),
+            operator_delivery_uncertain: false,
         })
     }
 
@@ -203,6 +206,7 @@ impl CodexTranscriptProjection {
                 item: None,
             },
         });
+        self.bump_revision(true);
         client_id
     }
 
@@ -225,16 +229,18 @@ impl CodexTranscriptProjection {
         self.bump_revision(true);
     }
 
-    pub fn discard_operator(&mut self) {
+    pub fn discard_operator(&mut self, delivery_uncertain: bool) {
         let Some(pending) = self.projection.pending_operator.take() else {
             return;
         };
+        // Same-thread history cannot resolve uncertain delivery of a local request.
+        self.operator_delivery_uncertain |= delivery_uncertain;
         if let Some(item) = pending.echo.item {
             self.suppression.withhold(item.as_ref());
             self.projection
                 .note(TranscriptCoverageReason::UnverifiedOperator);
-            self.bump_revision(true);
         }
+        self.bump_revision(true);
     }
 
     /// Apply history after the driver correlates each response to an exact-thread request.
@@ -387,11 +393,8 @@ impl CodexTranscriptProjection {
             .projection
             .issue
             .or_else(|| {
-                self.projection
-                    .pending_operator
-                    .as_ref()
-                    .and_then(|p| p.echo.item.as_ref())
-                    .map(|_| TranscriptCoverageReason::UnverifiedOperator)
+                (self.projection.pending_operator.is_some() || self.operator_delivery_uncertain)
+                    .then_some(TranscriptCoverageReason::UnverifiedOperator)
             })
             .or(withheld_reason)
             .or_else(|| match self.projection.history {
@@ -498,25 +501,24 @@ impl Projection {
         {
             return self.note(TranscriptCoverageReason::MalformedItem);
         }
-        let kind = item["type"].as_str();
-        if is_non_transcript_item(kind) {
-            return false;
-        }
         let Some(item_id) = item["id"].as_str().and_then(bounded_id) else {
             return self.note(TranscriptCoverageReason::MalformedItem);
         };
         let reference = ItemRef { turn_id, item_id };
-        if suppression.contains(reference) {
-            return self.note(TranscriptCoverageReason::UnverifiedVisibility);
+        let kind = item["type"].as_str();
+        let evidence = match kind {
+            Some("agentMessage") => ItemKind::Assistant,
+            Some("userMessage") => ItemKind::User,
+            _ => ItemKind::NonTranscript,
+        };
+        if let Some(changed) = self.withhold_conflict(reference, evidence, suppression) {
+            return changed;
         }
-        match kind {
-            Some("agentMessage") if self.operator_claims(reference) => {
-                let changed = suppression.withhold(reference);
-                self.note(TranscriptCoverageReason::MalformedItem) || changed
-            }
-            Some("agentMessage") => self.apply_agent(reference, item, stage, suppression),
-            Some("userMessage") => self.apply_user(reference, item, suppression),
-            _ => self.note(TranscriptCoverageReason::UnverifiedVisibility),
+        match evidence {
+            ItemKind::Assistant => self.apply_agent(reference, item, stage, suppression),
+            ItemKind::User => self.apply_user(reference, item, suppression),
+            ItemKind::NonTranscript if is_non_transcript_item(kind) => false,
+            ItemKind::NonTranscript => self.note(TranscriptCoverageReason::UnverifiedVisibility),
         }
     }
 
@@ -554,17 +556,16 @@ impl Projection {
         }
     }
 
-    fn operator_claims(&self, reference: ItemRef<'_>) -> bool {
-        let pending = self.pending_operator.as_ref().map(|p| &p.echo);
-        let accepted = self
-            .window
-            .operator(reference.turn_id)
-            .and_then(|entry| entry.operator_echo.as_ref());
-        pending.into_iter().chain(accepted).any(|echo| {
-            echo.item
-                .as_ref()
-                .is_some_and(|item| item.as_ref() == reference)
-        })
+    fn withhold_conflict(
+        &mut self,
+        reference: ItemRef<'_>,
+        kind: ItemKind,
+        suppression: &mut Suppression,
+    ) -> Option<bool> {
+        let reason = suppression.observe(reference, kind)?;
+        // Native item identities never name the locally attested Operator row.
+        let removed = self.window.remove_item(reference);
+        Some(self.note(reason) || removed || suppression.exhausted)
     }
 
     fn apply_user(
@@ -573,12 +574,6 @@ impl Projection {
         item: &Value,
         suppression: &mut Suppression,
     ) -> bool {
-        // The local row has no server item id. Withholding an echoed item never changes it.
-        if self.window.remove_item(reference) {
-            suppression.withhold(reference);
-            self.note(TranscriptCoverageReason::MalformedItem);
-            return true;
-        }
         let accepted = self
             .window
             .operator_mut(reference.turn_id)
@@ -611,12 +606,8 @@ impl Projection {
             return self.note(TranscriptCoverageReason::MalformedItem);
         };
         let reference = ItemRef { turn_id, item_id };
-        if suppression.contains(reference) {
-            return self.note(TranscriptCoverageReason::UnverifiedVisibility);
-        }
-        if self.operator_claims(reference) {
-            let changed = suppression.withhold(reference);
-            return self.note(TranscriptCoverageReason::MalformedItem) || changed;
+        if let Some(changed) = self.withhold_conflict(reference, ItemKind::Assistant, suppression) {
+            return changed;
         }
         match self.window.append_delta(reference, delta) {
             Some(changed) => changed,
@@ -636,30 +627,65 @@ impl Projection {
     }
 }
 
-/// Withholding decisions follow the binding across reconnects and display eviction.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ItemKind {
+    Assistant,
+    User,
+    NonTranscript,
+}
+
+/// Item kinds and withholding decisions survive replay and display eviction.
 #[derive(Default)]
 struct Suppression {
-    keys: HashSet<String>,
+    kinds: HashMap<[u8; 32], ItemKind>,
+    keys: HashSet<[u8; 32]>,
     exhausted: bool,
 }
 
 impl Suppression {
-    fn contains(&self, item: ItemRef<'_>) -> bool {
-        !self.keys.is_empty() && self.keys.contains(&item.identity())
+    fn observe(&mut self, item: ItemRef<'_>, kind: ItemKind) -> Option<TranscriptCoverageReason> {
+        let key = item.digest();
+        if self.keys.contains(&key) {
+            return Some(TranscriptCoverageReason::UnverifiedVisibility);
+        }
+        match self.kinds.get(&key) {
+            Some(&previous) if previous == kind => {}
+            Some(_) => {
+                self.withhold_key(key);
+                return Some(TranscriptCoverageReason::MalformedItem);
+            }
+            None if self.kinds.len() == MAX_ITEM_EVIDENCE => {
+                self.exhaust();
+                return Some(TranscriptCoverageReason::UnverifiedVisibility);
+            }
+            None => {
+                self.kinds.insert(key, kind);
+            }
+        }
+        None
     }
 
     fn withhold(&mut self, item: ItemRef<'_>) -> bool {
-        if self.exhausted || self.contains(item) {
+        self.withhold_key(item.digest())
+    }
+
+    fn withhold_key(&mut self, key: [u8; 32]) -> bool {
+        if self.exhausted || self.keys.contains(&key) {
             return false;
         }
         if self.keys.len() == MAX_SUPPRESSED_ITEMS {
-            // Once an exact key cannot be remembered, no later replay can be published safely.
-            self.keys.clear();
-            self.exhausted = true;
+            self.exhaust();
         } else {
-            self.keys.insert(item.identity());
+            self.keys.insert(key);
         }
         true
+    }
+
+    fn exhaust(&mut self) {
+        // Once an identity cannot be remembered, no later replay is safe to publish.
+        self.keys.clear();
+        self.kinds.clear();
+        self.exhausted = true;
     }
 }
 
@@ -672,6 +698,14 @@ struct ItemRef<'a> {
 impl ItemRef<'_> {
     fn identity(self) -> String {
         format!("{}:{}{}", self.turn_id.len(), self.turn_id, self.item_id)
+    }
+
+    fn digest(self) -> [u8; 32] {
+        let mut digest = Sha256::new();
+        digest.update(self.turn_id.len().to_be_bytes());
+        digest.update(self.turn_id.as_bytes());
+        digest.update(self.item_id.as_bytes());
+        digest.finalize().into()
     }
 
     fn key(self) -> String {
@@ -1279,7 +1313,7 @@ mod tests {
             assert!(projection.snapshot().entries.is_empty());
             match accepted_turn {
                 Some(turn) => projection.confirm_operator(turn),
-                None => projection.discard_operator(),
+                None => projection.discard_operator(false),
             }
             let snapshot = projection.snapshot();
             assert_eq!(
@@ -1361,6 +1395,218 @@ mod tests {
                 .all(|row| row.content != "changed" && row.content != "discarded")
         );
         assert!(view.entries.iter().any(|row| row.content == "unambiguous"));
+    }
+
+    #[test]
+    fn hidden_native_items_cannot_be_reclassified_or_receive_public_deltas() {
+        let reasoning = || json!({"id":"x","type":"reasoning","summary":["PRIVATE_REASONING"]});
+        for hidden_first in [true, false] {
+            let mut projection = new();
+            replay(&mut projection, 1, &[], HistoryCoverage::Complete);
+            event(
+                &mut projection,
+                1,
+                "item/completed",
+                agent("unrelated", "safe"),
+            );
+            if hidden_first {
+                event(&mut projection, 1, "item/completed", reasoning());
+                assert_eq!(
+                    projection.snapshot().availability,
+                    TranscriptAvailability::Available
+                );
+                event(
+                    &mut projection,
+                    1,
+                    "item/completed",
+                    agent("x", "PRIVATE_RECLASSIFIED"),
+                );
+            } else {
+                event(&mut projection, 1, "item/started", agent("x", "tentative"));
+                event(&mut projection, 1, "item/completed", reasoning());
+            }
+            delta(&mut projection, 1, "x", "PRIVATE_DELTA");
+            event(
+                &mut projection,
+                1,
+                "item/completed",
+                agent("x", "PRIVATE_REAPPEARED"),
+            );
+            let view = projection.snapshot();
+            assert_eq!(
+                view.coverage_reason,
+                Some(TranscriptCoverageReason::MalformedItem)
+            );
+            assert_eq!(view.entries.len(), 1, "{view:?}");
+            assert_eq!(view.entries[0].content, "safe");
+        }
+
+        let mut replayed = new();
+        replay(
+            &mut replayed,
+            1,
+            &[turn("turn-1", vec![reasoning()])],
+            HistoryCoverage::Complete,
+        );
+        assert_eq!(
+            replayed.snapshot().availability,
+            TranscriptAvailability::Available
+        );
+        replay(&mut replayed, 1, &[], HistoryCoverage::Complete);
+        event(
+            &mut replayed,
+            1,
+            "item/completed",
+            agent("x", "PRIVATE_REPLAY"),
+        );
+        let view = replayed.snapshot();
+        assert!(view.entries.is_empty());
+        assert_eq!(
+            view.coverage_reason,
+            Some(TranscriptCoverageReason::MalformedItem)
+        );
+    }
+
+    #[test]
+    fn an_echoed_operator_id_cannot_be_reclassified_after_display_eviction() {
+        let mut projection = new();
+        replay(&mut projection, 1, &[], HistoryCoverage::Complete);
+        let input = "local input";
+        let client_id =
+            projection.prepare_operator("local", input, Sha256::digest(input).into(), &[0; 16]);
+        event(
+            &mut projection,
+            1,
+            "item/completed",
+            json!({"id":"echo","type":"userMessage","clientId":client_id,
+                "content":[{"type":"text","text":input}]}),
+        );
+        projection.confirm_operator("turn-1");
+        assert_eq!(projection.snapshot().entries[0].role, TranscriptRole::User);
+        for index in 0..MAX_ENTRIES {
+            event(
+                &mut projection,
+                1,
+                "item/completed",
+                agent(&format!("row-{index}"), "visible"),
+            );
+        }
+        let evicted = projection.snapshot();
+        assert!(evicted.truncated);
+        assert!(
+            evicted
+                .entries
+                .iter()
+                .all(|row| row.role == TranscriptRole::Assistant)
+        );
+        event(
+            &mut projection,
+            1,
+            "item/completed",
+            agent("echo", "PRIVATE_RECLASSIFIED"),
+        );
+        let view = projection.snapshot();
+        assert_eq!(
+            view.coverage_reason,
+            Some(TranscriptCoverageReason::MalformedItem)
+        );
+        assert_eq!(view.entries, evicted.entries);
+    }
+
+    #[test]
+    fn duplicate_item_ids_in_a_unique_history_turn_are_withheld() {
+        let mut projection = new();
+        replay(
+            &mut projection,
+            1,
+            &[turn(
+                "turn-1",
+                vec![
+                    agent("x", "first"),
+                    agent("x", "conflict"),
+                    agent("y", "safe"),
+                ],
+            )],
+            HistoryCoverage::Complete,
+        );
+        event(
+            &mut projection,
+            1,
+            "item/completed",
+            agent("x", "ambiguous replay"),
+        );
+        let view = projection.snapshot();
+        assert_eq!(
+            view.coverage_reason,
+            Some(TranscriptCoverageReason::MalformedItem)
+        );
+        assert_eq!(view.entries.len(), 1);
+        assert_eq!(view.entries[0].content, "safe");
+    }
+
+    #[test]
+    fn exhausting_kind_evidence_never_forgets_an_identity_and_resumes_publication() {
+        let mut projection = new();
+        replay(&mut projection, 1, &[], HistoryCoverage::Complete);
+        for index in 0..MAX_ITEM_EVIDENCE {
+            event(
+                &mut projection,
+                1,
+                "item/completed",
+                json!({"id":format!("hidden-{index}"),"type":"reasoning"}),
+            );
+        }
+        assert_eq!(
+            projection.snapshot().availability,
+            TranscriptAvailability::Available
+        );
+
+        event(
+            &mut projection,
+            1,
+            "item/completed",
+            agent("overflow", "not proven"),
+        );
+        let exhausted = projection.snapshot();
+        assert_eq!(exhausted.availability, TranscriptAvailability::Unavailable);
+        assert_eq!(
+            exhausted.coverage_reason,
+            Some(TranscriptCoverageReason::UnverifiedVisibility)
+        );
+        assert!(exhausted.entries.is_empty());
+        assert!(exhausted.truncated);
+
+        replay(&mut projection, 1, &[], HistoryCoverage::Complete);
+        event(
+            &mut projection,
+            1,
+            "item/completed",
+            agent("hidden-0", "PRIVATE_REPLAY"),
+        );
+        assert_eq!(projection.snapshot(), exhausted);
+    }
+
+    #[test]
+    fn history_replay_does_not_resolve_a_terminal_uncertain_operator_write() {
+        let mut projection = new();
+        replay(&mut projection, 1, &[], HistoryCoverage::Complete);
+        let input = "local input";
+        projection.prepare_operator("local", input, Sha256::digest(input).into(), &[0; 16]);
+        projection.discard_operator(true);
+        replay(
+            &mut projection,
+            1,
+            &[turn("turn-1", vec![agent("response", "public reply")])],
+            HistoryCoverage::Complete,
+        );
+        let view = projection.snapshot();
+        assert_eq!(
+            view.coverage_reason,
+            Some(TranscriptCoverageReason::UnverifiedOperator)
+        );
+        assert_eq!(view.availability, TranscriptAvailability::Partial);
+        assert_eq!(view.entries.len(), 1);
+        assert_eq!(view.entries[0].content, "public reply");
     }
 
     #[test]
