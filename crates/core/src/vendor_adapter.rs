@@ -202,7 +202,11 @@ impl InteractiveSessionRegistry {
         protocol: InteractiveSessionProtocol,
         factory: Arc<dyn InteractiveSessionFactory>,
     ) {
-        let key = (factory.vendor_id().trim().to_ascii_lowercase(), protocol);
+        let vendor = factory.vendor_id().trim();
+        if vendor.is_empty() {
+            return;
+        }
+        let key = (vendor.to_ascii_lowercase(), protocol);
         self.factories
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -214,7 +218,11 @@ impl InteractiveSessionRegistry {
         vendor_id: &str,
         protocol: InteractiveSessionProtocol,
     ) -> Option<Arc<dyn InteractiveSessionFactory>> {
-        let key = (vendor_id.trim().to_ascii_lowercase(), protocol);
+        let vendor = vendor_id.trim();
+        if vendor.is_empty() {
+            return None;
+        }
+        let key = (vendor.to_ascii_lowercase(), protocol);
         self.factories
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -222,7 +230,10 @@ impl InteractiveSessionRegistry {
             .cloned()
     }
 
-    /// Distinct canonical vendor IDs registered in this registry, ordered lexicographically.
+    /// Distinct canonical vendor IDs across all registered protocols, ordered lexicographically.
+    ///
+    /// A listed vendor may have registrations exclusively for protocols other than ACP.
+    /// Use [`Self::vendors_for`] to enumerate registrations for a specific protocol.
     pub fn vendors(&self) -> Vec<String> {
         let mut vendors: Vec<_> = self
             .factories
@@ -233,6 +244,17 @@ impl InteractiveSessionRegistry {
             .collect();
         vendors.dedup();
         vendors
+    }
+
+    /// Canonical vendor IDs registered for this protocol, ordered lexicographically.
+    pub fn vendors_for(&self, protocol: InteractiveSessionProtocol) -> Vec<String> {
+        self.factories
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .filter(|(_, registered)| *registered == protocol)
+            .map(|(vendor, _)| vendor.clone())
+            .collect()
     }
 }
 
@@ -415,7 +437,15 @@ mod tests {
             }
             registry.register(CodexAppServer, Arc::new(DummyFactory("alpha", Unproven)));
 
+            for blank in ["", "   "] {
+                for protocol in [AcpV1Stdio, CodexAppServer] {
+                    registry.register(protocol, Arc::new(DummyFactory(blank, Unsupported)));
+                    assert!(registry.lookup(blank, protocol).is_none());
+                }
+            }
             assert_eq!(registry.vendors(), vec!["alpha", "quill", "zebra"]);
+            assert_eq!(registry.vendors_for(AcpV1Stdio), vec!["quill", "zebra"]);
+            assert_eq!(registry.vendors_for(CodexAppServer), vec!["alpha", "quill"]);
             let found_acp = registry.lookup("QUILL", AcpV1Stdio).unwrap();
             let found_app_server = registry.lookup("  QUILL ", CodexAppServer).unwrap();
             assert!(Arc::ptr_eq(&found_acp, &acp));

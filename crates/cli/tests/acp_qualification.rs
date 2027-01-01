@@ -167,13 +167,14 @@ fn ensure_global_adapters_installed() {
         );
         let base = fl_vendor_adapters::default_interactive_session_registry();
         let wrapped = InteractiveSessionRegistry::new();
-        for vendor in base.vendors() {
-            if let Some(inner) = base.lookup(&vendor, InteractiveSessionProtocol::AcpV1Stdio) {
-                wrapped.register(
-                    InteractiveSessionProtocol::AcpV1Stdio,
-                    Arc::new(BinaryOverrideFactory { inner }),
-                );
-            }
+        for vendor in base.vendors_for(InteractiveSessionProtocol::AcpV1Stdio) {
+            let inner = base
+                .lookup(&vendor, InteractiveSessionProtocol::AcpV1Stdio)
+                .expect("enumerated ACP factory");
+            wrapped.register(
+                InteractiveSessionProtocol::AcpV1Stdio,
+                Arc::new(BinaryOverrideFactory { inner }),
+            );
         }
         fl_hub::set_global_interactive_session_adapters(wrapped);
     });
