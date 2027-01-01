@@ -4851,20 +4851,15 @@ impl RouteTable {
             .is_some_and(|persona| self.blocked_protocols.personas.contains(&persona))
     }
 
-    /// Match a quarantined persona or hosted selector across all vendors.
-    pub(crate) fn is_protocol_blocked_persona_selector(&self, selector: &str) -> bool {
-        self.is_protocol_blocked(selector)
-            || parse_hosted_identity(selector)
-                .is_ok_and(|(_, persona)| self.is_protocol_blocked(&persona))
-    }
-
     /// Match a quarantined persona, hosted selector, or opaque native session ID.
     pub fn is_protocol_blocked_selector(&self, selector: &str) -> bool {
-        self.is_protocol_blocked_persona_selector(selector)
+        self.is_protocol_blocked(selector)
             || self
                 .blocked_protocols
                 .native_ids
                 .contains_key(selector.trim())
+            || parse_hosted_identity(selector)
+                .is_ok_and(|(_, persona)| self.is_protocol_blocked(&persona))
     }
 
     /// Check a native identity with its vendor known.

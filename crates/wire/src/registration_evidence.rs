@@ -174,7 +174,6 @@ impl RegistrationBinding {
         let adapter = policy.adapter();
         let table = strict_table(source).map_err(RegistrationError::Source)?;
         if table.is_protocol_blocked(persona)
-            || table.is_protocol_blocked_persona_selector(native_id)
             || table.is_native_session_protocol_blocked(adapter.vendor_id(), native_id)
         {
             return Err(RegistrationError::UnknownSessionProtocol);
@@ -436,6 +435,33 @@ mod tests {
                 ));
             }
         }
+
+        // A reserved persona that happens to look like Ada's bound UUID is
+        // ambiguous only to raw selectors. The acquired identity names Ada.
+        let mut blocked = envelope_entry(&healthy);
+        blocked["persona"] = serde_json::json!(native_id);
+        blocked["hosted_id"] = Value::Null;
+        blocked["route"] = serde_json::json!({
+            "vendor": "codex", "native_id": "unrelated-conversation",
+            "payload": {"session_protocol": "future_v2"}
+        });
+        let snapshot = serde_json::json!({
+            "route_format": "ferrowire-route-envelope-v1",
+            "entries": {"ada": envelope_entry(&healthy), native_id: blocked}
+        });
+        std::fs::write(&source, snapshot.to_string()).unwrap();
+        assert!(matches!(
+            ClaudeRegistrationBinding::from_intent(source.clone(), native_id),
+            Err(RegistrationError::UnknownSessionProtocol)
+        ));
+        assert_eq!(
+            ClaudeRegistrationBinding::from_intent(source, "claude:ada")
+                .unwrap()
+                .unwrap()
+                .native_session(),
+            native_id
+        );
+        binding.revalidate().unwrap();
     }
 
     #[cfg(target_os = "linux")]
