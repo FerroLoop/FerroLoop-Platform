@@ -12412,8 +12412,14 @@ mod tests {
             InteractiveTranscriptRole as Role, InteractiveTranscriptSnapshot,
         };
 
+        fn atomic_replace_from(src: &std::path::Path, dst: &std::path::Path, tag: &str) {
+            let tmp = dst.with_file_name(format!("store.fls.{tag}.tmp"));
+            std::fs::copy(src, &tmp).unwrap();
+            std::fs::rename(&tmp, dst).unwrap();
+        }
+
         let (home, state, factory) = antigravity_interactive_fixture();
-        let _ingress = WireIngress::start(&state).unwrap();
+        let ingress = WireIngress::start(&state).unwrap();
         check(
             request(&state, "PUT", SETTINGS, Some(json!({"acp_opt_in": true}))),
             200,
@@ -12422,6 +12428,7 @@ mod tests {
             spin_up(&state, &home, ANTIGRAVITY_VENDOR).status,
             200 | 201
         ));
+        drop(ingress);
         let hosted_id = format!("{ANTIGRAVITY_VENDOR}:acp-test");
         let d = factory.latest_driver();
         *d.readiness.lock().unwrap() = fl_core::vendor_adapter::AdapterReadiness::Busy;
@@ -12449,28 +12456,52 @@ mod tests {
 
         let fls_path = home.path().join("store.fls");
         let backup_path = home.path().join("store.fls.bak");
+        let corrupt_path = home.path().join("store.fls.corrupt");
         assert!(fls_path.is_file());
+        {
+            let _store_guard = state.open_store().unwrap();
+            std::fs::copy(&fls_path, &backup_path).unwrap();
+        }
+        std::fs::write(&corrupt_path, b"not-a-valid-ferrostore-header\n").unwrap();
+
+        // Sanity-check atomic swap: invalid header fails open_store() and restore recovers cleanly.
+        atomic_replace_from(&corrupt_path, &fls_path, "corrupt-preflight");
+        assert!(
+            state.open_store().is_err(),
+            "corrupt store.fls must fail state.open_store()"
+        );
+        atomic_replace_from(&backup_path, &fls_path, "restore-preflight");
+        assert!(
+            state.open_store().is_ok(),
+            "restored store.fls must reopen cleanly"
+        );
+
+        // Hold active_queue_sends during the on_observe hooks so a background queue-drain claim
+        // cannot steal the one-shot on_observe hook before live_queue_projection runs.
+        state
+            .prompt_queues
+            .lock()
+            .unwrap()
+            .active_queue_sends
+            .insert(hosted_id.clone());
 
         // 1. Store becomes unreadable mid-observe during queue_view -> 503 queue_unavailable.
         let fls_for_q = fls_path.clone();
-        let bak_for_q = backup_path.clone();
+        let corrupt_for_q = corrupt_path.clone();
         d.on_observe.arm(move || {
-            std::fs::rename(&fls_for_q, &bak_for_q).unwrap();
-            std::fs::create_dir(&fls_for_q).unwrap();
+            atomic_replace_from(&corrupt_for_q, &fls_for_q, "corrupt-queue");
         });
         let q_resp = check(super::queue_view(&state, record), 503);
         assert_eq!(q_resp["refusal_reason"], "queue_unavailable");
         assert!(q_resp.get("queue").is_none(), "{q_resp}");
         assert!(q_resp.get("is_busy").is_none(), "{q_resp}");
-        std::fs::remove_dir(&fls_path).unwrap();
-        std::fs::rename(&backup_path, &fls_path).unwrap();
+        atomic_replace_from(&backup_path, &fls_path, "restore-queue");
 
         // 2. Store becomes unreadable mid-observe during transcript_view -> 503 + queue_unavailable.
         let fls_for_tx = fls_path.clone();
-        let bak_for_tx = backup_path.clone();
+        let corrupt_for_tx = corrupt_path.clone();
         d.on_observe.arm(move || {
-            std::fs::rename(&fls_for_tx, &bak_for_tx).unwrap();
-            std::fs::create_dir(&fls_for_tx).unwrap();
+            atomic_replace_from(&corrupt_for_tx, &fls_for_tx, "corrupt-transcript-observe");
         });
         let tx_resp = check(super::transcript_view(&state, record, &native, None), 503);
         assert_eq!(tx_resp["code"], "transcript_unavailable");
@@ -12490,15 +12521,24 @@ mod tests {
                 "store error during observe must omit `{omitted}`: {tx_resp}"
             );
         }
-        std::fs::remove_dir(&fls_path).unwrap();
-        std::fs::rename(&backup_path, &fls_path).unwrap();
+        atomic_replace_from(&backup_path, &fls_path, "restore-transcript-observe");
+
+        state
+            .prompt_queues
+            .lock()
+            .unwrap()
+            .active_queue_sends
+            .remove(&hosted_id);
 
         // 3. Store becomes unreadable during transcript_snapshot() -> 503 + queue_unavailable.
         let fls_for_snap = fls_path.clone();
-        let bak_for_snap = backup_path.clone();
+        let corrupt_for_snap = corrupt_path.clone();
         d.on_transcript_snapshot.arm(move || {
-            std::fs::rename(&fls_for_snap, &bak_for_snap).unwrap();
-            std::fs::create_dir(&fls_for_snap).unwrap();
+            atomic_replace_from(
+                &corrupt_for_snap,
+                &fls_for_snap,
+                "corrupt-transcript-snapshot",
+            );
         });
         let snap_resp = check(super::transcript_view(&state, record, &native, None), 503);
         assert_eq!(snap_resp["code"], "transcript_unavailable");
@@ -12518,8 +12558,8 @@ mod tests {
                 "store error during snapshot must omit `{omitted}`: {snap_resp}"
             );
         }
-        std::fs::remove_dir(&fls_path).unwrap();
-        std::fs::rename(&backup_path, &fls_path).unwrap();
+        wait_for_queue_claim_idle(&state, &d, &hosted_id, 0).await;
+        atomic_replace_from(&backup_path, &fls_path, "restore-transcript-snapshot");
 
         // After restoring store access, both queue and transcript recover intact.
         let recovered_q = check(super::queue_view(&state, record), 200);
@@ -12528,6 +12568,7 @@ mod tests {
         let recovered_tx = check(super::transcript_view(&state, record, &native, None), 200);
         assert_eq!(recovered_tx["turns"][0]["content"], "live turn");
         assert_eq!(recovered_tx["queue"], recovered_q["queue"]);
+        wait_for_queue_claim_idle(&state, &d, &hosted_id, 0).await;
     }
 
     #[tokio::test]
