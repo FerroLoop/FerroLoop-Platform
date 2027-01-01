@@ -1258,9 +1258,9 @@ impl TranscriptBuffer {
                 if role == InteractiveTranscriptRole::User && prev.echo_state.is_some() {
                     let can_fold = match update_req {
                         None => {
-                            let mid_ok = update_mid.is_none()
-                                || (prev.message_id.is_some()
-                                    && prev.message_id_ref() == update_mid);
+                            let mid_ok = prev.message_id.is_none()
+                                || update_mid.is_none()
+                                || prev.message_id_ref() == update_mid;
                             let incomplete_prefix_match = match prev.echo_state {
                                 Some(LocalPromptEchoState::MatchingPrefix { matched_bytes }) => {
                                     let remaining = &prev.content[matched_bytes..];
@@ -1505,6 +1505,17 @@ impl TranscriptBuffer {
             if role == InteractiveTranscriptRole::User && req_user_pos.is_some() {
                 return MessageIdLookup::NotFound;
             }
+            let receive_limit = if demonstrably_pre_prompt {
+                if let Some(active_ctx) = active {
+                    self.find_active_turn_start(active_ctx.rpc_id)
+                } else if let Some(timed_out_start) = self.find_timed_out_turn_start() {
+                    timed_out_start
+                } else {
+                    self.entries.len()
+                }
+            } else {
+                self.entries.len()
+            };
             let mut untagged_matches = self.entries.iter().enumerate().filter(|(idx, entry)| {
                 if !entry.committed
                     || entry.unprovable_order
@@ -1535,10 +1546,15 @@ impl TranscriptBuffer {
                     {
                         return false;
                     }
-                } else if self.entries[*idx + 1..].iter().any(|between| {
-                    between.committed && between.role == InteractiveTranscriptRole::User
-                }) {
-                    return false;
+                } else {
+                    if *idx >= receive_limit {
+                        return false;
+                    }
+                    if self.entries[*idx + 1..receive_limit].iter().any(|between| {
+                        between.committed && between.role == InteractiveTranscriptRole::User
+                    }) {
+                        return false;
+                    }
                 }
                 true
             });
@@ -3565,5 +3581,192 @@ mod tests {
                 "live={live} {after:?}"
             );
         }
+    }
+
+    #[test]
+    fn jarvis_783t_pre_b_new_mid_with_established_echo() {
+        for delayed in [false, true] {
+            let mut b = TranscriptBuffer::default();
+            let a = RpcId::Number(1);
+            let next = RpcId::Number(2);
+            b.reserve_local_prompt(a.clone(), "A".into(), "hello");
+            assert!(b.commit_local_prompt(&a));
+            let ctx_a = Some(jarvis_783_ctx(&a, "A"));
+            b.project_live_update(
+                &user_chunk(Some("he"), None, Some("A")),
+                ctx_a,
+                false,
+                false,
+            );
+            let advance = |b: &mut TranscriptBuffer| {
+                b.finish_streaming_for_prompt(&a);
+                b.mark_prompt_server_settled(&a);
+                b.reserve_local_prompt(next.clone(), "B".into(), "next");
+            };
+            let ctx = if delayed {
+                advance(&mut b);
+                Some(jarvis_783_ctx(&next, "B"))
+            } else {
+                ctx_a
+            };
+            b.project_live_update(
+                &user_chunk(Some("ll"), Some("U"), None),
+                ctx,
+                delayed,
+                false,
+            );
+            b.project_live_update(
+                &user_chunk(Some("o"), Some("U"), Some("A")),
+                ctx,
+                delayed,
+                false,
+            );
+            if !delayed {
+                advance(&mut b);
+            }
+            assert!(b.commit_local_prompt(&next));
+            let s = b.snapshot(test_binding());
+            assert_eq!(
+                s.entries
+                    .iter()
+                    .map(|e| (
+                        e.content.as_str(),
+                        e.message_id.as_deref(),
+                        e.client_request_id.as_deref()
+                    ))
+                    .collect::<Vec<_>>(),
+                [("hello", Some("U"), Some("A")), ("next", None, Some("B"))],
+                "delayed={delayed}"
+            );
+        }
+    }
+
+    #[test]
+    fn jarvis_783t_future_user_is_not_intervening() {
+        for committed in [false, true] {
+            let mut b = TranscriptBuffer::default();
+            let rpc = RpcId::Number(1);
+            b.reserve_local_prompt(rpc.clone(), "B".into(), "next");
+            if committed {
+                assert!(b.commit_local_prompt(&rpc));
+            }
+            let ctx = Some(jarvis_783_ctx(&rpc, "B"));
+            for (txt, req) in [("1", None), ("2", Some("C")), ("3", None), ("4", Some("C"))] {
+                b.project_live_update(&agent_chunk(Some(txt), Some("M"), req), ctx, true, false);
+            }
+            if !committed {
+                assert!(b.commit_local_prompt(&rpc));
+            }
+            let s = b.snapshot(test_binding());
+            assert_eq!(
+                s.entries
+                    .iter()
+                    .map(|e| (e.content.as_str(), e.client_request_id.as_deref()))
+                    .collect::<Vec<_>>(),
+                [("1234", Some("C")), ("next", Some("B"))],
+                "committed={committed}, {:?}",
+                s.availability
+            );
+            assert_eq!(s.availability, InteractiveTranscriptAvailability::Available);
+        }
+    }
+
+    #[test]
+    fn timed_out_future_user_is_not_intervening() {
+        // 1. Timed-out committed future `B` is strictly after `receive_limit`, so it must NOT
+        //    count as an intervening `User` for demonstrably pre-prompt `C/M` promotion.
+        let mut b = TranscriptBuffer::default();
+        let rpc = RpcId::Number(1);
+        b.reserve_local_prompt(rpc.clone(), "B".into(), "next");
+        assert!(b.commit_local_prompt(&rpc));
+        b.mark_prompt_locally_timed_out(&rpc);
+        for (txt, req) in [("1", None), ("2", Some("C")), ("3", None), ("4", Some("C"))] {
+            b.project_live_update(&agent_chunk(Some(txt), Some("M"), req), None, true, false);
+        }
+        let s = b.snapshot(test_binding());
+        assert_eq!(
+            s.entries
+                .iter()
+                .map(|e| (e.content.as_str(), e.client_request_id.as_deref()))
+                .collect::<Vec<_>>(),
+            [("1234", Some("C")), ("next", Some("B"))],
+            "{:?}",
+            s.availability
+        );
+        assert_eq!(s.availability, InteractiveTranscriptAvailability::Available);
+
+        // 2. Negative control: a REAL committed `User` strictly before `receive_limit` (between
+        //    `"1"` and `B`) MUST still count as intervening and block retroactive promotion for
+        //    both active committed `B` and timed-out committed `B`.
+        for timed_out in [false, true] {
+            let mut neg = TranscriptBuffer::default();
+            let rpc_b = RpcId::Number(2);
+            neg.reserve_local_prompt(rpc_b.clone(), "B".into(), "next");
+            assert!(neg.commit_local_prompt(&rpc_b));
+            let ctx = if timed_out {
+                neg.mark_prompt_locally_timed_out(&rpc_b);
+                None
+            } else {
+                Some(jarvis_783_ctx(&rpc_b, "B"))
+            };
+            neg.project_live_update(&agent_chunk(Some("1"), Some("M"), None), ctx, true, false);
+            neg.project_live_update(
+                &user_chunk(Some("intervening"), None, None),
+                ctx,
+                true,
+                false,
+            );
+            neg.project_live_update(
+                &agent_chunk(Some("2"), Some("M"), Some("C")),
+                ctx,
+                true,
+                false,
+            );
+            let neg_snap = neg.snapshot(test_binding());
+            assert_eq!(
+                neg_snap
+                    .entries
+                    .iter()
+                    .map(|e| (e.content.as_str(), e.client_request_id.as_deref()))
+                    .collect::<Vec<_>>(),
+                [
+                    ("1", None),
+                    ("intervening", None),
+                    ("2", Some("C")),
+                    ("next", Some("B")),
+                ],
+                "timed_out={timed_out}"
+            );
+        }
+
+        // 3. Guard check: an untagged entry at or after `receive_limit` (even when
+        //    `receive_limit == 0`) must never be promoted by a demonstrably pre-prompt fragment
+        //    and must never trigger a slice-bounds panic.
+        let mut guard_buf = TranscriptBuffer::default();
+        let rpc_g = RpcId::Number(3);
+        guard_buf.reserve_local_prompt(rpc_g.clone(), "B".into(), "next");
+        assert!(guard_buf.commit_local_prompt(&rpc_g));
+        guard_buf.mark_prompt_locally_timed_out(&rpc_g);
+        guard_buf.project_live_update(
+            &agent_chunk(Some("after"), Some("M"), None),
+            None,
+            false,
+            false,
+        );
+        guard_buf.project_live_update(
+            &agent_chunk(Some("before"), Some("M"), Some("C")),
+            None,
+            true,
+            false,
+        );
+        let guard_snap = guard_buf.snapshot(test_binding());
+        assert_eq!(
+            guard_snap
+                .entries
+                .iter()
+                .map(|e| (e.content.as_str(), e.client_request_id.as_deref()))
+                .collect::<Vec<_>>(),
+            [("before", Some("C")), ("next", Some("B")), ("after", None)]
+        );
     }
 }
