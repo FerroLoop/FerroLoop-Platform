@@ -4,6 +4,7 @@ mod app_server;
 mod catalog;
 mod doctor;
 mod hosted_launch;
+pub mod interactive_transcript;
 mod mcp;
 mod startup;
 #[cfg(unix)]
