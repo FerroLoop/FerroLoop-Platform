@@ -15,14 +15,15 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ferrohost_codex_app_server_client::interactive::{
+    InteractiveConnection, SocketIdentity, SupervisedConnectError, direct_socket_identity,
+};
 use ferrohost_contracts::{VendorAdapterError, VendorDaemonLaunchEvidence};
 
 use super::{config_error, protocol_error};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(2);
 const REAP_LIMIT: Duration = Duration::from_millis(250);
-
-type SocketIdentity = (u64, u64, i64, i64);
 
 #[derive(Debug)]
 pub(super) struct SupervisedLaunch {
@@ -31,7 +32,9 @@ pub(super) struct SupervisedLaunch {
 }
 
 pub(super) struct StartedWorker {
-    pub endpoint: VendorDaemonLaunchEvidence,
+    endpoint: VendorDaemonLaunchEvidence,
+    // Keep the sampled inode allocated while permitting a metadata-only refresh.
+    _socket: File,
     pub worker: SupervisedWorker,
 }
 
@@ -88,7 +91,7 @@ impl SupervisedLaunch {
             .parent()
             .ok_or_else(|| config_error("the supervised control directory is missing"))?;
         let home = PrivateHome::verify(&self.config_home, control)?;
-        if !matches!(endpoint_identity(&socket), Ok(None)) {
+        if !matches!(direct_socket_identity(&socket), Ok(None)) {
             return Err(config_error(
                 "supervision requires a previously unused control socket path",
             ));
@@ -124,9 +127,9 @@ impl SupervisedLaunch {
                 }
                 let result = libc::syscall(
                     libc::SYS_close_range,
-                    3u32,
-                    u32::MAX,
-                    libc::CLOSE_RANGE_CLOEXEC,
+                    3 as libc::c_ulong,
+                    u32::MAX as libc::c_ulong,
+                    libc::CLOSE_RANGE_CLOEXEC as libc::c_ulong,
                 );
                 if result == 0 {
                     Ok(())
@@ -136,7 +139,7 @@ impl SupervisedLaunch {
             });
         }
         home.check()?;
-        if !matches!(endpoint_identity(&socket), Ok(None)) || Instant::now() >= deadline {
+        if !matches!(direct_socket_identity(&socket), Ok(None)) || Instant::now() >= deadline {
             return Err(protocol_error("the supervised startup preflight changed"));
         }
         let child = command
@@ -151,28 +154,89 @@ impl SupervisedLaunch {
             })),
             closing: AtomicBool::new(false),
         };
-        let socket_identity = loop {
+        let socket_anchor = loop {
             if Instant::now() >= deadline {
                 return Err(protocol_error("supervised startup deadline expired"));
             }
-            if let Some(identity) = worker.sample_endpoint(&socket)? {
-                break identity;
+            worker.verify_running()?;
+            match OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+                .open(&socket)
+            {
+                Ok(file) => break file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => pause_until(deadline),
+                Err(_) => {
+                    return Err(protocol_error(
+                        "could not pin the supervised control socket",
+                    ));
+                }
             }
-            pause_until(deadline);
         };
+        let anchor = socket_anchor
+            .metadata()
+            .map_err(|_| protocol_error("could not inspect the supervised control socket"))?;
+        let identity = worker
+            .sample_endpoint(&socket)?
+            .filter(|identity| {
+                anchor.file_type().is_socket()
+                    && (identity.0, identity.1) == (anchor.dev(), anchor.ino())
+            })
+            .ok_or_else(|| protocol_error("the supervised control socket changed before attach"))?;
         Ok(StartedWorker {
             endpoint: VendorDaemonLaunchEvidence {
                 config_home: self.config_home.clone(),
                 peer_pid: Some(pid),
                 socket,
-                socket_identity: Some(socket_identity),
+                socket_identity: Some(identity),
             },
+            _socket: socket_anchor,
             worker,
         })
     }
 }
 
 impl StartedWorker {
+    pub(super) fn connect(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<InteractiveConnection, VendorAdapterError> {
+        let initial = self
+            .endpoint
+            .socket_identity
+            .expect("pinned socket identity");
+        loop {
+            if Instant::now() >= deadline {
+                return Err(protocol_error("supervised startup deadline expired"));
+            }
+            let sampled = self
+                .worker
+                .sample_endpoint(&self.endpoint.socket)?
+                .filter(|identity| (identity.0, identity.1) == (initial.0, initial.1))
+                .ok_or_else(|| {
+                    protocol_error("the supervised control socket changed before attach")
+                })?;
+            self.endpoint.socket_identity = Some(sampled);
+            match InteractiveConnection::connect_supervised(&self.endpoint, deadline) {
+                Ok(conn) => {
+                    self.verify_endpoint()?;
+                    return Ok(conn);
+                }
+                Err(
+                    SupervisedConnectError::ConnectionRefused
+                    | SupervisedConnectError::SocketMetadataChanged,
+                ) => {
+                    pause_until(deadline);
+                }
+                Err(SupervisedConnectError::Failed(_)) => {
+                    return Err(protocol_error(
+                        "app-server endpoint or profile was not verified",
+                    ));
+                }
+            }
+        }
+    }
+
     pub(super) fn verify_endpoint(&self) -> Result<(), VendorAdapterError> {
         if self.worker.sample_endpoint(&self.endpoint.socket)? != self.endpoint.socket_identity {
             return Err(protocol_error(
@@ -185,6 +249,12 @@ impl StartedWorker {
 
 impl SupervisedWorker {
     fn sample_endpoint(&self, socket: &Path) -> Result<Option<SocketIdentity>, VendorAdapterError> {
+        self.verify_running()?;
+        direct_socket_identity(socket)
+            .map_err(|_| protocol_error("the supervised control socket is not a private socket"))
+    }
+
+    fn verify_running(&self) -> Result<(), VendorAdapterError> {
         let mut state = self
             .state
             .lock()
@@ -200,17 +270,15 @@ impl SupervisedWorker {
             *state = WorkerState::Stopped;
             return Err(protocol_error("the owned app-server exited during startup"));
         }
-        invocation.home.check()?;
-        endpoint_identity(socket)
-            .map_err(|_| protocol_error("the supervised control socket is not a private socket"))
+        invocation.home.check()
     }
 
     pub(super) fn closing(&self) -> bool {
-        self.closing.load(Ordering::Acquire)
+        self.closing.load(Ordering::SeqCst)
     }
 
     pub(super) fn stop(&self, deadline: Instant) -> Result<(), VendorAdapterError> {
-        self.closing.store(true, Ordering::Release);
+        self.closing.store(true, Ordering::SeqCst);
         let status = {
             let mut state = self
                 .state
@@ -330,16 +398,16 @@ impl PrivateHome {
             .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
             .open(config)
             .map_err(|_| config_error("could not open the supervised home directory"))?;
-        // SAFETY: flock takes a valid open descriptor and does not read or mutate memory.
-        if unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(config_error("the supervised home is already in use"));
-        }
         let config = DirectorySeal::new(
             config,
             lease
                 .metadata()
                 .map_err(|_| config_error("could not inspect the supervised home directory"))?,
         )?;
+        // SAFETY: flock takes a valid open descriptor and does not read or mutate memory.
+        if unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(config_error("the supervised home is already in use"));
+        }
         let control = DirectorySeal::new(
             control,
             fs::symlink_metadata(control)
@@ -388,21 +456,7 @@ impl DirectorySeal {
 fn private_directory(metadata: &Metadata) -> bool {
     // SAFETY: geteuid takes no arguments and has no side effects.
     let uid = unsafe { libc::geteuid() };
-    metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o777 == 0o700
-}
-
-fn endpoint_identity(path: &Path) -> io::Result<Option<SocketIdentity>> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_socket() => Ok(Some((
-            metadata.dev(),
-            metadata.ino(),
-            metadata.ctime(),
-            metadata.ctime_nsec(),
-        ))),
-        Ok(_) => Err(io::ErrorKind::InvalidData.into()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
+    metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o7777 == 0o700
 }
 
 fn pause_until(deadline: Instant) {

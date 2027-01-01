@@ -8,6 +8,8 @@ use super::*;
 const FIXTURE_PID: &str = "fixture-pid";
 const FIXTURE_MODE: &str = "fixture-mode";
 const FIXTURE_CALLS: &str = "fixture-calls";
+const FIXTURE_BOUND: &str = "fixture-bound";
+const FIXTURE_LISTEN: &str = "fixture-listen";
 const FAKE_EXEC_ENV: &str = "FERROHOST_CODEX_C1_FAKE_EXEC";
 
 struct PrivateFixture {
@@ -63,6 +65,39 @@ impl PrivateFixture {
         }
     }
 
+    fn has_home_lease(&self) -> bool {
+        fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|entry| fs::read_link(entry.path()).ok())
+            .any(|target| target == self.home.path())
+    }
+
+    fn wait_for_reap(&self) {
+        let pid = self.pid();
+        let deadline = Instant::now() + TEST_WAIT;
+        while Path::new(&format!("/proc/{pid}")).exists() || self.has_home_lease() {
+            assert!(
+                Instant::now() < deadline,
+                "the owned worker or its home lease survived"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn assert_no_socket_anchor(&self) {
+        let socket = self.socket();
+        let control = socket.parent().unwrap();
+        assert!(
+            fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter_map(|entry| fs::read_link(entry.path()).ok())
+                .all(|target| !target.starts_with(control)),
+            "a supervised socket pathname descriptor was leaked",
+        );
+    }
+
     fn assert_clean(&self) {
         let pid = self.pid();
         assert!(
@@ -74,14 +109,8 @@ impl PrivateFixture {
             0,
             "owned worker {pid} connection was leaked"
         );
-        assert!(
-            fs::read_dir("/proc/self/fd")
-                .unwrap()
-                .filter_map(Result::ok)
-                .filter_map(|entry| fs::read_link(entry.path()).ok())
-                .all(|target| target != self.home.path()),
-            "the private home lease was leaked",
-        );
+        assert!(!self.has_home_lease(), "the private home lease was leaked");
+        self.assert_no_socket_anchor();
     }
 
     fn open(&self) -> Result<CodexInteractiveSession, VendorAdapterError> {
@@ -160,7 +189,25 @@ fn fake_exec_entry() {
         thread::sleep(Duration::from_secs(15));
         return;
     }
-    let listener = UnixListener::bind(&socket).unwrap();
+    let listener = if mode == "bound-before-listen" {
+        use socket2::{Domain, SockAddr, Socket, Type};
+
+        let listener = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        listener.bind(&SockAddr::unix(&socket).unwrap()).unwrap();
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(home.join(FIXTURE_BOUND), b"bound").unwrap();
+        let deadline = Instant::now() + TEST_WAIT;
+        while !home.join(FIXTURE_LISTEN).exists() {
+            assert!(Instant::now() < deadline, "listener was never released");
+            thread::sleep(Duration::from_millis(1));
+        }
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+        listener.listen(1).unwrap();
+        let descriptor: std::os::fd::OwnedFd = listener.into();
+        UnixListener::from(descriptor)
+    } else {
+        UnixListener::bind(&socket).unwrap()
+    };
     let server = serve(Box::new(listener), move |conn| match mode.as_str() {
         "replaced" => {
             conn.handshake();
@@ -192,7 +239,7 @@ fn fake_exec_entry() {
             rpc(conn, "initialize");
             thread::sleep(Duration::from_secs(15));
         }
-        "ready" => {
+        "ready" | "bound-before-listen" => {
             boot(conn, &home);
             while let Some(frame) = conn.read_client_frame() {
                 if frame.opcode == OP_CLOSE {
@@ -218,6 +265,124 @@ fn fake_exec_entry() {
     });
     server.join().unwrap();
     thread::sleep(Duration::from_secs(15));
+}
+
+#[test]
+fn startup_waits_for_bound_socket_to_finish_chmod_and_listen() {
+    let fixture = PrivateFixture::new("bound-before-listen");
+    thread::scope(|scope| {
+        let (finished, result) = std::sync::mpsc::channel();
+        let worker_fixture = &fixture;
+        scope.spawn(move || finished.send(worker_fixture.open()).unwrap());
+        let deadline = Instant::now() + TEST_WAIT;
+        while !fixture.home.path().join(FIXTURE_BOUND).exists() {
+            assert!(Instant::now() < deadline, "worker did not bind the socket");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let initial = VendorDaemonLaunchEvidence::socket_identity(&fixture.socket()).unwrap();
+        assert!(
+            matches!(
+                result.recv_timeout(Duration::from_millis(100)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "startup failed while the owned socket was bound but not listening"
+        );
+        fs::write(fixture.home.path().join(FIXTURE_LISTEN), b"listen").unwrap();
+        let session = result.recv_timeout(TEST_WAIT).unwrap().unwrap();
+        fixture.assert_no_socket_anchor();
+        let attached = VendorDaemonLaunchEvidence::socket_identity(&fixture.socket()).unwrap();
+        assert_eq!((initial.0, initial.1), (attached.0, attached.1));
+        assert_ne!((initial.2, initial.3), (attached.2, attached.3));
+        assert_eq!(
+            session.observe(&session.binding(), TEST_WAIT).unwrap(),
+            AdapterReadiness::ReadyIdle,
+        );
+        session.close_session(TEST_WAIT).unwrap();
+        fixture.assert_clean();
+    });
+}
+
+#[test]
+fn rejects_special_bits_and_non_private_home_or_control_modes_before_spawning() {
+    let private_mode_error =
+        config_error("supervision requires current-user-owned mode 0700 directories");
+    for is_home in [false, true] {
+        for mode in [0o750, 0o1700, 0o2700, 0o4700] {
+            let fixture = PrivateFixture::new("ready");
+            let socket = fixture.socket();
+            let directory = if is_home {
+                fixture.home.path()
+            } else {
+                socket.parent().unwrap()
+            };
+            fs::set_permissions(directory, fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(
+                fs::symlink_metadata(directory).unwrap().mode() & 0o7777,
+                mode
+            );
+            let result = fixture.open();
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(
+                result.err(),
+                Some(private_mode_error.clone()),
+                "accepted mode {mode:o}"
+            );
+            assert!(!fixture.home.path().join(FIXTURE_PID).exists());
+        }
+    }
+}
+
+#[test]
+fn rejects_symlinked_home_and_control_directories_before_spawning() {
+    let fixture = PrivateFixture::new("ready");
+    let alias_dir = tempfile::tempdir().unwrap();
+    let aliased_home = alias_dir.path().join("home");
+    symlink(fixture.home.path(), &aliased_home).unwrap();
+    let aliased_factory = CodexInteractiveSessionFactory::with_supervised_endpoint(
+        fixture.home.path().join("fake-app-server"),
+        aliased_home,
+    );
+    assert_eq!(
+        aliased_factory
+            .launch(&launch_request(&fixture.home), TEST_WAIT)
+            .err(),
+        Some(config_error(
+            "the supervised home must be a canonical absolute path"
+        )),
+    );
+    let socket = fixture.socket();
+    let control = socket.parent().unwrap();
+    let original = fixture.home.path().join("original-control");
+    fs::rename(control, &original).unwrap();
+    symlink(&original, control).unwrap();
+    assert_eq!(
+        fixture.open().err(),
+        Some(config_error(
+            "supervision requires current-user-owned mode 0700 directories"
+        )),
+    );
+    assert!(!fixture.home.path().join(FIXTURE_PID).exists());
+}
+
+#[test]
+fn validates_the_home_mode_before_attempting_to_lease_it() {
+    let fixture = PrivateFixture::new("ready");
+    let directory = fs::File::open(fixture.home.path()).unwrap();
+    // The descriptor owns the independent lock until it drops.
+    assert_eq!(
+        unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    fs::set_permissions(fixture.home.path(), fs::Permissions::from_mode(0o750)).unwrap();
+    let result = fixture.open();
+    fs::set_permissions(fixture.home.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        result.err(),
+        Some(config_error(
+            "supervision requires current-user-owned mode 0700 directories"
+        )),
+    );
+    assert!(!fixture.home.path().join(FIXTURE_PID).exists());
 }
 
 #[test]
@@ -407,13 +572,34 @@ fn expired_close_kills_eagerly_and_finishes_when_the_state_guard_releases() {
     assert!(session.close_session(Duration::ZERO).is_err());
     assert!(started.elapsed() < Duration::from_millis(200));
     assert!(session.lock(Instant::now() + TEST_WAIT).is_err());
-    let deadline = Instant::now() + TEST_WAIT;
-    while Path::new(&format!("/proc/{pid}")).exists() {
-        assert!(Instant::now() < deadline, "the owned worker was not reaped");
-        thread::sleep(Duration::from_millis(1));
-    }
+    fixture.wait_for_reap();
+    assert_eq!(open_connections(pid), 1);
     drop(state);
+    fixture.assert_clean();
+    assert_eq!(
+        session.transcript_snapshot().unavailable_reason.as_deref(),
+        Some("source_not_available"),
+    );
     session.close_session(TEST_WAIT).unwrap();
+}
+
+#[test]
+fn contended_close_recovers_a_poisoned_state_without_retry() {
+    let fixture = PrivateFixture::new("ready");
+    let session = fixture.open().unwrap();
+    // Hold the raw state lock so the normal operation guard does not repair the poison.
+    let state = session.state.lock().unwrap();
+    thread::scope(|scope| {
+        let closer = scope.spawn(|| session.close_session(TEST_WAIT));
+        fixture.wait_for_reap();
+        thread::sleep(Duration::from_millis(25));
+        let poison = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _state = state;
+            panic!("poison the contended state");
+        }));
+        assert!(poison.is_err());
+        closer.join().unwrap().unwrap();
+    });
     fixture.assert_clean();
 }
 

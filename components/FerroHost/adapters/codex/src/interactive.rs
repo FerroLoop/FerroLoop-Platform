@@ -3,7 +3,9 @@
 #[cfg(target_os = "linux")]
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{Ordering, fence};
+use std::sync::{Arc, LockResult, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 use ferrohost_codex_app_server_client::interactive::{
@@ -120,21 +122,17 @@ impl CodexInteractiveSessionFactory {
             .map_err(|_| protocol_error("could not establish the interactive permission epoch"))?;
         #[cfg(target_os = "linux")]
         let mut supervised = None;
-        #[cfg(target_os = "linux")]
-        let endpoint = match &self.endpoint {
-            FactoryEndpoint::Borrowed(endpoint) => endpoint,
-            FactoryEndpoint::Supervised(launch) => {
-                &supervised.insert(launch.start(deadline)?).endpoint
+        let mut conn = match &self.endpoint {
+            FactoryEndpoint::Borrowed(endpoint) => {
+                InteractiveConnection::connect(endpoint, deadline).map_err(|_| {
+                    protocol_error("app-server endpoint or profile was not verified")
+                })?
             }
+            #[cfg(target_os = "linux")]
+            FactoryEndpoint::Supervised(launch) => supervised
+                .insert(launch.start(deadline)?)
+                .connect(deadline)?,
         };
-        #[cfg(not(target_os = "linux"))]
-        let FactoryEndpoint::Borrowed(endpoint) = &self.endpoint;
-        let mut conn = InteractiveConnection::connect(endpoint, deadline)
-            .map_err(|_| protocol_error("app-server endpoint or profile was not verified"))?;
-        #[cfg(target_os = "linux")]
-        if let Some(supervised) = &supervised {
-            supervised.verify_endpoint()?;
-        }
         let (method, params) = if let Some(id) = existing {
             (
                 "thread/resume",
@@ -519,9 +517,13 @@ impl DerefMut for StateGuard<'_> {
 #[cfg(target_os = "linux")]
 impl Drop for StateGuard<'_> {
     fn drop(&mut self) {
-        // Release the operation's guard before checking the close gate. A concurrent closer
-        // either acquires the mutex itself or leaves it for the final in-flight operation.
+        if self.session.supervised.is_none() {
+            return;
+        }
+        // Pair this store-load barrier with the closer's barrier. One side must see the
+        // released state lock or the published close gate, even with a zero close budget.
         drop(self.inner.take());
+        fence(Ordering::SeqCst);
         if self.session.owned_close_started() {
             let mut state = match self.session.state.try_lock() {
                 Ok(state) => state,
@@ -583,7 +585,10 @@ impl CodexInteractiveSession {
         if self.owned_close_started() {
             return Err(protocol_error("the supervised app-server is closing"));
         }
-        let state = self.state_guard(self.lock_state(deadline)?);
+        let state = self
+            .lock_state(deadline)?
+            .map_err(|_| protocol_error("interactive state is unavailable"))?;
+        let state = self.state_guard(state);
         #[cfg(target_os = "linux")]
         if self.owned_close_started() {
             return Err(protocol_error("the supervised app-server is closing"));
@@ -594,21 +599,19 @@ impl CodexInteractiveSession {
     fn lock_state(
         &self,
         deadline: Instant,
-    ) -> Result<MutexGuard<'_, SessionState>, VendorAdapterError> {
+    ) -> Result<LockResult<MutexGuard<'_, SessionState>>, VendorAdapterError> {
         loop {
             if Instant::now() >= deadline {
                 return Err(protocol_error("interactive operation deadline expired"));
             }
             match self.state.try_lock() {
-                Ok(state) => return Ok(state),
+                Ok(state) => return Ok(Ok(state)),
+                Err(TryLockError::Poisoned(error)) => return Ok(Err(error)),
                 Err(TryLockError::WouldBlock) => std::thread::sleep(
                     deadline
                         .saturating_duration_since(Instant::now())
                         .min(LOCK_RETRY),
                 ),
-                Err(TryLockError::Poisoned(_)) => {
-                    return Err(protocol_error("interactive state is unavailable"));
-                }
             }
         }
     }
@@ -1254,12 +1257,14 @@ impl InteractiveSessionDriver for CodexInteractiveSession {
         if let Some(worker) = &self.supervised {
             // Terminate the exact worker even when an operation has the connection locked.
             let stopped = worker.stop(deadline);
+            fence(Ordering::SeqCst);
             let state = match self.state.try_lock() {
-                Ok(state) => Ok(state),
-                Err(TryLockError::Poisoned(error)) => Ok(error.into_inner()),
+                Ok(state) => Ok(Ok(state)),
+                Err(TryLockError::Poisoned(error)) => Ok(Err(error)),
                 Err(TryLockError::WouldBlock) => self.lock_state(deadline),
             };
-            if let Ok(mut state) = state {
+            if let Ok(state) = state {
+                let mut state = state.unwrap_or_else(std::sync::PoisonError::into_inner);
                 self.close_locked(&mut state, Instant::now());
                 return stopped;
             }

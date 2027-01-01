@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -28,6 +29,10 @@ const MAX_POLL_MESSAGES: usize = 8;
 const MAX_SERVER_REQUESTS: usize = 64;
 const MAX_BUFFERED_BYTES: usize = 2 * MAX_MESSAGE;
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
+const ENDPOINT_MISMATCH: InteractiveReadError =
+    InteractiveReadError::Protocol("app-server endpoint evidence is missing or no longer matches");
+const ENDPOINT_CONNECT_FAILED: InteractiveReadError =
+    InteractiveReadError::Protocol("app-server endpoint connection failed");
 
 /// A client RPC id valid only on the connection that issued it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -97,6 +102,17 @@ impl std::fmt::Display for InteractiveReadError {
 
 impl std::error::Error for InteractiveReadError {}
 
+/// A supervised startup may retry only failures before a transport connection is established.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SupervisedConnectError {
+    /// The OS refused a connection to the sampled socket.
+    ConnectionRefused,
+    /// The same socket inode has a newer metadata identity. Its owner must resample it.
+    SocketMetadataChanged,
+    /// An attestation, transport, or protocol failure that must not be retried.
+    Failed(InteractiveReadError),
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WriteDisposition {
     ProvedZeroBytesWritten,
@@ -156,31 +172,87 @@ impl InteractiveConnection {
         endpoint: &VendorDaemonLaunchEvidence,
         deadline: Instant,
     ) -> Result<Self, InteractiveReadError> {
-        use InteractiveReadError::Protocol;
-        let invalid = Protocol("app-server endpoint evidence is missing or no longer matches");
-        if !endpoint.config_home.is_absolute()
-            || endpoint.socket != endpoint.config_home.join(CONTROL_SOCKET_REL)
-            || !path_matches(endpoint, &endpoint.socket)
-        {
-            return Err(invalid);
-        }
-        let stream = connect_for_steering(&endpoint.socket, deadline, |path| {
+        Self::connect_checked(endpoint, deadline, |path| {
             if path_matches(endpoint, path) {
                 Ok(())
             } else {
-                Err(io::ErrorKind::PermissionDenied.into())
+                Err(SupervisedConnectError::Failed(ENDPOINT_MISMATCH))
             }
         })
-        .map_err(|error| match error.kind() {
-            io::ErrorKind::TimedOut => InteractiveReadError::Timeout,
-            _ => Protocol("app-server endpoint connection failed"),
+        .map_err(|error| match error {
+            SupervisedConnectError::ConnectionRefused => ENDPOINT_CONNECT_FAILED,
+            SupervisedConnectError::SocketMetadataChanged => ENDPOINT_MISMATCH,
+            SupervisedConnectError::Failed(error) => error,
+        })
+    }
+
+    /// Attempt one connection to a direct socket for an already supervised worker.
+    /// A retryable error occurs before any protocol bytes are written.
+    #[cfg(target_os = "linux")]
+    pub fn connect_supervised(
+        endpoint: &VendorDaemonLaunchEvidence,
+        deadline: Instant,
+    ) -> Result<Self, SupervisedConnectError> {
+        Self::connect_checked(endpoint, deadline, |path| {
+            match (endpoint.socket_identity, direct_socket_identity(path)) {
+                (Some(expected), Ok(Some(current))) if expected == current => Ok(()),
+                (Some(expected), Ok(Some(current)))
+                    if (expected.0, expected.1) == (current.0, current.1) =>
+                {
+                    Err(SupervisedConnectError::SocketMetadataChanged)
+                }
+                _ => Err(SupervisedConnectError::Failed(ENDPOINT_MISMATCH)),
+            }
+        })
+    }
+
+    fn connect_checked(
+        endpoint: &VendorDaemonLaunchEvidence,
+        deadline: Instant,
+        check_socket: impl Fn(&Path) -> Result<(), SupervisedConnectError>,
+    ) -> Result<Self, SupervisedConnectError> {
+        use SupervisedConnectError::{ConnectionRefused, Failed, SocketMetadataChanged};
+
+        if !endpoint.config_home.is_absolute()
+            || endpoint.socket != endpoint.config_home.join(CONTROL_SOCKET_REL)
+        {
+            return Err(Failed(ENDPOINT_MISMATCH));
+        }
+        check_socket(&endpoint.socket)?;
+        let mut metadata_changed = false;
+        let stream = connect_for_steering(&endpoint.socket, deadline, |path| {
+            check_socket(path).map_err(|error| {
+                metadata_changed = error == SocketMetadataChanged;
+                io::ErrorKind::PermissionDenied.into()
+            })
+        })
+        .map_err(|error| {
+            if metadata_changed {
+                return SocketMetadataChanged;
+            }
+            match error.kind() {
+                io::ErrorKind::ConnectionRefused => ConnectionRefused,
+                io::ErrorKind::TimedOut => Failed(InteractiveReadError::Timeout),
+                _ => Failed(ENDPOINT_CONNECT_FAILED),
+            }
         })?;
+        // Once connected, any attestation mismatch is terminal. In particular, a different PID
+        // cannot qualify an endpoint by changing its pathname metadata.
         if super::interrupt::local_peer_pid(&stream) != endpoint.peer_pid
             || endpoint.peer_pid.is_none()
-            || !path_matches(endpoint, &endpoint.socket)
+            || check_socket(&endpoint.socket).is_err()
         {
-            return Err(invalid);
+            return Err(Failed(ENDPOINT_MISMATCH));
         }
+        Self::initialize(endpoint, stream, deadline).map_err(Failed)
+    }
+
+    fn initialize(
+        endpoint: &VendorDaemonLaunchEvidence,
+        stream: UnixStream,
+        deadline: Instant,
+    ) -> Result<Self, InteractiveReadError> {
+        use InteractiveReadError::Protocol;
         let mut wire = Conn {
             stream,
             rbuf: Vec::new(),
@@ -688,6 +760,28 @@ impl InteractiveConnection {
         }
         self.buffered_bytes += size;
         Ok(())
+    }
+}
+
+/// Device, inode, and change time of the pathname of a Unix socket.
+#[cfg(target_os = "linux")]
+pub type SocketIdentity = (u64, u64, i64, i64);
+
+/// Inspect a supervised socket pathname without following a symlink.
+#[cfg(target_os = "linux")]
+pub fn direct_socket_identity(path: &Path) -> io::Result<Option<SocketIdentity>> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_socket() => Ok(Some((
+            metadata.dev(),
+            metadata.ino(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+        ))),
+        Ok(_) => Err(io::ErrorKind::InvalidData.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
