@@ -1,7 +1,10 @@
 use std::fs;
+use std::io::Read;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink};
 use std::thread;
+
+use ferrohost_contracts::interactive::{PendingPermission, PermissionDecision, PermissionRequest};
 
 use super::*;
 
@@ -10,6 +13,7 @@ const FIXTURE_MODE: &str = "fixture-mode";
 const FIXTURE_CALLS: &str = "fixture-calls";
 const FIXTURE_BOUND: &str = "fixture-bound";
 const FIXTURE_LISTEN: &str = "fixture-listen";
+const FIXTURE_RECEIVED: &str = "fixture-received";
 const FAKE_EXEC_ENV: &str = "FERROHOST_CODEX_C1_FAKE_EXEC";
 
 struct PrivateFixture {
@@ -71,6 +75,18 @@ impl PrivateFixture {
             .filter_map(Result::ok)
             .filter_map(|entry| fs::read_link(entry.path()).ok())
             .any(|target| target == self.home.path())
+    }
+
+    fn wait_for_received(&self, expected: &[u8]) {
+        let received = self.home.path().join(FIXTURE_RECEIVED);
+        let deadline = Instant::now() + TEST_WAIT;
+        while fs::read(&received).ok().as_deref() != Some(expected) {
+            assert!(
+                Instant::now() < deadline,
+                "worker did not receive the expected request"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     fn wait_for_reap(&self) {
@@ -239,6 +255,9 @@ fn fake_exec_entry() {
             rpc(conn, "initialize");
             thread::sleep(Duration::from_secs(15));
         }
+        "accepted-receipt" | "rejected-receipt" | "unknown-receipt" | "waiting-receipt" => {
+            serve_receipt(conn, &home, &mode);
+        }
         "ready" | "bound-before-listen" => {
             boot(conn, &home);
             while let Some(frame) = conn.read_client_frame() {
@@ -265,6 +284,46 @@ fn fake_exec_entry() {
     });
     server.join().unwrap();
     thread::sleep(Duration::from_secs(15));
+}
+
+fn serve_receipt(conn: &mut ServerConn, home: &Path, mode: &str) {
+    boot(conn, home);
+    read_thread(conn, home, "idle");
+    turns(conn, false, json!([]));
+    let start = rpc(conn, "turn/start");
+    assert_eq!(start["params"]["input"][0]["text"], "hello");
+    match mode {
+        "unknown-receipt" => return,
+        "waiting-receipt" => fs::write(home.join(FIXTURE_RECEIVED), b"turn/start").unwrap(),
+        "rejected-receipt" => conn.send_text(
+            &json!({"id":start["id"],"error":{"code":-32601,"message":"unsupported"}}).to_string(),
+        ),
+        "accepted-receipt" => {
+            notice(
+                conn,
+                "turn/started",
+                json!({"threadId":THREAD,"turn":exact_turn("one","inProgress")}),
+            );
+            conn.send_text(
+                &json!({"id":7,"method":"item/commandExecution/requestApproval",
+                    "params":{"threadId":THREAD,"turnId":"one","itemId":"item",
+                        "availableDecisions":["decline"]}})
+                .to_string(),
+            );
+            reply(conn, &start, json!({"turn":exact_turn("one","inProgress")}));
+            read_thread(conn, home, "active");
+            turns(conn, false, json!([exact_turn("one", "inProgress")]));
+            assert_eq!(
+                conn.expect_json(),
+                json!({"id":7,"result":{"decision":"decline"}})
+            );
+            fs::write(home.join(FIXTURE_RECEIVED), b"decline").unwrap();
+        }
+        _ => unreachable!(),
+    }
+    if let Some(frame) = conn.read_client_frame() {
+        assert_eq!(frame.opcode, OP_CLOSE, "no further requests are expected");
+    }
 }
 
 #[test]
@@ -459,8 +518,16 @@ fn rejects_wrong_peer_and_replacement_without_unlinking() {
     thread::scope(|scope| {
         let attach = scope.spawn(|| fixture.open());
         fixture.pid();
-        let _foreign = UnixListener::bind(&socket).unwrap();
+        let foreign = UnixListener::bind(&socket).unwrap();
+        foreign.set_nonblocking(true).unwrap();
         assert!(attach.join().unwrap().is_err());
+        let (mut connection, _) = foreign.accept().unwrap();
+        connection.set_read_timeout(Some(TEST_WAIT)).unwrap();
+        assert_eq!(
+            connection.read(&mut [0]).unwrap(),
+            0,
+            "wrong peer received bytes"
+        );
         fixture.assert_clean();
         assert!(
             fs::symlink_metadata(&socket)
@@ -581,6 +648,153 @@ fn expired_close_kills_eagerly_and_finishes_when_the_state_guard_releases() {
         Some("source_not_available"),
     );
     session.close_session(TEST_WAIT).unwrap();
+}
+
+fn deny(request: &PermissionRequest) -> PermissionResponse {
+    PendingPermission::new(request.clone())
+        .unwrap()
+        .decide(request, PermissionDecision::Deny)
+        .unwrap()
+}
+
+fn assert_unknown(outcome: TurnDeliveryOutcome) {
+    assert!(
+        matches!(outcome, TurnDeliveryOutcome::OutcomeUnknown { .. }),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn supervised_close_preserves_exact_accepted_turn_and_written_permission_receipts() {
+    for close_under_contention in [false, true] {
+        let fixture = PrivateFixture::new("accepted-receipt");
+        let session = fixture.open().unwrap();
+        let binding = session.binding();
+        let turn = || TurnRequest::new(&binding, "one-attempt").unwrap();
+        let outcome = accepted("one".into());
+        assert_eq!(session.deliver(turn(), "hello", TEST_WAIT), outcome);
+        let permission = session.pending_permissions().remove(0).request;
+        assert_eq!(
+            session
+                .respond_with_disposition(deny(&permission), TEST_WAIT)
+                .write_disposition,
+            PermissionWriteDisposition::WrittenOrUnknown,
+        );
+        fixture.wait_for_received(b"decline");
+        if close_under_contention {
+            let state = session.lock(Instant::now() + TEST_WAIT).unwrap();
+            assert!(session.close_session(Duration::ZERO).is_err());
+            let timeout = Duration::from_millis(10);
+            assert_unknown(session.deliver(turn(), "hello", timeout));
+            assert_unknown(session.reconcile(turn(), timeout));
+            let response = session.respond_with_disposition(deny(&permission), timeout);
+            assert_unknown(response.outcome);
+            assert_eq!(
+                response.write_disposition,
+                PermissionWriteDisposition::WrittenOrUnknown
+            );
+            drop(state);
+            fixture.wait_for_reap();
+        } else {
+            session.close_session(TEST_WAIT).unwrap();
+        }
+        fixture.assert_clean();
+        assert_eq!(session.deliver(turn(), "hello", TEST_WAIT), outcome);
+        assert_eq!(session.reconcile(turn(), TEST_WAIT), outcome);
+        let response = session.respond_with_disposition(deny(&permission), TEST_WAIT);
+        assert_unknown(response.outcome);
+        assert_eq!(
+            response.write_disposition,
+            PermissionWriteDisposition::WrittenOrUnknown
+        );
+
+        let wrong_binding = bind().with_vendor_session_id(OTHER);
+        let wrong_turn = TurnRequest::new(&wrong_binding, "one-attempt").unwrap();
+        let unseen_turn = TurnRequest::new(&binding, "unseen-attempt").unwrap();
+        assert!(matches!(
+            session.deliver(wrong_turn, "hello", TEST_WAIT),
+            TurnDeliveryOutcome::Rejected { .. }
+        ));
+        assert!(matches!(
+            session.deliver(unseen_turn, "hello", TEST_WAIT),
+            TurnDeliveryOutcome::Rejected { .. }
+        ));
+        assert!(matches!(
+            session.deliver(turn(), "different", TEST_WAIT),
+            TurnDeliveryOutcome::Rejected { .. }
+        ));
+        assert_unknown(session.reconcile(wrong_turn, TEST_WAIT));
+        assert_unknown(session.reconcile(unseen_turn, TEST_WAIT));
+
+        for nonmatching in [
+            PermissionRequest {
+                turn_id: "other".into(),
+                ..permission.clone()
+            },
+            PermissionRequest {
+                binding: wrong_binding,
+                ..permission.clone()
+            },
+        ] {
+            assert_eq!(
+                session
+                    .respond_with_disposition(deny(&nonmatching), TEST_WAIT)
+                    .write_disposition,
+                PermissionWriteDisposition::ProvedZeroBytesWritten,
+            );
+        }
+    }
+}
+
+#[test]
+fn supervised_close_preserves_rejected_and_unknown_turn_receipts() {
+    for (mode, expected) in [
+        (
+            "rejected-receipt",
+            rejected("app-server did not implement turn/start"),
+        ),
+        (
+            "unknown-receipt",
+            unknown(
+                "turn/start",
+                "the possible write has no exact proof of acceptance",
+            ),
+        ),
+    ] {
+        let fixture = PrivateFixture::new(mode);
+        let session = fixture.open().unwrap();
+        let binding = session.binding();
+        let turn = || TurnRequest::new(&binding, "one-attempt").unwrap();
+        assert_eq!(session.deliver(turn(), "hello", TEST_WAIT), expected);
+        session.close_session(TEST_WAIT).unwrap();
+        fixture.assert_clean();
+        assert_eq!(session.deliver(turn(), "hello", TEST_WAIT), expected);
+        assert_eq!(session.reconcile(turn(), TEST_WAIT), expected);
+    }
+}
+
+#[test]
+fn supervised_close_during_pending_turn_write_never_reports_rejection() {
+    let fixture = PrivateFixture::new("waiting-receipt");
+    let session = fixture.open().unwrap();
+    let binding = session.binding();
+    let turn = || TurnRequest::new(&binding, "one-attempt").unwrap();
+    thread::scope(|scope| {
+        let sender = scope.spawn(|| session.deliver(turn(), "hello", TEST_WAIT));
+        fixture.wait_for_received(b"turn/start");
+        let state = session.lock(Instant::now() + TEST_WAIT).unwrap();
+        assert!(matches!(
+            state.turns[turn().request_id()].attempt,
+            TurnAttempt::Waiting { .. }
+        ));
+        assert!(session.close_session(Duration::ZERO).is_err());
+        drop(state);
+        assert_unknown(sender.join().unwrap());
+    });
+    fixture.wait_for_reap();
+    fixture.assert_clean();
+    assert_unknown(session.deliver(turn(), "hello", TEST_WAIT));
+    assert_unknown(session.reconcile(turn(), TEST_WAIT));
 }
 
 #[test]

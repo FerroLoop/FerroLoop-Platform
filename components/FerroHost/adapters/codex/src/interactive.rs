@@ -590,26 +590,45 @@ impl CodexInteractiveSession {
         (!poisoned).then_some(state)
     }
 
-    #[cfg(target_os = "linux")]
+    fn has_supervised_worker(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.supervised.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
     fn owned_close_started(&self) -> bool {
-        self.supervised
-            .as_ref()
-            .is_some_and(SupervisedWorker::closing)
+        #[cfg(target_os = "linux")]
+        {
+            self.supervised
+                .as_ref()
+                .is_some_and(SupervisedWorker::closing)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
     }
 
     fn lock(&self, deadline: Instant) -> Result<StateGuard<'_>, VendorAdapterError> {
-        #[cfg(target_os = "linux")]
         if self.owned_close_started() {
             return Err(protocol_error("the supervised app-server is closing"));
         }
-        let state = self
-            .state_guard(self.lock_state(deadline)?)
-            .ok_or_else(|| protocol_error("interactive state is unavailable"))?;
-        #[cfg(target_os = "linux")]
+        let state = self.lock_local(deadline)?;
         if self.owned_close_started() {
             return Err(protocol_error("the supervised app-server is closing"));
         }
         Ok(state)
+    }
+
+    // Retained receipts stay readable after owned close. This lock alone grants no wire access.
+    fn lock_local(&self, deadline: Instant) -> Result<StateGuard<'_>, VendorAdapterError> {
+        self.state_guard(self.lock_state(deadline)?)
+            .ok_or_else(|| protocol_error("interactive state is unavailable"))
     }
 
     fn lock_state(
@@ -758,6 +777,31 @@ impl CodexInteractiveSession {
             readiness,
             turn,
         })
+    }
+
+    fn reconcile_retained_turn(
+        &self,
+        state: StateGuard<'_>,
+        key: &str,
+        deadline: Instant,
+    ) -> TurnDeliveryOutcome {
+        let Some(record) = state.turns.get(key) else {
+            return unknown("turn/start", "no exact local attempt receipt exists");
+        };
+        match &record.attempt {
+            TurnAttempt::Waiting { .. } if self.owned_close_started() => unknown(
+                "turn/start",
+                "app-server write has no exact turn acknowledgement",
+            ),
+            TurnAttempt::Waiting { id, .. } => {
+                let id = *id;
+                drop(state);
+                self.confirm_turn(key, id, deadline)
+            }
+            attempt => attempt.outcome().unwrap_or_else(|| {
+                unknown("turn/start", "exact turn preflight remains in progress")
+            }),
+        }
     }
 
     fn confirm_turn(&self, key: &str, id: RpcRequestId, deadline: Instant) -> TurnDeliveryOutcome {
@@ -982,17 +1026,23 @@ impl TurnDelivery for CodexInteractiveSession {
         let deadline = deadline(timeout, START_LIMIT);
         let key = request.request_id();
         let digest: [u8; 32] = Sha256::digest(text.as_bytes()).into();
-        let Ok(mut state) = self.lock(deadline) else {
+        let Ok(mut state) = self.lock_local(deadline) else {
+            if self.has_supervised_worker() {
+                return unknown(
+                    "turn/start",
+                    "could not check for an exact local attempt receipt",
+                );
+            }
             return rejected("turn deadline expired before writing");
         };
         if let Some(record) = state.turns.get(key) {
             if record.digest != digest {
                 return rejected("the turn request id already names different input");
             }
-            drop(state);
-            return self.reconcile(request, deadline.saturating_duration_since(Instant::now()));
+            return self.reconcile_retained_turn(state, key, deadline);
         }
-        if state.fenced
+        if self.owned_close_started()
+            || state.fenced
             || !state.conn.is_open()
             || state.has_unresolved_turn(None)
             || state.turns.len() >= MAX_TURN_REQUESTS
@@ -1071,22 +1121,10 @@ impl TurnReconciliation for CodexInteractiveSession {
             );
         }
         let deadline = deadline(timeout, START_LIMIT);
-        let Ok(state) = self.lock(deadline) else {
+        let Ok(state) = self.lock_local(deadline) else {
             return unknown("turn/start", "turn state is unavailable");
         };
-        let Some(record) = state.turns.get(request.request_id()) else {
-            return unknown("turn/start", "no exact local attempt receipt exists");
-        };
-        match &record.attempt {
-            TurnAttempt::Waiting { id, .. } => {
-                let id = *id;
-                drop(state);
-                self.confirm_turn(request.request_id(), id, deadline)
-            }
-            attempt => attempt.outcome().unwrap_or_else(|| {
-                unknown("turn/start", "exact turn preflight remains in progress")
-            }),
-        }
+        self.reconcile_retained_turn(state, request.request_id(), deadline)
     }
 }
 
@@ -1134,28 +1172,55 @@ impl PermissionResponder for CodexInteractiveSession {
             outcome: rejected(reason),
             write_disposition: PermissionWriteDisposition::ProvedZeroBytesWritten,
         };
+        let uncertain = |reason| PermissionRespondResult {
+            outcome: unknown("permission/response", reason),
+            write_disposition: PermissionWriteDisposition::WrittenOrUnknown,
+        };
+        let already_written = || uncertain("a possible response was already written");
+        let receipt_unavailable =
+            || uncertain("could not check for an exact local permission receipt");
         if request.binding != self.binding {
             return refuse("permission response names a different interactive session");
         }
-        let Ok(state) = self.lock(deadline) else {
-            return refuse("permission deadline expired before writing");
+        let Ok(state) = self.lock_local(deadline) else {
+            return if self.has_supervised_worker() {
+                receipt_unavailable()
+            } else {
+                refuse("permission deadline expired before writing")
+            };
         };
         if state.permission_may_have_written(request) {
-            return PermissionRespondResult {
-                outcome: unknown(
-                    "permission/response",
-                    "a possible response was already written",
-                ),
-                write_disposition: PermissionWriteDisposition::WrittenOrUnknown,
-            };
+            return already_written();
+        }
+        if self.owned_close_started() {
+            return refuse("the supervised app-server is closing");
         }
         drop(state);
+        // Another responder can write after the first lookup. A failed preflight is not
+        // evidence of a zero-byte write if the matching retained receipt cannot be excluded.
+        let refuse_after_preflight = |reason| {
+            if self.has_supervised_worker() {
+                match self.lock_local(deadline) {
+                    Ok(state) if state.permission_may_have_written(request) => {
+                        return already_written();
+                    }
+                    Err(_) => return receipt_unavailable(),
+                    Ok(_) => {}
+                }
+            }
+            refuse(reason)
+        };
         let Ok(observed) = self.inspect(deadline) else {
-            return refuse("could not reverify the permission's active native turn");
+            return refuse_after_preflight(
+                "could not reverify the permission's active native turn",
+            );
         };
         let Ok(mut state) = self.lock(deadline) else {
-            return refuse("permission deadline expired before writing");
+            return refuse_after_preflight("permission deadline expired before writing");
         };
+        if self.has_supervised_worker() && state.permission_may_have_written(request) {
+            return already_written();
+        }
         if !state.flush_buffered_events(&self.binding, deadline)
             || state.fenced
             || state.revision != observed.revision
