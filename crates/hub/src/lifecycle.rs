@@ -8011,6 +8011,7 @@ fn tmux_target_exists(target: &str) -> bool {
 /// [`PushError::NotConnected`] (the receiver was never reached, so nothing was delivered) and a
 /// scan then finds a different route. Every other failure of `send` is returned as it is, never
 /// retried: by then part of the delivery may have landed.
+#[cfg(test)]
 pub(crate) fn dispatch_with_rediscovery_typed<T>(
     files: RouteFiles<'_>,
     query: RouteQuery<'_>,
@@ -8075,6 +8076,7 @@ pub(crate) fn dispatch_with_route_scan_checked<T, E>(
     }))
 }
 
+#[cfg(test)]
 pub(crate) fn dispatch_with_rediscovery<T>(
     files: RouteFiles<'_>,
     query: RouteQuery<'_>,

@@ -6715,23 +6715,6 @@ fn no_route_error(persona: Option<&str>, fallback_session_id: &str) -> String {
     )
 }
 
-/// Send on the session's route; a saved route that fails the pre-delivery check, or whose
-/// receiver could not be reached at all, is swapped for the one a rescan finds (see
-/// [`crate::lifecycle::dispatch_with_rediscovery`]). The outer `Err` is the no-route error.
-fn dispatch_to_session_route<T>(
-    state: &HubState,
-    persona: Option<&str>,
-    canonical_id: &str,
-    send: impl FnMut(&fl_wire::identity::VendorRoute) -> Result<T, PushError>,
-) -> Result<Result<T, String>, String> {
-    crate::lifecycle::dispatch_with_rediscovery(
-        state.route_files(),
-        session_route_query(persona, canonical_id),
-        send,
-    )
-    .ok_or_else(|| no_route_error(persona, canonical_id))
-}
-
 #[cfg(test)]
 thread_local! {
     pub(crate) static BEFORE_INTERRUPT_DISPATCH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -8266,26 +8249,32 @@ fn dispatch_unpinned_bridge_prompt(
     session_id: &str,
     sender_name: &str,
     body: &str,
-) -> bool {
+) -> Result<bool, LifecycleError> {
     let mut generic_attempt = false;
-    let result = dispatch_to_session_route(state, persona, session_id, |route| {
-        generic_attempt = route.canonical_vendor() != ANTIGRAVITY_VENDOR;
-        if !generic_attempt {
-            return Err(PushError::Failed(
-                antigravity_prompt_target_refused().to_string(),
-            ));
-        }
-        if route.codex_binding().is_some()
-            && ferrohost_codex_terminal::delivery::is_compact_command(body)
-        {
-            let _workspace = prompt_delivery::admit_control(state)
-                .map_err(|refusal| PushError::Failed(refusal.to_string()))?;
-            return push_operator_prompt_to_route(route, sender_name, body);
-        }
-        push_operator_prompt_to_route(route, sender_name, body)
-    });
-    let Ok(result) = result else {
-        return false;
+    let result = lifecycle::dispatch_with_route_scan_checked(
+        state.route_files(),
+        session_route_query(persona, session_id),
+        lifecycle::RouteScan::Persist,
+        |route| recheck_prompt_protocol(state, session_id, persona, route),
+        |route| {
+            generic_attempt = route.canonical_vendor() != ANTIGRAVITY_VENDOR;
+            if !generic_attempt {
+                return Err(PushError::Failed(
+                    antigravity_prompt_target_refused().to_string(),
+                ));
+            }
+            if route.codex_binding().is_some()
+                && ferrohost_codex_terminal::delivery::is_compact_command(body)
+            {
+                let _workspace = prompt_delivery::admit_control(state)
+                    .map_err(|refusal| PushError::Failed(refusal.to_string()))?;
+                return push_operator_prompt_to_route(route, sender_name, body);
+            }
+            push_operator_prompt_to_route(route, sender_name, body)
+        },
+    )?;
+    let Some(result) = result else {
+        return Ok(false);
     };
     #[cfg(test)]
     AFTER_PROMPT_DISPATCH.with(|hook| {
@@ -8298,7 +8287,7 @@ fn dispatch_unpinned_bridge_prompt(
     if generic_attempt {
         state.mark_session_in_flight_released(session_id);
     }
-    result.is_ok()
+    Ok(result.is_ok())
 }
 
 fn ensure_known_queued_prompt_protocol(
@@ -14695,6 +14684,9 @@ fn handle_post_gate_bridge_webhook(
 
     match &plan.target {
         BridgeTarget::WireAgent { persona } => {
+            if let Err(error) = recheck_prompt_protocol(state, persona, Some(persona), None) {
+                return lifecycle_error_response(&error);
+            }
             let snapshot = load_discovery_snapshot(state);
             let (sessions, routes) = lookup_sessions_with_routes(&snapshot, state.route_files());
             let (canonical_id, target_persona) = resolve_session_target_in(&sessions, persona);
@@ -14724,16 +14716,16 @@ fn handle_post_gate_bridge_webhook(
                     },
                     None => (false, false),
                 },
-                None => (
-                    dispatch_unpinned_bridge_prompt(
-                        state,
-                        target_persona.as_deref(),
-                        &canonical_id,
-                        &sender_label,
-                        &plan.prompt_body,
-                    ),
-                    false,
-                ),
+                None => match dispatch_unpinned_bridge_prompt(
+                    state,
+                    target_persona.as_deref(),
+                    &canonical_id,
+                    &sender_label,
+                    &plan.prompt_body,
+                ) {
+                    Ok(delivered) => (delivered, false),
+                    Err(error) => return lifecycle_error_response(&error),
+                },
             };
             let mut data = json!({
                 "status": "dispatched",
@@ -18327,6 +18319,134 @@ mod council_guidance_tests {
                 assert!(!state.session_in_flight_unconfirmed("ferris"));
             }
         });
+    }
+
+    #[cfg(unix)]
+    fn wire_bridge_fixture() -> (TempDir, Arc<HubState>, std::os::unix::net::UnixListener) {
+        use fl_wire::identity::{RouteTable, VendorRoute};
+
+        let tmp = TempDir::new().unwrap();
+        let state = Arc::new(crate::tests::test_hub_state_at(
+            &tmp,
+            tmp.path(),
+            tmp.path(),
+        ));
+        let config = tmp.path().join(".config/fl/gate");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(
+            config.join("bridge-hook.toml"),
+            r#"
+id = "bridge-hook"
+title = "Bridge hook"
+base_url = "http://127.0.0.1:1"
+allowed_hosts = ["127.0.0.1"]
+[[bridges]]
+id = "bridge-hook"
+kind = "webhook"
+allowed_user_ids = ["allowed"]
+default_target = "wire:bridge-recipient"
+"#,
+        )
+        .unwrap();
+        let socket_path = tmp.path().join("recipient.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut routes = RouteTable::default();
+        routes.upsert_explicit(
+            "bridge-recipient",
+            VendorRoute::Webhook { socket_path },
+            stamp::now(),
+        );
+        routes.save(Some(&state.route_files().primary())).unwrap();
+        (tmp, state, listener)
+    }
+
+    #[cfg(unix)]
+    fn reserve_wire_bridge_recipient(state: &HubState) {
+        let session_id = "codex:bridge-recipient";
+        lifecycle::save_unknown_protocol_test_row(
+            &*state.open_store().unwrap(),
+            &lifecycle::hosted_session_slug(session_id),
+            json!({
+                "session_id": session_id,
+                "persona": "bridge-recipient",
+                "vendor": "codex",
+                "status": "stopped",
+            }),
+        );
+    }
+
+    #[cfg(unix)]
+    fn post_wire_bridge(state: &HubState, token: &str, sender_id: &str) -> HttpResponse {
+        handle_http_request(
+            state,
+            &HttpRequest::new("POST", "/api/v1/gate/bridges/bridge-hook/webhook")
+                .with_header("Authorization", &format!("Bearer {token}"))
+                .with_json_body(&json!({
+                    "bridge_id": "ignored",
+                    "channel_id": "channel",
+                    "sender_id": sender_id,
+                    "content": "offline bridge fixture",
+                })),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wire_bridge_protocol_refusal_follows_auth_and_precedes_discovery() {
+        use crate::discovery::cost_counters::measure;
+
+        let (_tmp, state, listener) = wire_bridge_fixture();
+        let healthy = post_wire_bridge(&state, "owner-tok-secret", "allowed");
+        assert_eq!(healthy.status, 200, "{:?}", healthy.json_value());
+        assert_eq!(healthy.json_value().unwrap()["delivered"], true);
+        listener.accept().unwrap();
+        let path = state.route_files().primary();
+        let before = fs::read(&path).unwrap();
+        reserve_wire_bridge_recipient(&state);
+
+        for (token, sender_id) in [
+            ("peer-tok-secret", "allowed"),
+            ("owner-tok-secret", "denied"),
+        ] {
+            let (response, costs) = measure(|| post_wire_bridge(&state, token, sender_id));
+            assert_eq!(response.status, 403, "{:?}", response.json_value());
+            assert_eq!(costs.route_scans, 0);
+        }
+
+        let (response, costs) = measure(|| post_wire_bridge(&state, "owner-tok-secret", "allowed"));
+        let body = response.json_value().unwrap();
+        assert_eq!(response.status, 409, "{body}");
+        assert_eq!(body["code"], "unknown_session_protocol");
+        assert_eq!(costs.route_scans, 0);
+        assert_eq!(fs::read(path).unwrap(), before);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wire_bridge_protocol_refusal_rechecks_after_route_selection() {
+        use crate::discovery::cost_counters::measure;
+
+        let (_tmp, state, listener) = wire_bridge_fixture();
+        let path = state.route_files().primary();
+        let before = fs::read(&path).unwrap();
+        let selected = state.clone();
+        before_next_prompt_dispatch(move || reserve_wire_bridge_recipient(&selected));
+
+        let (response, costs) = measure(|| post_wire_bridge(&state, "owner-tok-secret", "allowed"));
+        let body = response.json_value().unwrap();
+        assert_eq!(response.status, 409, "{body}");
+        assert_eq!(body["code"], "unknown_session_protocol");
+        assert_eq!(costs.route_scans, 1, "only initial discovery may run");
+        assert_eq!(fs::read(path).unwrap(), before);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]
