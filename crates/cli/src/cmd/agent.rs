@@ -2231,12 +2231,22 @@ mod tests {
 
     #[test]
     fn composed_vendor_host_adapters_installs_the_interactive_session_registry() {
+        use fl_core::vendor_adapter::InteractiveSessionProtocol;
+
         let _ = composed_vendor_host_adapters();
         let installed = fl_hub::set_global_interactive_session_adapters(
             fl_core::vendor_adapter::InteractiveSessionRegistry::new(),
         );
+        assert_eq!(installed.vendors(), ["antigravity"]);
+        for (vendor, protocol) in [
+            ("codex", InteractiveSessionProtocol::AcpV1Stdio),
+            ("codex", InteractiveSessionProtocol::CodexAppServer),
+            ("antigravity", InteractiveSessionProtocol::CodexAppServer),
+        ] {
+            assert!(installed.lookup(vendor, protocol).is_none());
+        }
         let agy = installed
-            .lookup("antigravity")
+            .lookup("antigravity", InteractiveSessionProtocol::AcpV1Stdio)
             .expect("composition installed antigravity interactive session factory");
         assert_eq!(agy.vendor_id(), "antigravity");
         assert_eq!(

@@ -48,7 +48,9 @@ use ferrohost_adapter_claude::HostedClaudeAdapter;
 use ferrohost_adapter_codex::HostedCodexAdapter;
 use ferrohost_contracts::HostedPermissionFallback;
 use fl_core::permissions::{Transport, Vendor, VendorFacts, compile_posture};
-use fl_core::vendor_adapter::{CatalogRegistry, InteractiveSessionRegistry};
+use fl_core::vendor_adapter::{
+    CatalogRegistry, InteractiveSessionProtocol, InteractiveSessionRegistry,
+};
 use fl_core::{VendorAdapterError, VendorHostAdapterRegistry, VendorVersionRegistry};
 
 const CLAUDE_PERMISSION_FALLBACK: HostedPermissionFallback =
@@ -115,7 +117,10 @@ pub fn default_catalog_registry() -> CatalogRegistry {
 /// dependency-inverted installation into `fl-hub` at `fl-cli`.
 pub fn default_interactive_session_registry() -> InteractiveSessionRegistry {
     let registry = InteractiveSessionRegistry::new();
-    registry.register(Arc::new(AntigravityInteractiveSessionFactory::new()));
+    registry.register(
+        InteractiveSessionProtocol::AcpV1Stdio,
+        Arc::new(AntigravityInteractiveSessionFactory::new()),
+    );
     registry
 }
 

@@ -22,6 +22,8 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
+use crate::session_protocol::SessionProtocolKind;
+
 #[cfg(feature = "host-integrations")]
 pub use ferrohost_claude_session_maintenance::{
     ClaudeQueuedPromptEvidence, MAX_CLAUDE_TAIL_REPAIR_SCAN_BYTES,
@@ -163,11 +165,29 @@ impl VendorHostAdapterRegistry {
     }
 }
 
-/// Thread-safe dependency-injection registry mapping canonical vendor IDs to
+/// In-process protocol key for selecting an interactive session factory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum InteractiveSessionProtocol {
+    AcpV1Stdio,
+    CodexAppServer,
+}
+
+impl InteractiveSessionProtocol {
+    /// Translate a public session protocol into its interactive factory key, if any.
+    pub const fn from_session_protocol(protocol: SessionProtocolKind) -> Option<Self> {
+        match protocol {
+            SessionProtocolKind::Native => None,
+            SessionProtocolKind::AcpV1Stdio => Some(Self::AcpV1Stdio),
+        }
+    }
+}
+
+/// Thread-safe dependency-injection registry mapping canonical vendor IDs and protocols to
 /// [`InteractiveSessionFactory`] implementations composed at the application boundary (`fl-cli`).
 #[derive(Debug, Default)]
 pub struct InteractiveSessionRegistry {
-    factories: RwLock<BTreeMap<String, Arc<dyn InteractiveSessionFactory>>>,
+    factories:
+        RwLock<BTreeMap<(String, InteractiveSessionProtocol), Arc<dyn InteractiveSessionFactory>>>,
 }
 
 impl InteractiveSessionRegistry {
@@ -177,16 +197,32 @@ impl InteractiveSessionRegistry {
         }
     }
 
-    pub fn register(&self, factory: Arc<dyn InteractiveSessionFactory>) {
-        let key = factory.vendor_id().trim().to_ascii_lowercase();
+    pub fn register(
+        &self,
+        protocol: InteractiveSessionProtocol,
+        factory: Arc<dyn InteractiveSessionFactory>,
+    ) {
+        let vendor = factory.vendor_id().trim();
+        if vendor.is_empty() {
+            return;
+        }
+        let key = (vendor.to_ascii_lowercase(), protocol);
         self.factories
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(key, factory);
     }
 
-    pub fn lookup(&self, vendor_id: &str) -> Option<Arc<dyn InteractiveSessionFactory>> {
-        let key = vendor_id.trim().to_ascii_lowercase();
+    pub fn lookup(
+        &self,
+        vendor_id: &str,
+        protocol: InteractiveSessionProtocol,
+    ) -> Option<Arc<dyn InteractiveSessionFactory>> {
+        let vendor = vendor_id.trim();
+        if vendor.is_empty() {
+            return None;
+        }
+        let key = (vendor.to_ascii_lowercase(), protocol);
         self.factories
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -194,13 +230,30 @@ impl InteractiveSessionRegistry {
             .cloned()
     }
 
-    /// Canonical vendor IDs registered in this registry, ordered lexicographically.
+    /// Distinct canonical vendor IDs across all registered protocols, ordered lexicographically.
+    ///
+    /// A listed vendor may have registrations exclusively for protocols other than ACP.
+    /// Use [`Self::vendors_for`] to enumerate registrations for a specific protocol.
     pub fn vendors(&self) -> Vec<String> {
+        let mut vendors: Vec<_> = self
+            .factories
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .map(|(vendor, _)| vendor.clone())
+            .collect();
+        vendors.dedup();
+        vendors
+    }
+
+    /// Canonical vendor IDs registered for this protocol, ordered lexicographically.
+    pub fn vendors_for(&self, protocol: InteractiveSessionProtocol) -> Vec<String> {
         self.factories
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .keys()
-            .cloned()
+            .filter(|(_, registered)| *registered == protocol)
+            .map(|(vendor, _)| vendor.clone())
             .collect()
     }
 }
@@ -313,11 +366,14 @@ mod tests {
     }
 
     #[test]
-    fn interactive_session_registry_registers_looks_up_and_orders_vendors() {
+    fn interactive_session_registry_keys_factories_by_canonical_vendor_and_protocol() {
         use std::time::Duration;
 
+        use InteractiveOperationCapability::{Supported, Unproven, Unsupported};
+        use InteractiveSessionProtocol::{AcpV1Stdio, CodexAppServer};
+
         #[derive(Debug)]
-        struct DummyFactory(&'static str);
+        struct DummyFactory(&'static str, InteractiveOperationCapability);
 
         impl Adapter for DummyFactory {
             fn vendor_id(&self) -> &'static str {
@@ -354,7 +410,7 @@ mod tests {
                 InteractiveOperationSupport {
                     approvals: InteractiveOperationCapability::Supported,
                     interrupt: InteractiveOperationCapability::Supported,
-                    reset: InteractiveOperationCapability::Unsupported,
+                    reset: self.1,
                     compact: InteractiveOperationCapability::Unsupported,
                     thread_identity: InteractiveOperationCapability::Supported,
                     usage: InteractiveOperationCapability::Unproven,
@@ -362,23 +418,69 @@ mod tests {
             }
         }
 
-        let registry = InteractiveSessionRegistry::new();
-        assert!(registry.vendors().is_empty());
-        assert!(registry.lookup("antigravity").is_none());
+        let acp: Arc<dyn InteractiveSessionFactory> =
+            Arc::new(DummyFactory("  Quill  ", Unsupported));
+        let app_server: Arc<dyn InteractiveSessionFactory> =
+            Arc::new(DummyFactory("qUiLl", Supported));
 
-        registry.register(Arc::new(DummyFactory("zebra")));
-        registry.register(Arc::new(DummyFactory("  Antigravity  ")));
-        registry.register(Arc::new(DummyFactory("alpha")));
+        for order in [
+            [(AcpV1Stdio, &acp), (CodexAppServer, &app_server)],
+            [(CodexAppServer, &app_server), (AcpV1Stdio, &acp)],
+        ] {
+            let registry = InteractiveSessionRegistry::new();
+            assert!(registry.vendors().is_empty());
+            assert!(registry.lookup("quill", AcpV1Stdio).is_none());
 
-        assert_eq!(registry.vendors(), vec!["alpha", "antigravity", "zebra"]);
-        let found = registry
-            .lookup("  ANTIGRAVITY ")
-            .expect("case-insensitive trimmed lookup");
+            registry.register(AcpV1Stdio, Arc::new(DummyFactory("zebra", Unsupported)));
+            for (protocol, factory) in order {
+                registry.register(protocol, Arc::clone(factory));
+            }
+            registry.register(CodexAppServer, Arc::new(DummyFactory("alpha", Unproven)));
+
+            for blank in ["", "   "] {
+                for protocol in [AcpV1Stdio, CodexAppServer] {
+                    registry.register(protocol, Arc::new(DummyFactory(blank, Unsupported)));
+                    assert!(registry.lookup(blank, protocol).is_none());
+                }
+            }
+            assert_eq!(registry.vendors(), vec!["alpha", "quill", "zebra"]);
+            assert_eq!(registry.vendors_for(AcpV1Stdio), vec!["quill", "zebra"]);
+            assert_eq!(registry.vendors_for(CodexAppServer), vec!["alpha", "quill"]);
+            let found_acp = registry.lookup("QUILL", AcpV1Stdio).unwrap();
+            let found_app_server = registry.lookup("  QUILL ", CodexAppServer).unwrap();
+            assert!(Arc::ptr_eq(&found_acp, &acp));
+            assert!(Arc::ptr_eq(&found_app_server, &app_server));
+            assert_eq!(found_acp.operation_support().reset, Unsupported);
+            assert_eq!(found_app_server.operation_support().reset, Supported);
+            assert!(registry.lookup("alpha", AcpV1Stdio).is_none());
+            assert!(registry.lookup("zebra", CodexAppServer).is_none());
+            assert!(registry.lookup("missing", AcpV1Stdio).is_none());
+
+            let replacement: Arc<dyn InteractiveSessionFactory> =
+                Arc::new(DummyFactory(" quill ", Unproven));
+            registry.register(AcpV1Stdio, Arc::clone(&replacement));
+            assert!(Arc::ptr_eq(
+                &registry.lookup("quill", AcpV1Stdio).unwrap(),
+                &replacement
+            ));
+            assert!(Arc::ptr_eq(
+                &registry.lookup("quill", CodexAppServer).unwrap(),
+                &app_server
+            ));
+            assert_eq!(registry.vendors(), vec!["alpha", "quill", "zebra"]);
+        }
+    }
+
+    #[test]
+    fn only_acp_session_protocol_selects_an_interactive_registry_key() {
         assert_eq!(
-            found.operation_support().reset,
-            InteractiveOperationCapability::Unsupported
+            InteractiveSessionProtocol::from_session_protocol(SessionProtocolKind::Native),
+            None
         );
-        assert!(registry.lookup("missing").is_none());
+        assert_eq!(
+            InteractiveSessionProtocol::from_session_protocol(SessionProtocolKind::AcpV1Stdio),
+            Some(InteractiveSessionProtocol::AcpV1Stdio)
+        );
     }
 
     #[test]

@@ -1696,7 +1696,7 @@ mod tests {
     use fl_core::At;
     use fl_core::ferrowire::{MessageKind, MessageUrgency, SendWireArgs, WireAddress};
     use fl_core::store::MessageStore;
-    use fl_core::vendor_adapter::{Adapter, InteractiveSessionDriver};
+    use fl_core::vendor_adapter::{Adapter, InteractiveSessionDriver, InteractiveSessionProtocol};
     use fl_store::registry_authority::RegistryAuthorityGuard;
     use fl_wire::dispatcher::dispatch_to_route_with_status;
     use serde_json::{Value, json};
@@ -1731,7 +1731,10 @@ mod tests {
             ..Default::default()
         });
         let factory = Arc::new(factory);
-        state.acp_sessions.registry.register(factory.clone());
+        state
+            .acp_sessions
+            .registry
+            .register(InteractiveSessionProtocol::AcpV1Stdio, factory.clone());
         (home, state, factory)
     }
 
@@ -3537,7 +3540,10 @@ mod tests {
             ..Default::default()
         });
         let factory = InteractiveControlFactory::new(initial_permission, block_for_approval);
-        state.acp_sessions.registry.register(factory.clone());
+        state
+            .acp_sessions
+            .registry
+            .register(InteractiveSessionProtocol::AcpV1Stdio, factory.clone());
         (home, state, factory)
     }
 
@@ -8707,7 +8713,9 @@ mod tests {
 
         // Boot a cold Hub and run automatic reconcile_acp_sessions_at_boot (InteractiveResumeMode::Load).
         let cold = HubState::new(cold_config);
-        cold.acp_sessions.registry.register(factory.clone());
+        cold.acp_sessions
+            .registry
+            .register(InteractiveSessionProtocol::AcpV1Stdio, factory.clone());
         let _cold_ingress = WireIngress::start(&cold).unwrap();
         lifecycle::reconcile_acp_sessions_at_boot(&cold, std::slice::from_ref(&before_reboot));
 
@@ -11026,7 +11034,10 @@ mod tests {
             ..Default::default()
         });
         let factory = InteractiveControlFactory::with_vendor(ANTIGRAVITY_VENDOR, false, false);
-        state.acp_sessions.registry.register(factory.clone());
+        state
+            .acp_sessions
+            .registry
+            .register(InteractiveSessionProtocol::AcpV1Stdio, factory.clone());
         (home, state, factory)
     }
 

@@ -5,6 +5,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use fl_core::permissions::{LaunchPermission, SandboxChoice};
+#[cfg(test)]
+use fl_core::vendor_adapter::InteractiveSessionProtocol;
 use fl_core::vendor_adapter::{
     AdapterIdentityBinding, AdapterReadiness, AttachOrResumeRequest, InteractiveLaunchRequest,
     InteractivePendingPermission, InteractiveResumeMode, InteractiveResumeRequest,
@@ -737,10 +739,13 @@ impl HubState {
 
     pub(crate) fn acp_factory(&self, vendor: &str) -> Option<Arc<dyn InteractiveSessionFactory>> {
         #[cfg(test)]
-        if let Some(factory) = self.acp_sessions.registry.lookup(vendor) {
-            return Some(factory);
+        if !self.acp_sessions.registry.vendors().is_empty() {
+            return self
+                .acp_sessions
+                .registry
+                .lookup(vendor, InteractiveSessionProtocol::AcpV1Stdio);
         }
-        crate::global_interactive_session_adapters()?.lookup(vendor)
+        crate::acp_controls_api::lookup_acp_session_factory(vendor)
     }
 
     /// Return the per-session lock that serializes latest-record read/modify/write mutations to
@@ -1942,17 +1947,22 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc::{Receiver, Sender};
 
+    use fl_core::store::AgentRegistry;
     use fl_core::vendor_adapter::{
         Adapter, AdapterReadiness, InteractiveConfigAxis, InteractiveConfigOption,
         InteractiveOperationCapability, InteractiveOperationSupport, InteractivePendingPermission,
-        InteractiveSessionConfig, InteractiveUsageSnapshot, PermissionResponder,
-        PermissionResponse, SessionObserver, TurnDelivery, TurnDeliveryOutcome, TurnInterrupt,
-        TurnReconciliation, TurnRequest, VendorAdapterError,
+        InteractiveSessionConfig, InteractiveSessionRegistry, InteractiveUsageSnapshot,
+        PermissionResponder, PermissionResponse, SessionObserver, TurnDelivery,
+        TurnDeliveryOutcome, TurnInterrupt, TurnReconciliation, TurnRequest, VendorAdapterError,
     };
     use fl_core::{AcpOperation, AcpProfileFingerprint, ConformanceState, OperationEvidence};
+    use fl_wire::identity::VendorRoute;
+    use serde_json::{Value, json};
     use tempfile::TempDir;
 
     use super::*;
+    use crate::acp_controls_api::TestInteractiveSessionRegistry;
+    use crate::api::{HttpRequest, HttpResponse, handle_http_request};
     use crate::lifecycle::{
         self, AcpPermissionFenceKey, AcpUncertainPermissionFence, Caller,
         MAX_ACP_PERMISSION_FENCE_DETAIL_BYTES, MAX_ACP_UNCERTAIN_PERMISSION_FENCES, STATUS_RUNNING,
@@ -1963,6 +1973,18 @@ pub(crate) mod tests {
     const VENDOR: &str = "claude";
     const HOSTED_ID: &str = "claude:acp-test";
     const NATIVE_ID: &str = "disposable-fake-id";
+    const OWNER_TOKEN: &str = "test-acp-owner";
+    const CODEX_HOSTED_ID: &str = "codex:acp-test";
+    const PROTOCOL_ORDERS: [[InteractiveSessionProtocol; 2]; 2] = [
+        [
+            InteractiveSessionProtocol::AcpV1Stdio,
+            InteractiveSessionProtocol::CodexAppServer,
+        ],
+        [
+            InteractiveSessionProtocol::CodexAppServer,
+            InteractiveSessionProtocol::AcpV1Stdio,
+        ],
+    ];
 
     #[test]
     fn production_admission_requires_proven_exact_active_profile() {
@@ -2014,6 +2036,9 @@ pub(crate) mod tests {
     #[derive(Debug, Default)]
     pub(crate) struct FakeFactory {
         vendor: Option<&'static str>,
+        // Registry advertisements can vary in case and whitespace. Driver identity is canonical.
+        registry_vendor_alias: Option<&'static str>,
+        advertised_support: Option<InteractiveOperationSupport>,
         pub(crate) launches: Mutex<Vec<InteractiveLaunchRequest>>,
         pub(crate) resumes: Mutex<Vec<InteractiveResumeRequest>>,
         pub(crate) allow_resume: Arc<AtomicBool>,
@@ -2041,7 +2066,7 @@ pub(crate) mod tests {
             binding: AdapterIdentityBinding,
         ) -> Arc<dyn InteractiveSessionDriver> {
             Arc::new(FakeDriver {
-                vendor: self.vendor_id(),
+                vendor: self.vendor.unwrap_or(VENDOR),
                 binding,
                 fail_close: self.fail_close.clone(),
                 closes: self.closes.clone(),
@@ -2058,7 +2083,7 @@ pub(crate) mod tests {
 
     impl Adapter for FakeFactory {
         fn vendor_id(&self) -> &'static str {
-            self.vendor.unwrap_or(VENDOR)
+            self.registry_vendor_alias.or(self.vendor).unwrap_or(VENDOR)
         }
     }
 
@@ -2088,7 +2113,7 @@ pub(crate) mod tests {
         }
 
         fn operation_support(&self) -> InteractiveOperationSupport {
-            support()
+            self.advertised_support.unwrap_or_else(support)
         }
     }
 
@@ -2315,6 +2340,7 @@ pub(crate) mod tests {
                 repo_root: home.path().into(),
                 store_path: home.path().join("store.redb"),
                 home_override: Some(home.path().into()),
+                owner_token: Some(OWNER_TOKEN.into()),
                 ..crate::HubServerConfig::default()
             });
             state.set_acp_wire_socket(Some(home.path().join("hub-acp.sock")));
@@ -2322,12 +2348,25 @@ pub(crate) mod tests {
                 config_store: Some(state.config.store_path.clone()),
                 ..FakeFactory::default()
             });
-            state.acp_sessions.registry.register(factory.clone());
+            state
+                .acp_sessions
+                .registry
+                .register(InteractiveSessionProtocol::AcpV1Stdio, factory.clone());
             Self {
                 home,
                 state,
                 factory,
             }
+        }
+
+        fn into_cold_hub(self) -> (TempDir, HubState) {
+            let config = self.state.config.clone();
+            let socket = self.state.acp_wire_socket();
+            drop(self.state);
+
+            let cold = HubState::new(config);
+            cold.set_acp_wire_socket(socket);
+            (self.home, cold)
         }
 
         fn opt_in(&self) {
@@ -2377,29 +2416,492 @@ pub(crate) mod tests {
             .unwrap()
     }
 
+    fn owner_request(method: &str, path: &str) -> HttpRequest {
+        HttpRequest::new(method, path).with_header("Authorization", format!("Bearer {OWNER_TOKEN}"))
+    }
+
+    fn response_json(response: HttpResponse, status: u16) -> Value {
+        let body = response.json_value().unwrap();
+        assert_eq!(response.status, status, "{body}");
+        body
+    }
+
+    fn spin_up_http(state: &HubState, body: &Value) -> HttpResponse {
+        handle_http_request(
+            state,
+            &owner_request("POST", "/api/v1/sessions/spin-up").with_json_body(body),
+        )
+    }
+
+    fn assert_no_factory_attempts(factory: &FakeFactory) {
+        assert!(factory.launches.lock().unwrap().is_empty());
+        assert!(factory.resumes.lock().unwrap().is_empty());
+    }
+
+    fn assert_no_persisted_session(state: &HubState) {
+        let store = state.open_store().unwrap();
+        assert!(lifecycle::list_hosted_sessions(&*store).unwrap().is_empty());
+        assert!(store.list_agents(None, true).unwrap().is_empty());
+        assert!(state.route_files().load().entries.is_empty());
+    }
+
     #[test]
-    fn opt_in_and_factory_checks_precede_launch() {
+    fn acp_spin_up_http_requires_the_selected_pair_and_explicit_opt_in() {
         let fx = Fixture::new();
-        assert_eq!(
-            SpinUpRequest::default().session_protocol,
-            SessionProtocolKind::Native
+        let antigravity = Arc::new(FakeFactory::with_vendor("antigravity"));
+        let codex_app_server = Arc::new(FakeFactory::with_vendor("codex"));
+        let registry = &fx.state.acp_sessions.registry;
+        registry.register(InteractiveSessionProtocol::AcpV1Stdio, antigravity.clone());
+        registry.register(
+            InteractiveSessionProtocol::CodexAppServer,
+            codex_app_server.clone(),
         );
-        assert!(matches!(
-            fx.spin_up(VENDOR),
-            Err(LifecycleError::ProtocolConflict {
-                code: "acp_opt_in_disabled",
-                ..
-            })
-        ));
+
+        let request = serde_json::to_value(fx.request("antigravity")).unwrap();
+        let body = response_json(spin_up_http(&fx.state, &request), 409);
+        assert_eq!(body["code"], "acp_opt_in_disabled");
+        assert_no_persisted_session(&fx.state);
+
         fx.opt_in();
-        assert!(matches!(
-            fx.spin_up("codex"),
-            Err(LifecycleError::ProtocolConflict {
-                code: "acp_vendor_unsupported",
-                ..
-            })
-        ));
-        assert!(fx.factory.launches.lock().unwrap().is_empty());
+        for vendor in ["codex", "unregistered-vendor"] {
+            let request = serde_json::to_value(fx.request(vendor)).unwrap();
+            let body = response_json(spin_up_http(&fx.state, &request), 409);
+            assert_eq!(body["code"], "acp_vendor_unsupported", "{vendor}");
+            assert_no_persisted_session(&fx.state);
+        }
+
+        let mut request = serde_json::to_value(fx.request("codex")).unwrap();
+        for protocol in ["codex_app_server", "unknown_protocol"] {
+            request["session_protocol"] = json!(protocol);
+            let body = response_json(spin_up_http(&fx.state, &request), 400);
+            let error = body["error"].as_str().unwrap();
+            assert!(error.contains("unknown variant"), "{error}");
+            assert!(error.contains(protocol), "{error}");
+            assert!(body.get("code").is_none());
+            assert_no_persisted_session(&fx.state);
+        }
+        for factory in [&fx.factory, &antigravity, &codex_app_server] {
+            assert_no_factory_attempts(factory);
+        }
+
+        let request = serde_json::to_value(fx.request("antigravity")).unwrap();
+        let body = response_json(spin_up_http(&fx.state, &request), 200);
+        assert_eq!(body["session_id"], "antigravity:acp-test");
+        assert_eq!(body["status"], STATUS_RUNNING);
+        let store = fx.state.open_store().unwrap();
+        let records = lifecycle::list_hosted_sessions(&*store).unwrap();
+        let [saved] = records.as_slice() else {
+            panic!("expected one persisted session, got {records:?}");
+        };
+        assert_eq!(saved.session_id, "antigravity:acp-test");
+        assert_eq!(saved.session_protocol, SessionProtocolKind::AcpV1Stdio);
+        assert_eq!(saved.acp_session_id.as_deref(), Some(NATIVE_ID));
+        assert_eq!(saved.status, STATUS_RUNNING);
+        assert!(saved.tmux_target.is_none());
+        let agents = store.list_agents(None, true).unwrap();
+        assert_eq!(agents.len(), 1);
+        let routes = fx.state.route_files().load();
+        assert_eq!(routes.entries.len(), 1);
+        let route = routes.get("acp-test").unwrap();
+        assert!(route.explicit);
+        assert_eq!(
+            route.route,
+            VendorRoute::HubManaged {
+                vendor: "antigravity".into(),
+                hosted_id: saved.session_id.clone(),
+                session_protocol: SessionProtocolKind::AcpV1Stdio,
+                hub_socket_path: fx.state.acp_wire_socket().unwrap(),
+                native_session_id: NATIVE_ID.into(),
+                generation: saved.acp_generation.unwrap(),
+            }
+        );
+        let launches = antigravity.launches.lock().unwrap();
+        let [launch] = launches.as_slice() else {
+            panic!("expected one ACP launch, got {launches:?}");
+        };
+        assert_eq!(launch.binding.host_session, saved.session_id);
+        assert_eq!(Some(launch.binding.generation), saved.acp_generation);
+        assert_eq!(launch.binding.agent_id, agents[0].id.as_str());
+        assert!(antigravity.resumes.lock().unwrap().is_empty());
+        assert_no_factory_attempts(&fx.factory);
+        assert_no_factory_attempts(&codex_app_server);
+    }
+
+    #[test]
+    fn native_spin_up_http_stays_native_with_acp_opt_in_enabled() {
+        let fx = Fixture::new();
+        let non_acp_factory = Arc::new(FakeFactory::with_vendor(VENDOR));
+        fx.state.acp_sessions.registry.register(
+            InteractiveSessionProtocol::CodexAppServer,
+            non_acp_factory.clone(),
+        );
+        fx.opt_in();
+        assert!(fx.state.acp_factory(VENDOR).is_some());
+        for (persona, protocol) in [
+            ("native-default", None),
+            ("native-explicit", Some("native")),
+        ] {
+            let mut request = serde_json::to_value(fx.request(VENDOR)).unwrap();
+            request["persona"] = json!(persona);
+            if let Some(protocol) = protocol {
+                request["session_protocol"] = json!(protocol);
+            } else {
+                request.as_object_mut().unwrap().remove("session_protocol");
+            }
+            let response = response_json(spin_up_http(&fx.state, &request), 200);
+            assert_eq!(response["session_id"], format!("{VENDOR}:{persona}"));
+            assert!(response["tmux_target"].as_str().is_some());
+        }
+
+        let store = fx.state.open_store().unwrap();
+        let records = lifecycle::list_hosted_sessions(&*store).unwrap();
+        assert_eq!(records.len(), 2);
+        for (record, persona) in records.iter().zip(["native-default", "native-explicit"]) {
+            assert_eq!(record.session_id, format!("{VENDOR}:{persona}"));
+            assert_eq!(record.session_protocol, SessionProtocolKind::Native);
+            assert!(record.tmux_target.is_some());
+            assert!(record.acp_session_id.is_none());
+            assert!(record.acp_generation.is_none());
+            assert!(record.acp_profile_fingerprint.is_none());
+            assert!(record.acp_assignment.is_none());
+        }
+        assert_eq!(store.list_agents(None, true).unwrap().len(), 2);
+        assert!(fx.state.route_files().load().entries.is_empty());
+        assert_no_factory_attempts(&fx.factory);
+        assert_no_factory_attempts(&non_acp_factory);
+    }
+
+    #[test]
+    fn acp_factory_respects_scoped_registries_even_when_the_pair_is_missing() {
+        let fx = Fixture::new();
+        let empty = HubState::new(fx.state.config.clone());
+        let local_only = HubState::new(fx.state.config.clone());
+        let acp: Arc<dyn InteractiveSessionFactory> = Arc::new(FakeFactory::with_vendor("codex"));
+        let app_server = Arc::new(FakeFactory::with_vendor("codex"));
+        local_only.acp_sessions.registry.register(
+            InteractiveSessionProtocol::CodexAppServer,
+            app_server.clone(),
+        );
+
+        let thread_registry = InteractiveSessionRegistry::new();
+        thread_registry.register(InteractiveSessionProtocol::AcpV1Stdio, acp.clone());
+        let _thread_acp = TestInteractiveSessionRegistry::install(thread_registry);
+        let available = empty
+            .acp_factory(" CoDeX ")
+            .expect("thread-local ACP factory");
+        assert!(Arc::ptr_eq(&available, &acp));
+        assert!(local_only.acp_factory("codex").is_none());
+
+        let app_server_only = InteractiveSessionRegistry::new();
+        app_server_only.register(InteractiveSessionProtocol::CodexAppServer, app_server);
+        {
+            let _thread_app_server = TestInteractiveSessionRegistry::install(app_server_only);
+            assert!(empty.acp_factory("codex").is_none());
+        }
+        assert!(Arc::ptr_eq(&empty.acp_factory("codex").unwrap(), &acp));
+    }
+
+    fn only_hosted_record(state: &HubState) -> HostedSessionRecord {
+        let store = state.open_store().unwrap();
+        let mut records = lifecycle::list_hosted_sessions(&*store).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(store.list_agents(None, true).unwrap().len(), 1);
+        records.pop().unwrap()
+    }
+
+    fn assert_exact_codex_acp_route(state: &HubState, saved: &HostedSessionRecord) {
+        let routes = state.route_files().load();
+        assert_eq!(routes.entries.len(), 1);
+        let route = routes.get("acp-test").unwrap();
+        assert!(route.explicit);
+        assert_eq!(
+            route.route,
+            VendorRoute::HubManaged {
+                vendor: "codex".into(),
+                hosted_id: CODEX_HOSTED_ID.into(),
+                session_protocol: SessionProtocolKind::AcpV1Stdio,
+                hub_socket_path: state.acp_wire_socket().unwrap(),
+                native_session_id: NATIVE_ID.into(),
+                generation: saved.acp_generation.unwrap(),
+            }
+        );
+    }
+
+    #[test]
+    fn acp_http_launch_and_boot_resume_select_only_acp_in_both_registration_orders() {
+        for order in PROTOCOL_ORDERS {
+            let fx = Fixture::new();
+            let acp = Arc::new(FakeFactory {
+                registry_vendor_alias: Some(" CoDeX "),
+                ..FakeFactory::with_vendor("codex")
+            });
+            let app_server = Arc::new(FakeFactory::with_vendor("cOdEx"));
+            acp.allow_resume.store(true, Ordering::SeqCst);
+            app_server.allow_resume.store(true, Ordering::SeqCst);
+            let register = |state: &HubState| {
+                for protocol in order {
+                    let factory = match protocol {
+                        InteractiveSessionProtocol::AcpV1Stdio => &acp,
+                        InteractiveSessionProtocol::CodexAppServer => &app_server,
+                    };
+                    state
+                        .acp_sessions
+                        .registry
+                        .register(protocol, factory.clone());
+                }
+            };
+            register(&fx.state);
+            fx.opt_in();
+
+            let request = serde_json::to_value(fx.request(" CODEX ")).unwrap();
+            let body = response_json(spin_up_http(&fx.state, &request), 200);
+            assert_eq!(body["session_id"], CODEX_HOSTED_ID);
+            assert_eq!(body["status"], STATUS_RUNNING);
+            let saved = only_hosted_record(&fx.state);
+            assert_eq!(saved.session_id, CODEX_HOSTED_ID);
+            assert_eq!(saved.vendor, "codex");
+            assert_eq!(saved.session_protocol, SessionProtocolKind::AcpV1Stdio);
+            assert_eq!(saved.acp_session_id.as_deref(), Some(NATIVE_ID));
+            assert_eq!(saved.vendor_session_id.as_deref(), Some(NATIVE_ID));
+            assert_eq!(saved.status, STATUS_RUNNING);
+            assert!(saved.tmux_target.is_none());
+            assert_exact_codex_acp_route(&fx.state, &saved);
+            let initial_routes = fx.state.route_files().load().entries;
+            let binding = fx.state.acp_driver(CODEX_HOSTED_ID).unwrap().binding();
+            assert_eq!(binding.host_session, saved.session_id);
+            assert_eq!(Some(binding.generation), saved.acp_generation);
+            let agent = fx
+                .state
+                .open_store()
+                .unwrap()
+                .agent_by_name("acp-test")
+                .unwrap()
+                .unwrap();
+            assert_eq!(binding.agent_id, agent.id.as_str());
+            {
+                let launches = acp.launches.lock().unwrap();
+                let [launch] = launches.as_slice() else {
+                    panic!("expected one ACP launch, got {launches:?}");
+                };
+                assert_eq!(
+                    launch.binding.clone().with_vendor_session_id(NATIVE_ID),
+                    binding
+                );
+            }
+            assert!(acp.resumes.lock().unwrap().is_empty());
+            assert_no_factory_attempts(&app_server);
+
+            let (_home, cold) = fx.into_cold_hub();
+            register(&cold);
+            assert!(cold.acp_driver(CODEX_HOSTED_ID).is_none());
+            lifecycle::reconcile_acp_sessions_at_boot(&cold, std::slice::from_ref(&saved));
+
+            assert_eq!(cold.acp_driver(CODEX_HOSTED_ID).unwrap().binding(), binding);
+            {
+                let resumes = acp.resumes.lock().unwrap();
+                let [resume] = resumes.as_slice() else {
+                    panic!("expected one ACP resume, got {resumes:?}");
+                };
+                assert_eq!(resume.mode, InteractiveResumeMode::Load);
+                assert_eq!(resume.request.binding, binding);
+                assert_eq!(resume.request.vendor_session_id, NATIVE_ID);
+            }
+            assert_eq!(acp.launches.lock().unwrap().len(), 1);
+            assert_no_factory_attempts(&app_server);
+            let resumed = only_hosted_record(&cold);
+            assert_eq!(cold.route_files().load().entries, initial_routes);
+            assert_eq!(
+                resumed,
+                HostedSessionRecord {
+                    updated_at_ms: resumed.updated_at_ms,
+                    ..saved
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn acp_http_restart_and_boot_refuse_codex_app_server_for_the_exact_saved_session() {
+        for mode in [InteractiveResumeMode::Resume, InteractiveResumeMode::Load] {
+            let fx = Fixture::new();
+            let seed_factory = Arc::new(FakeFactory::with_vendor("codex"));
+            fx.state
+                .acp_sessions
+                .registry
+                .register(InteractiveSessionProtocol::AcpV1Stdio, seed_factory.clone());
+            fx.opt_in();
+            let launched = fx.spin_up("codex").unwrap();
+            assert_eq!(launched.session_id, CODEX_HOSTED_ID);
+            let saved = only_hosted_record(&fx.state);
+            assert_eq!(saved.status, STATUS_RUNNING);
+            assert_eq!(saved.session_protocol, SessionProtocolKind::AcpV1Stdio);
+            assert_eq!(saved.acp_session_id.as_deref(), Some(NATIVE_ID));
+            assert_exact_codex_acp_route(&fx.state, &saved);
+            let routes = fx.state.route_files().load().entries;
+
+            let (_home, cold) = fx.into_cold_hub();
+            let wrong_factory = Arc::new(FakeFactory::with_vendor("codex"));
+            wrong_factory.allow_resume.store(true, Ordering::SeqCst);
+            cold.acp_sessions.registry.register(
+                InteractiveSessionProtocol::CodexAppServer,
+                wrong_factory.clone(),
+            );
+
+            let expected_error = conflict(
+                "acp_vendor_unsupported",
+                "The Hub has no ACP driver factory for this vendor",
+            )
+            .to_string();
+            match mode {
+                InteractiveResumeMode::Resume => {
+                    let response = handle_http_request(
+                        &cold,
+                        &owner_request("POST", "/api/v1/hosted-sessions/codex:acp-test/restart"),
+                    );
+                    let body = response_json(response, 409);
+                    assert_eq!(body["code"], "acp_vendor_unsupported");
+                    assert_eq!(body["error"], expected_error);
+                }
+                InteractiveResumeMode::Load => {
+                    lifecycle::reconcile_acp_sessions_at_boot(&cold, std::slice::from_ref(&saved));
+                }
+            }
+
+            assert_no_factory_attempts(&wrong_factory);
+            assert_eq!(seed_factory.launches.lock().unwrap().len(), 1);
+            assert!(seed_factory.resumes.lock().unwrap().is_empty());
+            assert!(cold.acp_driver(CODEX_HOSTED_ID).is_none());
+            assert_eq!(cold.route_files().load().entries, routes);
+            let stopped = only_hosted_record(&cold);
+            assert_eq!(
+                stopped,
+                HostedSessionRecord {
+                    status: STATUS_STOPPED.into(),
+                    stop_reason: Some("acp_vendor_unsupported".into()),
+                    launch_prerequisite_detail: Some(expected_error),
+                    updated_at_ms: stopped.updated_at_ms,
+                    ..saved
+                },
+                "{mode:?}"
+            );
+        }
+    }
+
+    fn assert_codex_acp_capabilities(fx: &Fixture, support: Option<InteractiveOperationSupport>) {
+        use crate::runtime_matrix::{ProbeInputs, QuotaSource, build_matrix};
+
+        let matrix = build_matrix(
+            &ProbeInputs {
+                path_env: String::new(),
+                home: Some(fx.home.path().into()),
+                sessions: Vec::new(),
+                vault: Ok(Vec::new()),
+                local_engines: Vec::new(),
+                now_ms: 0,
+                home_override: Some(fx.home.path().into()),
+                quota_source: QuotaSource::NONE,
+                quota_budget: Duration::ZERO,
+                quota_cache: Arc::default(),
+            },
+            Some("vendors"),
+        )
+        .unwrap();
+        let codex = matrix
+            .vendors
+            .iter()
+            .find(|vendor| vendor.id == "codex")
+            .unwrap();
+        assert_eq!(codex.acp_supported, support.is_some());
+        assert_eq!(codex.acp_operation_support, support);
+        assert!(!codex.acp_production_admitted);
+        assert!(!codex.acp_admission.production_admitted);
+        if support.is_none() {
+            assert_eq!(codex.acp_admission.state, ConformanceState::Unproven);
+            assert_eq!(
+                codex.acp_admission.operations.len(),
+                AcpOperation::ALL.len()
+            );
+            assert!(
+                codex
+                    .acp_admission
+                    .operations
+                    .iter()
+                    .all(|operation| operation.state == ConformanceState::Unproven)
+            );
+        }
+
+        let response = handle_http_request(&fx.state, &owner_request("GET", "/api/v1/vendors"));
+        let body = response_json(response, 200);
+        let codex = body["vendors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|vendor| vendor["id"] == "codex")
+            .unwrap();
+        assert_eq!(codex["acp_supported"], support.is_some());
+        assert_eq!(codex["acp_operation_support"], json!(support));
+        assert_eq!(codex["acp_production_admitted"], false);
+    }
+
+    #[test]
+    fn acp_capabilities_ignore_codex_app_server_in_both_registration_orders() {
+        let _catalogs = crate::vendors_api::TestCatalogRegistry::install_defaults();
+        let acp = Arc::new(FakeFactory::with_vendor(" CoDeX "));
+        let codex_app_server = Arc::new(FakeFactory {
+            advertised_support: Some(InteractiveOperationSupport {
+                reset: InteractiveOperationCapability::Supported,
+                compact: InteractiveOperationCapability::Supported,
+                ..support()
+            }),
+            ..FakeFactory::with_vendor("cOdEx")
+        });
+        let acp_factory: Arc<dyn InteractiveSessionFactory> = acp.clone();
+        let app_server_factory: Arc<dyn InteractiveSessionFactory> = codex_app_server.clone();
+        assert_ne!(
+            acp.operation_support(),
+            codex_app_server.operation_support()
+        );
+        for order in PROTOCOL_ORDERS {
+            let fx = Fixture::new();
+            let scoped_registry = InteractiveSessionRegistry::new();
+            let hub_registry = &fx.state.acp_sessions.registry;
+            for protocol in order {
+                let factory = match protocol {
+                    InteractiveSessionProtocol::AcpV1Stdio => &acp_factory,
+                    InteractiveSessionProtocol::CodexAppServer => &app_server_factory,
+                };
+                scoped_registry.register(protocol, factory.clone());
+                hub_registry.register(protocol, factory.clone());
+            }
+            assert_eq!(scoped_registry.vendors(), ["codex"]);
+            let _interactive = TestInteractiveSessionRegistry::install(scoped_registry);
+            assert_codex_acp_capabilities(&fx, Some(acp.operation_support()));
+            assert_eq!(hub_registry.vendors(), ["claude", "codex"]);
+            assert!(Arc::ptr_eq(
+                &hub_registry
+                    .lookup(" cOdEX ", InteractiveSessionProtocol::CodexAppServer)
+                    .unwrap(),
+                &app_server_factory
+            ));
+            let found = fx.state.acp_factory(" CoDex ").unwrap();
+            assert!(Arc::ptr_eq(&found, &acp_factory));
+            assert_eq!(found.operation_support(), acp.operation_support());
+        }
+
+        let fx = Fixture::new();
+        let scoped_registry = InteractiveSessionRegistry::new();
+        for registry in [&scoped_registry, &fx.state.acp_sessions.registry] {
+            registry.register(
+                InteractiveSessionProtocol::CodexAppServer,
+                app_server_factory.clone(),
+            );
+        }
+        let _interactive = TestInteractiveSessionRegistry::install(scoped_registry);
+        assert_codex_acp_capabilities(&fx, None);
+        assert!(fx.state.acp_factory("codex").is_none());
+        assert_no_factory_attempts(&acp);
+        assert_no_factory_attempts(&codex_app_server);
+        assert_no_persisted_session(&fx.state);
     }
 
     #[test]
@@ -2423,7 +2925,9 @@ pub(crate) mod tests {
 
         let cold = HubState::new(fx.state.config.clone());
         cold.set_acp_wire_socket(Some(fx.home.path().join("new-hub-acp.sock")));
-        cold.acp_sessions.registry.register(fx.factory.clone());
+        cold.acp_sessions
+            .registry
+            .register(InteractiveSessionProtocol::AcpV1Stdio, fx.factory.clone());
         lifecycle::reconcile_acp_sessions_at_boot(&cold, std::slice::from_ref(&launched));
         let stopped = record(&cold);
         assert_eq!(stopped.status, STATUS_STOPPED);
@@ -2539,7 +3043,9 @@ pub(crate) mod tests {
 
         let cold = HubState::new(fx.state.config.clone());
         cold.set_acp_wire_socket(Some(fx.home.path().join("new-hub-acp.sock")));
-        cold.acp_sessions.registry.register(fx.factory.clone());
+        cold.acp_sessions
+            .registry
+            .register(InteractiveSessionProtocol::AcpV1Stdio, fx.factory.clone());
         lifecycle::reconcile_acp_sessions_at_boot(&cold, std::slice::from_ref(&pending));
 
         let attempts = fx.factory.resumes.lock().unwrap();
@@ -3248,7 +3754,9 @@ pub(crate) mod tests {
         fx.factory.allow_resume.store(true, Ordering::SeqCst);
         let cold = HubState::new(fx.state.config.clone());
         cold.set_acp_wire_socket(Some(fx.home.path().join("reboot-hub-acp.sock")));
-        cold.acp_sessions.registry.register(fx.factory.clone());
+        cold.acp_sessions
+            .registry
+            .register(InteractiveSessionProtocol::AcpV1Stdio, fx.factory.clone());
 
         lifecycle::reconcile_acp_sessions_at_boot(&cold, std::slice::from_ref(&before_reboot));
 

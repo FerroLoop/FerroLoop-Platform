@@ -358,8 +358,8 @@ mod tests {
         AcpProcessControl, AcpReadWaiter, AcpTransport, NonBlockingAcpReader, TryReadStatus,
     };
     use fl_core::vendor_adapter::{
-        AttachOrResumeRequest, PendingPermission, PermissionDecision, PermissionWriteDisposition,
-        TurnRequest,
+        AttachOrResumeRequest, InteractiveSessionProtocol, PendingPermission, PermissionDecision,
+        PermissionWriteDisposition, TurnRequest,
     };
     use serde_json::{Value, json};
 
@@ -737,9 +737,24 @@ mod tests {
         assert_eq!(registry.vendors(), vec!["antigravity"]);
 
         let factory = registry
-            .lookup("ANTIGRAVITY")
+            .lookup("ANTIGRAVITY", InteractiveSessionProtocol::AcpV1Stdio)
             .expect("antigravity interactive session factory");
         assert_eq!(factory.vendor_id(), "antigravity");
+        assert!(
+            registry
+                .lookup("antigravity", InteractiveSessionProtocol::CodexAppServer)
+                .is_none()
+        );
+        assert!(
+            registry
+                .lookup("codex", InteractiveSessionProtocol::AcpV1Stdio)
+                .is_none()
+        );
+        assert!(
+            registry
+                .lookup("codex", InteractiveSessionProtocol::CodexAppServer)
+                .is_none()
+        );
 
         let support = factory.operation_support();
         assert_eq!(support.approvals, InteractiveOperationCapability::Supported);
