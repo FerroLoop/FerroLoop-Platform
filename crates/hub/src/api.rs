@@ -2678,12 +2678,28 @@ fn handle_post_wire_send(
         let Some(mut entry) = routes.get(&rcpt.recipient_name).cloned() else {
             continue;
         };
-        if scan_started.is_none() && crate::lifecycle::undeliverable(&entry.route).is_some() {
-            // Nothing was sent on the saved route: the session may have been replaced since it
-            // was saved, so scan once and push on the route the scan found, if any.
-            scan_routes_once(&mut routes, home, &mut scan_started);
-            if let Some(fresh) = routes.get(&rcpt.recipient_name).cloned() {
-                entry = fresh;
+        if scan_started.is_none() {
+            // The liveness probe itself can connect to the Host. Leave reserved receipts
+            // pending before that probe, as the push guard does at delivery time.
+            if !state.open_store().is_ok_and(|store| {
+                matches!(
+                    fl_wire::hub_managed::native_route_reserved(
+                        &*store,
+                        &rcpt.recipient_name,
+                        &entry.route,
+                    ),
+                    Ok(false)
+                )
+            }) {
+                continue;
+            }
+            if crate::lifecycle::undeliverable(&entry.route).is_some() {
+                // Nothing was sent on the saved route: the session may have been replaced since it
+                // was saved, so scan once and push on the route the scan found, if any.
+                scan_routes_once(&mut routes, home, &mut scan_started);
+                if let Some(fresh) = routes.get(&rcpt.recipient_name).cloned() {
+                    entry = fresh;
+                }
             }
         }
         if msg.to.is_direct() {

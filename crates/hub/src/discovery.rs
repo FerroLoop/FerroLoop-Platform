@@ -774,7 +774,9 @@ fn save_changed_route_scan(
         None
     } else if let Some(state) = files.workspace {
         let reserved = (|| {
-            let store = state.try_open_lifecycle_store().ok()?;
+            // No caller store is held on this path. Wait for concurrent readers
+            // so a healthy discovery is not lost during boot publication.
+            let store = state.open_store().ok()?;
             let authority = RegistryAuthorityGuard::acquire(&store, false).ok()?;
             let names = crate::lifecycle::unknown_protocol_personas(&*store).ok()?;
             Some((authority, names))

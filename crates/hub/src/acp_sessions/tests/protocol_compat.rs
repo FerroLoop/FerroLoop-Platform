@@ -826,33 +826,12 @@ fn operator_prompt_rechecks_reservation_before_initial_rediscovery() {
 #[cfg(unix)]
 fn assert_prompt_protocol_blocks_host_preflight(fresh: bool) {
     use std::cell::Cell;
-    use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::net::UnixListener;
     use std::rc::Rc;
 
     use crate::discovery::cost_counters::ROUTE_SCANS;
 
     let fx = private_fixture();
-    let socket_path = fx.home.path().join("test-lifecycle-host.sock");
-    let listener = UnixListener::bind(&socket_path).unwrap();
-    std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let token_path = socket_path.with_extension("sock.token");
-    std::fs::write(&token_path, [7_u8; 32]).unwrap();
-    std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let route_path = fx.state.route_files().primary();
-    let mut routes = RouteTable::default();
-    routes.upsert_explicit(
-        PERSONA,
-        VendorRoute::Muse {
-            session_id: "preflight-session".into(),
-            cwd: None,
-            tmux_target: Some("Preflight:muse".into()),
-            tmux_pane: None,
-        },
-        fl_exec::stamp::now(),
-    );
-    routes.save(Some(&route_path)).unwrap();
+    let (listener, route_path) = saved_host_preflight_route(&fx);
     if fresh {
         crate::discovery::note_route_file_scan(fx.state.route_files(), std::time::Instant::now());
     }
@@ -900,4 +879,106 @@ fn assert_prompt_protocol_blocks_host_preflight(fresh: bool) {
     assert_eq!(std::fs::read(route_path).unwrap(), route_bytes);
     assert!(fx.state.queued_session_keys().is_empty());
     assert_http_conflict(response);
+}
+
+#[cfg(unix)]
+fn saved_host_preflight_route(
+    fx: &Fixture,
+) -> (std::os::unix::net::UnixListener, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    let socket_path = fx.home.path().join("test-lifecycle-host.sock");
+    let listener = UnixListener::bind(&socket_path).unwrap();
+    std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let token_path = socket_path.with_extension("sock.token");
+    std::fs::write(&token_path, [7_u8; 32]).unwrap();
+    std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let route_path = fx.state.route_files().primary();
+    let mut routes = RouteTable::default();
+    routes.upsert_explicit(
+        PERSONA,
+        VendorRoute::Muse {
+            session_id: "preflight-session".into(),
+            cwd: None,
+            tmux_target: Some("Preflight:muse".into()),
+            tmux_pane: None,
+        },
+        fl_exec::stamp::now(),
+    );
+    routes.save(Some(&route_path)).unwrap();
+    (listener, route_path)
+}
+
+#[cfg(unix)]
+#[test]
+fn inline_wire_send_skips_host_liveness_for_reserved_protocol() {
+    use fl_core::agent::{AgentRole, RegisterAgentArgs};
+    use fl_core::ferrowire::WireMessage;
+    use fl_core::store::MessageStore;
+
+    let fx = private_fixture();
+    let (listener, route_path) = saved_host_preflight_route(&fx);
+    let route_bytes = std::fs::read(&route_path).unwrap();
+    crate::discovery::note_route_file_scan(fx.state.route_files(), std::time::Instant::now());
+
+    fx.state
+        .open_store()
+        .unwrap()
+        .register_agent(RegisterAgentArgs {
+            display_name: PERSONA.into(),
+            email: None,
+            project: "test-project".into(),
+            role: AgentRole::Assistant,
+            extra_areas: Vec::new(),
+            create_area: true,
+            replace: false,
+            at: fl_exec::stamp::now(),
+            by: "test".into(),
+        })
+        .unwrap();
+    let reserved = unknown_row(&fx, FOREIGN_ID, json!("future_v2"), Some(json!("stopped")));
+    let env = lifecycle::LifecycleEnv::new(Some(fx.home.path()));
+    let (response, costs) = crate::discovery::cost_counters::measure(|| {
+        lifecycle::with_lifecycle_fences(&env, &[PERSONA.into()], "inline-wire-test", |_| {
+            assert!(crate::discovery::saved_routes_fresh(
+                fx.state.route_files(),
+                std::time::Instant::now(),
+            ));
+            Ok(handle_http_request(
+                &fx.state,
+                &owner_request("POST", "/api/v1/wire/send").with_json_body(&json!({
+                    "to": PERSONA,
+                    "subject": "durable Wire fixture",
+                    "body": "must remain pending"
+                })),
+            ))
+        })
+        .unwrap()
+    });
+
+    assert_eq!(
+        listener.accept().err().map(|e| e.kind()),
+        Some(std::io::ErrorKind::WouldBlock),
+        "inline Wire liveness must not connect to Host for a reserved persona"
+    );
+    assert_eq!(costs.route_scans, 0);
+    assert_eq!(std::fs::read(route_path).unwrap(), route_bytes);
+    let body = response_json(response, 200);
+    let message: WireMessage = serde_json::from_value(body["message"].clone()).unwrap();
+    assert!(message.durable);
+    {
+        let store = fx.state.open_store().unwrap();
+        let stored = store.list_wire_receipts(&message.id).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(
+            stored[0].status,
+            fl_core::ferrowire::DeliveryStatus::Pending
+        );
+        assert_eq!(stored[0].attempts, 0);
+    }
+    assert_eq!(body["receipts"][0]["status"], "pending");
+    assert_eq!(body["receipts"][0]["attempts"], 0);
+    assert_unchanged(&fx, reserved, 0);
 }
