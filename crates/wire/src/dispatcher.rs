@@ -8952,7 +8952,10 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
             }
         }
         if routes.is_protocol_blocked(&rcpt.recipient_name)
-            || entry.is_some_and(|entry| !permitted_route(&rcpt.recipient_name, &entry.route))
+            || entry.is_some_and(|entry| {
+                routes.is_route_protocol_blocked(&entry.route)
+                    || !permitted_route(&rcpt.recipient_name, &entry.route)
+            })
         {
             report.waiting_for_hosted_registration = true;
             continue;

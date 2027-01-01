@@ -2681,9 +2681,13 @@ fn handle_post_wire_send(
             Ok(None)
         )
     };
+    let disk_allows = |persona: &str, route: &fl_wire::identity::VendorRoute| {
+        let latest = files.load();
+        !latest.is_protocol_blocked(persona) && !latest.is_route_protocol_blocked(route)
+    };
     let allowed = |receipt: &DeliveryReceipt, route: &fl_wire::identity::VendorRoute| {
         let persona = &receipt.recipient_name;
-        !files.load().is_protocol_blocked(persona)
+        disk_allows(persona, route)
             && state.open_store().is_ok_and(|store| {
                 matches!(
                     fl_wire::hub_managed::native_route_reserved(&*store, persona, route),
@@ -2727,7 +2731,7 @@ fn handle_post_wire_send(
                 if let Some(change_ownership) = BEFORE_WIRE_DELIVERY_CLAIM.take() {
                     change_ownership(&store, &msg);
                 }
-                if files.load().is_protocol_blocked(&rcpt.recipient_name)
+                if !disk_allows(&rcpt.recipient_name, &entry.route)
                     || !matches!(
                         fl_wire::hub_managed::native_route_reserved(
                             &*store,
@@ -6555,12 +6559,19 @@ fn discovered_session_target<'a>(
     {
         return Some(matched);
     }
-    let native = trimmed.strip_prefix(codex_route::LEGACY_SESSION_ID_PREFIX)?;
-    uuid::Uuid::parse_str(native).ok()?;
+    let native = legacy_codex_native_id(trimmed)?;
     sessions
         .iter()
         .find(|session| session.id == native)
         .filter(|session| session.adapter == codex_route::VENDOR_ID)
+}
+
+fn legacy_codex_native_id(selector: &str) -> Option<&str> {
+    let native = selector
+        .trim()
+        .strip_prefix(codex_route::LEGACY_SESSION_ID_PREFIX)?;
+    uuid::Uuid::parse_str(native).ok()?;
+    Some(native)
 }
 
 fn has_other_vendor_session_for_persona(
@@ -7223,15 +7234,23 @@ pub(crate) fn ensure_known_prompt_route_protocol(
     routes: &RouteTable,
     selector: &str,
 ) -> Result<(), LifecycleError> {
-    if routes.is_protocol_blocked_selector(selector) {
-        return Err(LifecycleError::ProtocolConflict {
-            code: "unknown_session_protocol",
-            detail: format!(
-                "The route for `{selector}` uses an unsupported or invalid session protocol"
-            ),
-        });
+    if routes.is_protocol_blocked_selector(selector)
+        || legacy_codex_native_id(selector).is_some_and(|native| {
+            routes.is_native_session_protocol_blocked(codex_route::VENDOR_ID, native)
+        })
+    {
+        return Err(unknown_prompt_route_protocol(selector));
     }
     Ok(())
+}
+
+fn unknown_prompt_route_protocol(selector: &str) -> LifecycleError {
+    LifecycleError::ProtocolConflict {
+        code: "unknown_session_protocol",
+        detail: format!(
+            "The route for `{selector}` uses an unsupported or invalid session protocol"
+        ),
+    }
 }
 
 fn ensure_known_prompt_protocol(
@@ -7247,7 +7266,11 @@ fn ensure_known_prompt_protocol(
     if selector != id {
         ensure_known_prompt_route_protocol(routes, selector)?;
     }
-    lifecycle::ensure_known_hosted_protocol(store, &[id], selector)?;
+    if selected.is_some_and(|route| routes.is_route_protocol_blocked(route)) {
+        return Err(unknown_prompt_route_protocol(id));
+    }
+    let native = legacy_codex_native_id(id).unwrap_or(id);
+    lifecycle::ensure_known_hosted_protocol(store, &[id, native], selector)?;
     // A native identifier may resolve to a hosted persona even when the reader
     // filters that persona out of the discovery results.
     for (name, entry) in &routes.entries {
@@ -11081,6 +11104,9 @@ fn with_current_antigravity_prompt_route<T>(
                     refuse()
                 }
             })?;
+            if table.is_route_protocol_blocked(&observed.route) {
+                return Err(OperatorPromptError::Lifecycle(unknown_prompt_route_protocol(native)));
+            }
             ensure_known_prompt_route_protocol(&table, &observed.persona)
                 .map_err(OperatorPromptError::Lifecycle)?;
             // The registration authorizes a conversation, while discovery may
@@ -11290,6 +11316,11 @@ fn dispatch_antigravity_reset(
                 Instant::now() + Duration::from_secs(2),
             )
             .map_err(|_| reset_target_refused())?;
+            if table.is_route_protocol_blocked(&observed.route) {
+                return Err(lifecycle_error_parts(&unknown_prompt_route_protocol(
+                    native,
+                )));
+            }
             ensure_known_prompt_route_protocol(&table, &observed.persona)
                 .map_err(|error| lifecycle_error_parts(&error))?;
             let current = exact_antigravity_route(&table, native, Some(&observed.persona))
@@ -18630,6 +18661,102 @@ default_target = "session:{native}"
         hosted_agy_prompt_routes(&state, HOSTED_AGY_GENERATION);
         save_hosted_agy_prompt_record(&state);
         state
+    }
+
+    #[test]
+    fn quarantined_native_thread_refuses_prompt_alias_and_selected_route() {
+        let tmp = TempDir::new().unwrap();
+        let state = crate::latency_tests::hub_with_ferris(&tmp, 3);
+        let path = state.route_files().primary();
+        let route = fl_wire::identity::VendorRoute::codex("blocked-thread".into(), None);
+        let at = stamp::now();
+        let mut raw = json!({
+            "entries": {
+                "ada": {"persona": "ada", "route": {"kind": "codex", "thread_id": "blocked-thread", "session_protocol": "future_v2"}, "updated_at": at},
+                "alias": {"persona": "alias", "route": route, "updated_at": at}
+            }
+        });
+        let bytes = serde_json::to_vec(&raw).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let response = post_agy_prompt(&state, "alias", "disallowed", "Bearer owner-tok-secret");
+        let body = response.json_value().unwrap();
+        assert_eq!(response.status, 409, "{body}");
+        assert_eq!(body["code"], "unknown_session_protocol", "{body}");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(state.session_queue("alias").is_empty());
+
+        raw["entries"].as_object_mut().unwrap().remove("alias");
+        fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let store = state.open_store().unwrap();
+        assert!(matches!(
+            ensure_known_prompt_protocol(
+                &*store,
+                &state.route_files().load(),
+                "alias",
+                Some("alias"),
+                Some(&route)
+            ),
+            Err(LifecycleError::ProtocolConflict {
+                code: "unknown_session_protocol",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn quarantined_native_thread_refuses_legacy_codex_uuid_selector() {
+        let tmp = TempDir::new().unwrap();
+        let state = crate::latency_tests::hub_with_ferris(&tmp, 3);
+        let path = state.route_files().primary();
+        let native = "03a7dd33-7392-49c2-b26d-e00451613070";
+        let legacy = format!("{}{native}", codex_route::LEGACY_SESSION_ID_PREFIX);
+        let check_refusal = || {
+            let response =
+                post_agy_prompt(&state, &legacy, "disallowed", "Bearer owner-tok-secret");
+            let body = response.json_value().unwrap();
+            assert_eq!(response.status, 409, "{body}");
+            assert_eq!(body["code"], "unknown_session_protocol", "{body}");
+            assert!(state.session_queue(&legacy).is_empty());
+        };
+
+        let snapshot = json!({"entries": {
+            "ada": {"persona": "ada", "route": {"kind": "codex", "thread_id": native, "session_protocol": "future_v2"}, "updated_at": stamp::now()}
+        }});
+        let bytes = serde_json::to_vec(&snapshot).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        check_refusal();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+
+        fs::remove_file(&path).unwrap();
+        let store = state.open_store().unwrap();
+        let slug = "hosted-session-codex-ada";
+        let original = store
+            .upsert_state(UpsertStateArgs {
+                scope: StateScope::Workspace,
+                slug: slug.into(),
+                sensitivity: SensitivityPatch::Inherit,
+                payload: StatePayload::Runtime(RuntimeEntry {
+                    value: json!({
+                        "session_id": "codex:ada", "persona": "ada", "vendor": "codex",
+                        "vendor_session_id": native, "session_protocol": "future_v2", "status": "stopped",
+                    }),
+                    merge_mode: MergeMode::LastWriter,
+                }),
+                at: stamp::now(),
+                by: "test".into(),
+            })
+            .unwrap();
+        drop(store);
+        check_refusal();
+        assert!(!path.exists());
+        assert_eq!(
+            state
+                .open_store()
+                .unwrap()
+                .get_state_by_key(&StateScope::Workspace, StateConcern::Runtime, slug)
+                .unwrap(),
+            Some(original)
+        );
     }
 
     #[test]

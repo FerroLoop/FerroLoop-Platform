@@ -960,9 +960,7 @@ pub struct RouteTable {
     /// Identities whose persisted route uses an unrecognized or incompatible protocol.
     /// Kept in memory so discovery and older snapshots cannot revive prior routes.
     #[serde(skip)]
-    protocol_blocked: BTreeSet<String>,
-    #[serde(skip)]
-    protocol_blocked_native_ids: BTreeSet<String>,
+    blocked_protocols: BlockedRouteProtocols,
     /// When [`RouteTable::discover_routes`] last scanned this host; `None` until it has. Kept in
     /// memory only (never in the routes file), so a fresh process starts due for a scan.
     #[serde(skip)]
@@ -1230,6 +1228,7 @@ fn quarantined_native_ids(route: &Value, versioned: bool) -> impl Iterator<Item 
     } else {
         &[
             "session_id",
+            "sessionId",
             "thread_id",
             "conversation_id",
             "native_session_id",
@@ -1242,15 +1241,67 @@ fn quarantined_native_ids(route: &Value, versioned: bool) -> impl Iterator<Item 
         .filter(|id| !id.is_empty())
 }
 
-#[derive(Default)]
+fn quarantined_route_vendor(route: &Value, versioned: bool) -> Option<String> {
+    let vendor = route.get("vendor").and_then(Value::as_str);
+    let kind = if versioned {
+        vendor?
+    } else {
+        route.get("kind").and_then(Value::as_str).or(vendor)?
+    };
+    let canonical_kind = canonical_vendor_id(kind);
+    let vendor = match (versioned, canonical_kind) {
+        (true, "host_cli") => route["payload"]["vendor"].as_str()?,
+        (false, "host_cli" | "hub_managed") => vendor?,
+        (_, known) if is_known_hosted_vendor(known) => {
+            if !versioned && vendor.is_some_and(|declared| canonical_vendor_id(declared) != known) {
+                return None;
+            }
+            known
+        }
+        _ => return None,
+    };
+    let vendor = canonical_vendor_id(vendor);
+    (!matches!(vendor, "" | "host_cli" | "hub_managed")).then(|| vendor.to_ascii_lowercase())
+}
+
+#[derive(Debug, Clone, Default)]
 pub(crate) struct BlockedRouteProtocols {
     personas: BTreeSet<String>,
-    native_ids: BTreeSet<String>,
+    // An unknown vendor reserves the same exact opaque identity across vendors.
+    native_ids: BTreeMap<String, BTreeSet<Option<String>>>,
 }
 
 impl BlockedRouteProtocols {
     fn is_empty(&self) -> bool {
         self.personas.is_empty() && self.native_ids.is_empty()
+    }
+
+    fn blocks_native_session(&self, vendor: &str, native_id: &str) -> bool {
+        self.native_ids
+            .get(native_id.trim())
+            .is_some_and(|vendors| {
+                vendors.iter().any(|reserved| {
+                    reserved
+                        .as_deref()
+                        .is_none_or(|reserved| reserved.eq_ignore_ascii_case(vendor))
+                })
+            })
+    }
+
+    fn blocks_route(&self, route: &VendorRoute) -> bool {
+        route.session_identity().is_some_and(|(_, native_id)| {
+            self.blocks_native_session(route.canonical_vendor(), native_id)
+        })
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.personas.extend(other.personas);
+        for (native_id, vendors) in other.native_ids {
+            self.native_ids
+                .entry(native_id)
+                .or_default()
+                .extend(vendors);
+        }
     }
 }
 
@@ -1301,9 +1352,14 @@ pub(crate) fn extract_unsupported_route_protocols(
             } else {
                 valid_quarantine = false;
             }
-            blocked
-                .native_ids
-                .extend(quarantined_native_ids(route, versioned).map(str::to_owned));
+            let vendor = quarantined_route_vendor(route, versioned);
+            for native_id in quarantined_native_ids(route, versioned) {
+                blocked
+                    .native_ids
+                    .entry(native_id.to_owned())
+                    .or_default()
+                    .insert(vendor.clone());
+            }
             if versioned || wrapped || entry.get("route").is_some() {
                 remove_route_protocol_fields(entry, versioned);
                 valid_quarantine &= if versioned {
@@ -3348,10 +3404,8 @@ impl RouteTable {
     }
 
     pub fn merge_newer(&mut self, other: Self) {
-        if other.has_protocol_blocks() {
-            self.protocol_blocked.extend(other.protocol_blocked);
-            self.protocol_blocked_native_ids
-                .extend(other.protocol_blocked_native_ids);
+        if !other.blocked_protocols.is_empty() {
+            self.blocked_protocols.merge(other.blocked_protocols);
             self.remove_protocol_blocked_routes();
         }
         // Apply source revalidation before freshness comparisons. Matching the whole pre-scan
@@ -3378,6 +3432,7 @@ impl RouteTable {
         });
         for (k, mut v) in other.entries {
             if self.is_protocol_blocked(&k)
+                || self.is_route_protocol_blocked(&v.route)
                 || self
                     .entries
                     .get(&k)
@@ -3835,7 +3890,7 @@ impl RouteTable {
         assignment_checked: bool,
     ) -> Result<bool, String> {
         let persona = normalize_persona(persona).ok_or_else(|| "invalid persona".to_owned())?;
-        if self.is_protocol_blocked(&persona) {
+        if self.is_protocol_blocked(&persona) || self.is_route_protocol_blocked(route) {
             return Err(format!(
                 "route for `{persona}` has an unsupported session protocol"
             ));
@@ -3960,7 +4015,7 @@ impl RouteTable {
                 diagnostic: None,
             });
         };
-        if self.protocol_blocked.contains(&norm) {
+        if self.is_protocol_blocked(&norm) || self.is_route_protocol_blocked(&args.route) {
             return Err(RegisterRouteRefusal {
                 message: format!("route for `{norm}` has an unsupported session protocol"),
                 diagnostic: None,
@@ -4179,6 +4234,7 @@ impl RouteTable {
         }
         for (key, entry) in &after.entries {
             if self.is_protocol_blocked(key)
+                || self.is_route_protocol_blocked(&entry.route)
                 || before.entries.get(key) == Some(entry)
                 || (entry.route.session_identity().is_some()
                     && self
@@ -4346,7 +4402,13 @@ impl RouteTable {
         native_session_id: Option<&str>,
         local_socket_path: &Path,
     ) -> io::Result<()> {
-        if self.is_protocol_blocked(persona) {
+        if self.is_protocol_blocked(persona)
+            || native_session_id.is_some_and(|native| {
+                parse_hosted_identity(hosted_id).is_ok_and(|(vendor, _)| {
+                    self.is_native_session_protocol_blocked(&vendor, native)
+                })
+            })
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Hub attach conflicts with an unsupported session protocol",
@@ -4407,7 +4469,7 @@ impl RouteTable {
                 "invalid Hub route binding",
             ));
         }
-        if self.protocol_blocked.contains(&persona) {
+        if self.is_protocol_blocked(&persona) || self.is_route_protocol_blocked(&route) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Hub route conflicts with an unsupported session protocol",
@@ -4536,7 +4598,7 @@ impl RouteTable {
             return;
         }
         if let Some(norm) = normalize_persona(persona) {
-            if self.protocol_blocked.contains(&norm) {
+            if self.is_protocol_blocked(&norm) || self.is_route_protocol_blocked(&route) {
                 return;
             }
             if !requested_explicit
@@ -4662,7 +4724,7 @@ impl RouteTable {
     }
 
     fn insert_route_entry(&mut self, key: String, entry: RouteEntry) {
-        if self.is_protocol_blocked(&key) {
+        if self.is_protocol_blocked(&key) || self.is_route_protocol_blocked(&entry.route) {
             return;
         }
         if self.external_codex_registrations.contains_key(&key)
@@ -4784,50 +4846,75 @@ impl RouteTable {
 
     /// A persisted binding for this persona is reserved by an unsupported protocol.
     pub fn is_protocol_blocked(&self, persona: &str) -> bool {
-        normalize_persona(persona).is_some_and(|persona| self.protocol_blocked.contains(&persona))
+        normalize_persona(persona)
+            .is_some_and(|persona| self.blocked_protocols.personas.contains(&persona))
     }
 
     /// Match a quarantined persona, hosted selector, or opaque native session ID.
     pub fn is_protocol_blocked_selector(&self, selector: &str) -> bool {
         self.is_protocol_blocked(selector)
-            || self.protocol_blocked_native_ids.contains(selector.trim())
+            || self
+                .blocked_protocols
+                .native_ids
+                .contains_key(selector.trim())
             || parse_hosted_identity(selector)
                 .is_ok_and(|(_, persona)| self.is_protocol_blocked(&persona))
     }
 
-    /// Whether a checked read-only projection contains any protocol reservations.
-    pub fn has_protocol_blocks(&self) -> bool {
-        !(self.protocol_blocked.is_empty() && self.protocol_blocked_native_ids.is_empty())
+    /// Check a native identity with its vendor known.
+    pub fn is_native_session_protocol_blocked(&self, vendor: &str, native_id: &str) -> bool {
+        self.blocked_protocols
+            .blocks_native_session(canonical_vendor_id(vendor), native_id)
     }
 
-    pub(crate) fn with_protocol_blocks(mut self, blocked: BlockedRouteProtocols) -> Self {
-        self.protocol_blocked = blocked.personas;
-        self.protocol_blocked_native_ids = blocked.native_ids;
+    /// A different persona can name the same quarantined conversation.
+    pub fn is_route_protocol_blocked(&self, route: &VendorRoute) -> bool {
+        self.blocked_protocols.blocks_route(route)
+    }
+
+    /// Whether a checked read-only projection contains any protocol reservations.
+    pub fn has_protocol_blocks(&self) -> bool {
+        !self.blocked_protocols.is_empty()
+    }
+
+    pub(crate) fn with_protocol_blocks(mut self, mut blocked: BlockedRouteProtocols) -> Self {
+        // Remember aliases in this snapshot for callers who only have a selector.
+        // Do not extend these reservations from stale cached or discovered aliases.
+        for (key, entry) in &self.entries {
+            if blocked.blocks_route(&entry.route)
+                && let Some(persona) = normalize_persona(key)
+            {
+                blocked.personas.insert(persona);
+            }
+        }
+        self.blocked_protocols = blocked;
         self.remove_protocol_blocked_routes();
         self
     }
 
     pub(crate) fn refresh_protocol_blocks(&mut self, authoritative: &Self) {
-        self.protocol_blocked
-            .clone_from(&authoritative.protocol_blocked);
-        self.protocol_blocked_native_ids
-            .clone_from(&authoritative.protocol_blocked_native_ids);
+        self.blocked_protocols
+            .clone_from(&authoritative.blocked_protocols);
         self.remove_protocol_blocked_routes();
     }
 
     fn remove_protocol_blocked_routes(&mut self) {
-        let blocked = &self.protocol_blocked;
-        self.entries
-            .retain(|key, _| normalize_persona(key).is_none_or(|key| !blocked.contains(&key)));
+        let blocked = &self.blocked_protocols;
+        self.entries.retain(|key, entry| {
+            normalize_persona(key).is_none_or(|key| !blocked.personas.contains(&key))
+                && !blocked.blocks_route(&entry.route)
+        });
         self.retain_current_external_codex_registrations();
     }
 
     pub fn get(&self, persona: &str) -> Option<&RouteEntry> {
         let norm = normalize_persona(persona)?;
-        if self.protocol_blocked.contains(&norm) {
+        if self.blocked_protocols.personas.contains(&norm) {
             return None;
         }
-        self.entries.get(&norm)
+        self.entries
+            .get(&norm)
+            .filter(|entry| !self.is_route_protocol_blocked(&entry.route))
     }
 
     /// `true` when `other` holds the same personas with the same routes, ignoring `updated_at`
@@ -4866,7 +4953,7 @@ impl RouteTable {
             self.unregister_route(&key);
             self.passive_agy_revalidation.remove(&key);
             if let Some(entry) = base.entries.get(&key) {
-                self.entries.insert(key.clone(), entry.clone());
+                self.insert_route_entry(key.clone(), entry.clone());
             }
             if let Some(registration) = base.external_codex_registrations.get(&key) {
                 self.external_codex_registrations
@@ -5315,6 +5402,11 @@ impl RouteTable {
         // were excluded above so neither new claims nor placeholder upgrades use scan time.
         candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         for (file_ms, conv_id, persona) in candidates {
+            if self.is_protocol_blocked(&persona)
+                || self.is_native_session_protocol_blocked(antigravity_route::VENDOR_ID, &conv_id)
+            {
+                continue;
+            }
             if !self.entries.values().any(|existing| {
                 matches!(
                     &existing.route,
@@ -7526,6 +7618,67 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
     use tempfile::TempDir;
+
+    #[test]
+    fn quarantined_native_thread_blocks_same_vendor_aliases_in_route_projections() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("routes.json");
+        let legacy = tmp.path().join("legacy.json");
+        let at = At::from_unix_millis(1);
+        let same_thread = VendorRoute::codex("blocked-thread".into(), None);
+        let mut legacy_routes = RouteTable::default();
+        legacy_routes.upsert_explicit("cached", same_thread.clone(), at.clone());
+        legacy_routes.save(Some(&legacy)).unwrap();
+        let typed = serde_json::json!({
+            "entries": {
+                "ada": {"persona": "ada", "route": {"kind": "codex", "thread_id": "blocked-thread", "session_protocol": "future_v2"}, "updated_at": at},
+                "alias": {"persona": "alias", "route": {"kind": "codex", "thread_id": "blocked-thread"}, "updated_at": at},
+                "bea": {"persona": "bea", "route": {"kind": "codex", "thread_id": "healthy"}, "updated_at": at},
+                "chi": {"persona": "chi", "route": {"kind": "agy", "conversation_id": "blocked-thread"}, "updated_at": at}
+            }
+        });
+        let mut versioned = typed.clone();
+        versioned["route_format"] = serde_json::json!("ferrowire-route-envelope-v1");
+        for (name, vendor, id) in [
+            ("ada", "codex", "blocked-thread"),
+            ("alias", "codex", "blocked-thread"),
+            ("bea", "codex", "healthy"),
+            ("chi", "antigravity", "blocked-thread"),
+        ] {
+            versioned["entries"][name]["route"] =
+                serde_json::json!({"vendor":vendor,"native_id":id,"payload":{}});
+        }
+        versioned["entries"]["ada"]["route"]["payload"]["session_protocol"] =
+            serde_json::json!("future_v2");
+        let mut unverified_vendor = typed.clone();
+        unverified_vendor["entries"]["ada"]["route"]["kind"] = serde_json::json!("future_kind");
+        for (raw, known_vendor) in [(typed, true), (versioned, true), (unverified_vendor, false)] {
+            let bytes = serde_json::to_vec(&raw).unwrap();
+            fs::write(&path, &bytes).unwrap();
+
+            for mut routes in [
+                RouteTable::load_with_legacy(&path, Some(&legacy)),
+                RouteTable::load_for_dispatch(Some(&path)).unwrap(),
+            ] {
+                assert!(routes.is_protocol_blocked("alias"));
+                assert!(!routes.entries.contains_key("alias"));
+                assert!(routes.get("bea").is_some());
+                assert_eq!(routes.get("chi").is_some(), known_vendor);
+                routes.merge_newer(legacy_routes.clone());
+                assert!(routes.get("cached").is_none());
+                routes.upsert_passive("discovered", same_thread.clone(), at.clone());
+                assert!(routes.get("discovered").is_none());
+            }
+            let mut cached = legacy_routes.clone();
+            cached.refresh_protocol_blocks(&RouteTable::load(Some(&path)));
+            assert!(!cached.entries.contains_key("cached"));
+            assert_eq!(
+                RouteTable::read_writer_file(&path).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+    }
 
     #[test]
     fn r1_protocol_checked_snapshot_locks_supported_siblings_and_rejects_writers() {

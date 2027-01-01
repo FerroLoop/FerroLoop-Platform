@@ -2346,8 +2346,9 @@ where
                         .filter(|entry| entry.explicit)
                         .cloned();
                     let explicit_entry = explicit_entry.filter(|entry| {
-                        !RouteTable::load(self.config.routes_path.as_deref())
-                            .is_protocol_blocked(recipient)
+                        let latest = RouteTable::load(self.config.routes_path.as_deref());
+                        !latest.is_protocol_blocked(recipient)
+                            && !latest.is_route_protocol_blocked(&entry.route)
                             && matches!(
                                 (self.native_route_reserved)(
                                     self.store.as_ref(),
@@ -2849,6 +2850,18 @@ where
                         )
                     {
                         return DirectAdmission::DeferQueueGuard;
+                    }
+                }
+                if direct.guard_retry.is_none()
+                    && let Some(entry) = entry
+                    && entry.route.session_identity().is_some()
+                {
+                    // The selected alias can outlive the snapshot it came from.
+                    let latest = RouteTable::load(self.config.routes_path.as_deref());
+                    if latest.is_protocol_blocked(recipient)
+                        || latest.is_route_protocol_blocked(&entry.route)
+                    {
+                        return DirectAdmission::Wait;
                     }
                 }
                 let admission = self.admit_direct_route(receipt, entry, direct, may_have_sent_keys);
@@ -5694,7 +5707,9 @@ where
         let deadline = Instant::now() + REGISTER_ROUTE_DEADLINE;
         for attempt in 0..MAX_REGISTER_ROUTE_ATTEMPTS {
             let routes_path = self.config.routes_path.as_deref();
-            if RouteTable::load(routes_path).is_protocol_blocked(&norm)
+            let latest = RouteTable::load(routes_path);
+            if latest.is_protocol_blocked(&norm)
+                || latest.is_route_protocol_blocked(&route)
                 || !matches!(
                     (self.native_route_reserved)(self.store.as_ref(), &norm, &route),
                     Ok(false)
@@ -9805,6 +9820,78 @@ mod tests {
             "{response:?}"
         );
         assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn quarantined_native_thread_fences_cached_alias_before_any_socket_connection() {
+        for publish_after_selection in [false, true] {
+            let (tmp, inner) = fault_rig();
+            let blocked_socket = tmp.path().join("blocked.sock");
+            let healthy_socket = tmp.path().join("healthy.sock");
+            let blocked = crate::test_isolation::bind_unix_fixture(&blocked_socket).unwrap();
+            let healthy = crate::test_isolation::bind_unix_fixture(&healthy_socket).unwrap();
+            blocked.set_nonblocking(true).unwrap();
+            healthy.set_nonblocking(true).unwrap();
+
+            let key_path = tmp.path().join("0.key");
+            fs::write(&key_path, r#"{"peerToken":"fixture"}"#).unwrap();
+            let path = inner.config.routes_path.as_deref().unwrap();
+            let mut routes = RouteTable::default();
+            routes.upsert_explicit(
+                "alias",
+                VendorRoute::Claude {
+                    pid: 0,
+                    session_id: "blocked-thread".into(),
+                    socket_path: blocked_socket,
+                    key_path: Some(key_path),
+                },
+                now_at(),
+            );
+            routes.upsert_explicit(
+                "bea",
+                VendorRoute::Webhook {
+                    socket_path: healthy_socket,
+                },
+                now_at(),
+            );
+            routes.save(Some(path)).unwrap();
+            inner.refresh_routes_and_wake_hosted().unwrap();
+            assert!(lock(&inner.routes).get("alias").is_some());
+
+            let mut disk = serde_json::to_value(&routes).unwrap();
+            let mut ada = disk["entries"]["alias"].clone();
+            ada["persona"] = serde_json::json!("ada");
+            ada["route"]["session_protocol"] = serde_json::json!("future_v2");
+            disk["entries"]["ada"] = ada;
+            if publish_after_selection {
+                disk["entries"].as_object_mut().unwrap().remove("alias");
+            }
+            let bytes = serde_json::to_vec(&disk).unwrap();
+            if publish_after_selection {
+                let bytes = bytes.clone();
+                let path = path.to_owned();
+                *lock(&inner.before_direct_route_admission) =
+                    Some(Box::new(move || fs::write(path, bytes).unwrap()));
+            } else {
+                fs::write(path, &bytes).unwrap();
+            }
+
+            let message = run_fault_job(&inner, "alias");
+            assert!(inner.store.list_wire_receipts(&message).unwrap()[0].is_unattempted());
+            assert_eq!(
+                blocked.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            assert!(inner.routes_for_status().get("alias").is_none());
+
+            let message = run_fault_job(&inner, "bea");
+            assert!(healthy.accept().is_ok());
+            assert_eq!(
+                inner.store.list_wire_receipts(&message).unwrap()[0].status,
+                DeliveryStatus::Acked
+            );
+            assert_eq!(fs::read(path).unwrap(), bytes);
+        }
     }
 
     #[test]
