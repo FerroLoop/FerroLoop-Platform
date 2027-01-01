@@ -40,9 +40,9 @@ pub(super) fn ensure_known_saved_route_protocol(
     Ok(())
 }
 
-fn unknown_protocol_rows<S: StateStore + ?Sized>(
+fn hosted_runtime_rows<S: StateStore + ?Sized>(
     store: &S,
-) -> Result<Vec<(String, serde_json::Value)>, fl_core::store::StoreError> {
+) -> Result<impl Iterator<Item = (String, serde_json::Value)>, fl_core::store::StoreError> {
     Ok(store
         .list_state(Some(&StateScope::Workspace), Some(StateConcern::Runtime))?
         .into_iter()
@@ -50,10 +50,11 @@ fn unknown_protocol_rows<S: StateStore + ?Sized>(
             let StatePayload::Runtime(runtime) = entry.payload else {
                 return None;
             };
-            (entry.slug.starts_with(HOSTED_SLUG_PREFIX) && is_unknown_protocol(&runtime.value))
+            entry
+                .slug
+                .starts_with(HOSTED_SLUG_PREFIX)
                 .then_some((entry.slug, runtime.value))
-        })
-        .collect())
+        }))
 }
 
 fn occupied(value: &serde_json::Value) -> bool {
@@ -97,12 +98,31 @@ pub(crate) fn unknown_protocol_personas<S: StateStore + ?Sized>(
     store: &S,
 ) -> Result<BTreeSet<String>, fl_core::store::StoreError> {
     let mut names = BTreeSet::new();
-    for (slug, value) in unknown_protocol_rows(store)? {
-        if occupied(&value) {
+    for (slug, value) in hosted_runtime_rows(store)? {
+        if is_unknown_protocol(&value) && occupied(&value) {
             names.extend(personas(&slug, &value).map(str::to_ascii_lowercase));
         }
     }
     Ok(names)
+}
+
+fn acp_personas_for_exact_ids(
+    rows: &[(String, serde_json::Value)],
+    ids: &[&str],
+) -> BTreeSet<String> {
+    rows.iter()
+        .filter(|(_, value)| {
+            value["acp_session_id"]
+                .as_str()
+                .filter(|saved| !saved.is_empty())
+                .is_some_and(|saved| ids.iter().any(|id| id.trim() == saved))
+        })
+        .filter_map(|(_, value)| HostedSessionRecord::deserialize(value).ok())
+        .filter(|record| {
+            record.session_protocol == SessionProtocolKind::AcpV1Stdio && is_live_hosted(record)
+        })
+        .map(|record| record.persona.trim().to_ascii_lowercase())
+        .collect()
 }
 
 pub(crate) fn ensure_known_hosted_protocol<S: StateStore>(
@@ -110,7 +130,13 @@ pub(crate) fn ensure_known_hosted_protocol<S: StateStore>(
     ids: &[&str],
     persona: &str,
 ) -> Result<(), LifecycleError> {
-    for (slug, value) in unknown_protocol_rows(store)? {
+    let rows: Vec<_> = hosted_runtime_rows(store)?.collect();
+    let unknown = rows.iter().filter(|(_, value)| is_unknown_protocol(value));
+    let persona = persona.trim();
+    // An exact ACP identifier can name a reserved persona even when the
+    // corresponding seat was filtered out of discovery and has no saved route.
+    let mut acp_personas = None;
+    for (slug, value) in unknown {
         let exact = ids
             .iter()
             .map(|id| id.trim())
@@ -128,12 +154,16 @@ pub(crate) fn ensure_known_hosted_protocol<S: StateStore>(
         // A clean retired row still owns its exact bytes. It no longer reserves a
         // persona's other slots.
         if exact
-            || (occupied(&value)
-                && nonempty(persona).is_some_and(|name| {
-                    personas(&slug, &value).any(|p| p.eq_ignore_ascii_case(name))
+            || (occupied(value)
+                && personas(slug, value).any(|name| {
+                    name.eq_ignore_ascii_case(persona)
+                        || (!ids.is_empty()
+                            && acp_personas
+                                .get_or_insert_with(|| acp_personas_for_exact_ids(&rows, ids))
+                                .contains(&name.to_ascii_lowercase()))
                 }))
         {
-            return Err(protocol_conflict(&slug));
+            return Err(protocol_conflict(slug));
         }
     }
     Ok(())

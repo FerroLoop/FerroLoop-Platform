@@ -1148,6 +1148,56 @@ fn r1_healthy_acp_prompt_accepts_unrelated_unsupported_saved_route() {
 }
 
 #[test]
+fn r1_opaque_acp_control_conflicts_with_a_store_only_persona_reservation() {
+    let fx = private_fixture();
+    fx.opt_in();
+    let mut healthy_request = fx.request(VENDOR);
+    healthy_request.persona = "bea".into();
+    let healthy = response_json(
+        spin_up_http(&fx.state, &serde_json::to_value(healthy_request).unwrap()),
+        200,
+    );
+    let opaque_id = "opaque-acp-session-without-a-route";
+    let known = {
+        let store = fx.state.open_store().unwrap();
+        let mut row = hosted_value(HOSTED_ID);
+        row["status"] = json!("running");
+        row["session_protocol"] = json!("acp_v1_stdio");
+        row["acp_session_id"] = json!(opaque_id);
+        row["acp_generation"] = json!(2);
+        put_row(&*store, &lifecycle::hosted_session_slug(HOSTED_ID), row)
+    };
+    let reserved = unknown_row(&fx, FOREIGN_ID, json!("future_v2"), Some(json!("stopped")));
+    let files = fx.state.route_files();
+    let route_bytes = std::fs::read(files.primary()).unwrap();
+    assert!(files.load().get(PERSONA).is_none());
+
+    for control in ["permissions", "acp/config"] {
+        let path = format!("/api/v1/sessions/{opaque_id}/{control}");
+        let (response, costs) = crate::discovery::cost_counters::measure(|| {
+            handle_http_request(&fx.state, &owner_request("GET", &path))
+        });
+        assert_http_conflict(response);
+        assert_eq!(costs.route_scans, 0, "{control}");
+    }
+    assert_eq!(fx.factory.launches.lock().unwrap().len(), 1);
+    assert!(fx.factory.resumes.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read(files.primary()).unwrap(), route_bytes);
+    assert_unchanged(&fx, known, 2);
+    assert_unchanged(&fx, reserved, 2);
+
+    let path = format!(
+        "/api/v1/sessions/{}/permissions",
+        healthy["session_id"].as_str().unwrap().replace(':', "%3A")
+    );
+    let response = response_json(
+        handle_http_request(&fx.state, &owner_request("GET", &path)),
+        200,
+    );
+    assert_eq!(response["session_id"], healthy["session_id"]);
+}
+
+#[test]
 fn r1_opaque_native_controls_conflict_with_an_unsupported_route() {
     let fx = private_fixture();
     fx.opt_in();
