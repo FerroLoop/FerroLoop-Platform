@@ -203,6 +203,8 @@ impl CodexInteractiveSessionFactory {
             cwd: cwd.to_owned(),
             state: Mutex::new(state),
             display_invalidation_pending: AtomicBool::new(false),
+            #[cfg(test)]
+            before_thread_read: Mutex::new(None),
             #[cfg(target_os = "linux")]
             supervised: supervised.map(|worker| worker.worker),
         })
@@ -492,8 +494,16 @@ pub struct CodexInteractiveSession {
     cwd: PathBuf,
     state: Mutex<SessionState>,
     display_invalidation_pending: AtomicBool,
+    #[cfg(test)]
+    before_thread_read: Mutex<Option<ThreadReadSubmissionGate>>,
     #[cfg(target_os = "linux")]
     supervised: Option<SupervisedWorker>,
+}
+
+#[cfg(test)]
+struct ThreadReadSubmissionGate {
+    entered: std::sync::mpsc::Sender<()>,
+    resume: std::sync::mpsc::Receiver<()>,
 }
 
 #[cfg(target_os = "linux")]
@@ -668,12 +678,31 @@ impl CodexInteractiveSession {
         params: Value,
         deadline: Instant,
     ) -> Result<Value, VendorAdapterError> {
-        let mut state = self.lock(deadline)?;
+        let id = {
+            let mut state = self.lock(deadline)?;
+            self.submit_read_rpc(&mut state, method, params, deadline)?
+        };
+        self.await_read_rpc(id, deadline)
+    }
+
+    fn submit_read_rpc(
+        &self,
+        state: &mut SessionState,
+        method: &str,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<RpcRequestId, VendorAdapterError> {
         state.drain_events(&self.binding);
-        let id = state
+        state
             .begin_transient_request(method, params, deadline)
-            .map_err(|_| protocol_error("interactive read could not be written"))?;
-        drop(state);
+            .map_err(|_| protocol_error("interactive read could not be written"))
+    }
+
+    fn await_read_rpc(
+        &self,
+        id: RpcRequestId,
+        deadline: Instant,
+    ) -> Result<Value, VendorAdapterError> {
         match self.await_rpc(id, deadline) {
             Ok(RpcReply::Success(result)) => Ok(result),
             _ => Err(protocol_error("interactive read could not be confirmed")),
@@ -721,7 +750,17 @@ impl CodexInteractiveSession {
     }
 
     fn inspect(&self, deadline: Instant) -> Result<Observation, VendorAdapterError> {
-        let (revision, display_sequence) = {
+        #[cfg(test)]
+        {
+            let gate = self.before_thread_read.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.entered.send(()).unwrap();
+                gate.resume
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap();
+            }
+        }
+        let (id, revision, display_sequence) = {
             let mut state = self.lock(deadline)?;
             self.apply_pending_display_invalidation(&mut state);
             if state.fenced || !state.conn.is_open() {
@@ -729,9 +768,17 @@ impl CodexInteractiveSession {
                     "interactive transport or observed state is unavailable",
                 ));
             }
-            (state.revision, state.begin_display_read())
+            let revision = state.revision;
+            let id = self.submit_read_rpc(
+                &mut state,
+                "thread/read",
+                read_params(&self.thread_id),
+                deadline,
+            )?;
+            // The same guard serializes the wire writes and their display sequence.
+            (id, revision, state.begin_display_read())
         };
-        let result = self.read_rpc("thread/read", read_params(&self.thread_id), deadline)?;
+        let result = self.await_read_rpc(id, deadline)?;
         let thread = verify_metadata(&result, &self.thread_id, &self.cwd)?;
         let latest = self.read_rpc(
             "thread/turns/list",

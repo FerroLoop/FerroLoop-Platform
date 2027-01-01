@@ -697,6 +697,38 @@ fn older_observation_cannot_replace_newer_exited_display() {
 }
 
 #[test]
+fn activity_follows_thread_read_submission_order() {
+    let (entered, await_entry) = mpsc::channel();
+    let (resume, await_resume) = mpsc::channel();
+    run_activity_test(
+        |c, cwd| {
+            attest_idle(c, cwd);
+            read_thread(c, cwd, "systemError");
+            turns(c, false, json!([]));
+        },
+        |session| {
+            let binding = session.binding();
+            *session.before_thread_read.lock().unwrap() = Some(ThreadReadSubmissionGate {
+                entered,
+                resume: await_resume,
+            });
+            std::thread::scope(|scope| {
+                let paused = scope.spawn(|| session.observe(&binding, TEST_WAIT));
+                await_entry.recv_timeout(TEST_WAIT).unwrap();
+                assert_eq!(
+                    session.observe(&binding, TEST_WAIT).unwrap(),
+                    AdapterReadiness::ReadyIdle,
+                );
+                assert_activity(session, AdapterReadiness::ReadyIdle, Some(false));
+                resume.send(()).unwrap();
+                assert_eq!(paused.join().unwrap().unwrap(), AdapterReadiness::Exited);
+            });
+            assert_activity(session, AdapterReadiness::Exited, Some(false));
+        },
+    );
+}
+
+#[test]
 fn completed_exited_observation_supersedes_idle_while_newer_read_is_pending() {
     let (exit_started, await_exit) = mpsc::sync_channel(1);
     let (finish_newer, await_finish) = mpsc::sync_channel(1);
