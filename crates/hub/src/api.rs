@@ -18381,7 +18381,7 @@ default_target = "wire:bridge-recipient"
         handle_http_request(
             state,
             &HttpRequest::new("POST", "/api/v1/gate/bridges/bridge-hook/webhook")
-                .with_header("Authorization", &format!("Bearer {token}"))
+                .with_header("Authorization", format!("Bearer {token}"))
                 .with_json_body(&json!({
                     "bridge_id": "ignored",
                     "channel_id": "channel",
