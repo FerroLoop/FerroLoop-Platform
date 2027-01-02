@@ -56,7 +56,7 @@ impl HostedHandback {
     }
 }
 
-fn hosted_id(persona: &str) -> String {
+pub(super) fn hosted_id(persona: &str) -> String {
     format!("{}:{persona}", codex_route::VENDOR_ID)
 }
 
@@ -204,6 +204,13 @@ impl HandbackState {
                     other_transfers.insert(row.slug);
                 }
             } else if row.slug.starts_with(HOSTED_SLUG_PREFIX) {
+                if request.skip_unrelated_unknown_hosted_row(
+                    &row.slug,
+                    &runtime.value,
+                    &agent.name_key,
+                )? {
+                    continue;
+                }
                 let candidate: HostedSessionRecord = serde_json::from_value(runtime.value)
                     .map_err(|_| conflict("cannot verify hosted session ownership"))?;
                 if row.slug == session_slug {

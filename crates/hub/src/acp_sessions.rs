@@ -1944,6 +1944,8 @@ fn valid_session_id(id: &str) -> bool {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod protocol_compat;
+
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc::{Receiver, Sender};
 
@@ -2046,6 +2048,7 @@ pub(crate) mod tests {
         pub(crate) closes: Arc<AtomicUsize>,
         pub(crate) active_turn: Arc<Mutex<Option<String>>>,
         readiness: Arc<Mutex<Option<AdapterReadiness>>>,
+        observations: Arc<AtomicUsize>,
         config_store: Option<PathBuf>,
         config_state: Arc<Mutex<Option<InteractiveSessionConfig>>>,
         set_model_gate: PauseGateSlot,
@@ -2072,6 +2075,7 @@ pub(crate) mod tests {
                 closes: self.closes.clone(),
                 active_turn: self.active_turn.clone(),
                 readiness: self.readiness.clone(),
+                observations: self.observations.clone(),
                 config_store: self.config_store.clone(),
                 config_state: self.config_state.clone(),
                 set_model_gate: self.set_model_gate.clone(),
@@ -2125,6 +2129,7 @@ pub(crate) mod tests {
         closes: Arc<AtomicUsize>,
         active_turn: Arc<Mutex<Option<String>>>,
         readiness: Arc<Mutex<Option<AdapterReadiness>>>,
+        observations: Arc<AtomicUsize>,
         config_store: Option<PathBuf>,
         config_state: Arc<Mutex<Option<InteractiveSessionConfig>>>,
         set_model_gate: PauseGateSlot,
@@ -2145,6 +2150,7 @@ pub(crate) mod tests {
             _: Duration,
         ) -> Result<AdapterReadiness, VendorAdapterError> {
             assert_eq!(binding, &self.binding);
+            self.observations.fetch_add(1, Ordering::SeqCst);
             if let Some(readiness) = *self.readiness.lock().unwrap() {
                 return Ok(readiness);
             }

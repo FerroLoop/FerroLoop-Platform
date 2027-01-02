@@ -903,10 +903,21 @@ where
             &mut clear_queue,
         ))
     })
-    .map_err(|e| match e {
-        lifecycle::LifecycleError::Conflict(detail) => DeleteError::Init(conflict(detail)),
-        other => DeleteError::Init(failed(other.to_string())),
-    })?
+    .map_err(|error| delete_lifecycle_error(error, |error| failed(error.to_string())))?
+}
+
+fn delete_lifecycle_error(
+    error: lifecycle::LifecycleError,
+    fallback: impl FnOnce(lifecycle::LifecycleError) -> InitError,
+) -> DeleteError {
+    let init = match error {
+        lifecycle::LifecycleError::Conflict(detail) => conflict(detail),
+        lifecycle::LifecycleError::ProtocolConflict { code, detail } => {
+            InitError::ProtocolConflict { code, detail }
+        }
+        other => fallback(other),
+    };
+    DeleteError::Init(init)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1070,6 +1081,8 @@ where
     // Validate every affected assignment before creating a destination or decommissioning
     // the first seat. The registry also checks each write against the current record.
     for agent in &agents {
+        lifecycle::ensure_known_hosted_selector(&*ws, &agent.name_key)
+            .map_err(|error| delete_lifecycle_error(error, |error| failed(error.to_string())))?;
         if ws.agent_by_name(&agent.name_key).map_err(st)?.as_ref() != Some(*agent) {
             return Err(conflict(format!(
                 "agent `{}` changed before the project membership update; retry",
@@ -1083,6 +1096,13 @@ where
             registry_policy.check_retirement(agent)
         }
         .map_err(|err| failed(err.to_string()))?;
+        if req.decommission_agents {
+            lifecycle::ensure_known_lifecycle_route_protocol(
+                ctx.lifecycle.route_files(),
+                &agent.name_key,
+            )
+            .map_err(|error| delete_lifecycle_error(error, |error| failed(error.to_string())))?;
+        }
     }
 
     // The workspace store's own rows for this project (`fl project add`, the Hub's records):
@@ -1189,17 +1209,16 @@ where
                     &mut clear_queue,
                 )
             });
-            done.map_err(|e| {
-                if let lifecycle::LifecycleError::Conflict(detail) = &e {
-                    return conflict(detail.clone());
-                }
-                failed(format!(
-                    "could not decommission {}: {e} ({} of {} agents were decommissioned; the \
-                     project is still registered)",
-                    agent.display_name,
-                    outcome.decommissioned_agents,
-                    agents.len()
-                ))
+            done.map_err(|error| {
+                delete_lifecycle_error(error, |error| {
+                    failed(format!(
+                        "could not decommission {}: {error} ({} of {} agents were decommissioned; the \
+                         project is still registered)",
+                        agent.display_name,
+                        outcome.decommissioned_agents,
+                        agents.len()
+                    ))
+                })
             })?;
             outcome.decommissioned_agents += 1;
         }

@@ -65,8 +65,14 @@ mod fence_tests;
 pub(crate) mod launch_versions;
 mod lock;
 mod native_teardown;
+mod session_protocol_compat;
 use native_teardown::NativeTeardown;
 pub(crate) use native_teardown::ensure_teardown_selection;
+#[cfg(test)]
+pub(crate) use session_protocol_compat::save_unknown_protocol_test_row;
+pub(crate) use session_protocol_compat::{
+    ensure_known_hosted_protocol, ensure_known_hosted_selector, unknown_protocol_personas,
+};
 mod recovery;
 pub(crate) mod session_history;
 mod supervisor_transfer;
@@ -307,7 +313,7 @@ pub(crate) fn lookup_host_vendor_adapter(
 }
 
 impl<'a> LifecycleEnv<'a> {
-    fn route_files(&self) -> RouteFiles<'a> {
+    pub(crate) fn route_files(&self) -> RouteFiles<'a> {
         self.hub_route_files
             .unwrap_or_else(|| RouteFiles::for_home(self.home_override))
     }
@@ -3823,6 +3829,7 @@ pub(crate) struct FakeRuntime {
     hosted_exit_lookups: std::cell::RefCell<Vec<(fl_host_proto::StreamId, String)>>,
     hosted_exit_pending_epoch: std::cell::Cell<Option<fl_host_proto::SessionEpoch>>,
     writable_stream: std::cell::RefCell<Option<(fl_host_proto::StreamId, String)>>,
+    writable_stream_checks: std::cell::Cell<u32>,
     lose_spawn_reply: std::cell::Cell<bool>,
     /// The [`HOSTED_MARK`] of each window of the shared session that has one, by `muse:<window>`.
     /// A window opened by anyone but a spawn has none. Whatever removes a window removes its
@@ -4146,6 +4153,8 @@ impl SessionRuntime for FakeRuntime {
     }
 
     fn owns_writable_host_stream(&self, stream: &fl_host_proto::StreamId, hosted_id: &str) -> bool {
+        self.writable_stream_checks
+            .set(self.writable_stream_checks.get() + 1);
         self.writable_stream
             .borrow()
             .as_ref()
@@ -4834,15 +4843,17 @@ fn check_slug_free<S: StateStore>(store: &S, session_id: &str) -> Result<(), Lif
     else {
         return Ok(());
     };
-    if let StatePayload::Runtime(rt) = entry.payload
-        && let Ok(stored) = serde_json::from_value::<HostedSessionRecord>(rt.value)
-        && stored.session_id != session_id
-    {
-        return Err(LifecycleError::Conflict(format!(
-            "session `{session_id}` would overwrite the hosted record of session `{}`: both use \
-             the state slug `{slug}`",
-            stored.session_id
-        )));
+    if let StatePayload::Runtime(rt) = entry.payload {
+        session_protocol_compat::reject_unknown_protocol(&slug, &rt.value)?;
+        if let Ok(stored) = serde_json::from_value::<HostedSessionRecord>(rt.value)
+            && stored.session_id != session_id
+        {
+            return Err(LifecycleError::Conflict(format!(
+                "session `{session_id}` would overwrite the hosted record of session `{}`: both use \
+                 the state slug `{slug}`",
+                stored.session_id
+            )));
+        }
     }
     Ok(())
 }
@@ -6071,6 +6082,7 @@ pub fn fence_hydration_register<S: StateStore>(
         return Ok(());
     }
     let persona_lower = persona.trim().to_ascii_lowercase();
+    ensure_known_hosted_protocol(store, &[], &persona_lower).map_err(|error| error.to_string())?;
     if external_rebind::handback_for_persona(store, &persona_lower)
         .map_err(|error| error.to_string())?
         .is_some_and(|handback| handback.fences_generation(g_caller))
@@ -6219,14 +6231,18 @@ fn record_hydration_ack_inner<S: StateStore>(
         return Ok(false);
     }
     let persona_lower = persona.trim().to_ascii_lowercase();
-    if let Some(hid) = hosted_id.map(str::trim).filter(|s| !s.is_empty()) {
-        let Ok((_vendor, hid_persona)) = fl_wire::identity::parse_hosted_identity(hid) else {
+    let hosted_id = if let Some(hid) = hosted_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let Ok((vendor, hid_persona)) = fl_wire::identity::parse_hosted_identity(hid) else {
             return Ok(false);
         };
         if !hid_persona.eq_ignore_ascii_case(&persona_lower) {
             return Ok(false);
         }
-    }
+        Some(format!("{vendor}:{hid_persona}"))
+    } else {
+        None
+    };
+    ensure_known_hosted_protocol(store, &[hosted_id.as_deref().unwrap_or("")], &persona_lower)?;
     let slug = hydration_ack_slug(g_caller);
     let mut receipt_already_existed = false;
     if let Some(existing) =
@@ -6243,10 +6259,8 @@ fn record_hydration_ack_inner<S: StateStore>(
         }
         receipt_already_existed = true;
     }
-    let session_id = if let Some(hid) = hosted_id.map(str::trim).filter(|s| !s.is_empty()) {
-        fl_wire::identity::parse_hosted_identity(hid)
-            .map(|(v, p)| format!("{v}:{p}"))
-            .unwrap_or_else(|_| hid.to_ascii_lowercase())
+    let session_id = if let Some(id) = hosted_id {
+        id
     } else {
         list_hosted_sessions(store)?
             .into_iter()
@@ -6593,6 +6607,23 @@ pub fn find_hosted_session<S: StateStore>(
     Ok(exact.or_else(by_persona).cloned())
 }
 
+fn find_mutable_native_hosted_session<S: StateStore>(
+    store: &S,
+    keys: &[&str],
+) -> Result<Option<HostedSessionRecord>, LifecycleError> {
+    for key in keys {
+        ensure_known_hosted_selector(store, key)?;
+    }
+    let Some(record) = find_hosted_session(store, keys)? else {
+        return Ok(None);
+    };
+    ensure_known_hosted_protocol(store, &[&record.session_id], &record.persona)?;
+    if record.session_protocol != SessionProtocolKind::Native {
+        return Err(acp_native_lifecycle_refusal());
+    }
+    Ok(Some(record))
+}
+
 /// Record `model` on the hosted-session record that `keys` name (same lookup as
 /// [`find_hosted_session`]), so the record and a later restart agree with an operator's model
 /// switch. Returns the updated record, or `None` when no record matches.
@@ -6603,12 +6634,9 @@ pub fn set_hosted_session_model<S: StateStore>(
     thinking_level: Option<&str>,
     by: &str,
 ) -> Result<Option<HostedSessionRecord>, LifecycleError> {
-    let Some(mut record) = find_hosted_session(store, keys)? else {
+    let Some(mut record) = find_mutable_native_hosted_session(store, keys)? else {
         return Ok(None);
     };
-    if record.session_protocol != SessionProtocolKind::Native {
-        return Err(acp_native_lifecycle_refusal());
-    }
     record.model = Some(model.to_string());
     // The API always sends the full model/level pair, so `None` means "no level": a stale one
     // (Claude `--effort high`, then a switch to `sonnet`) must not be relaunched on restart.
@@ -6627,12 +6655,9 @@ pub fn set_hosted_session_context_window<S: StateStore>(
     context_window: Option<u64>,
     by: &str,
 ) -> Result<Option<HostedSessionRecord>, LifecycleError> {
-    let Some(mut record) = find_hosted_session(store, keys)? else {
+    let Some(mut record) = find_mutable_native_hosted_session(store, keys)? else {
         return Ok(None);
     };
-    if record.session_protocol != SessionProtocolKind::Native {
-        return Err(acp_native_lifecycle_refusal());
-    }
     record.context_window = context_window;
     record.updated_at_ms = now_ms();
     persist_hosted_session(store, &record, by)?;
@@ -6647,12 +6672,9 @@ pub fn set_hosted_session_posture<S: StateStore>(
     posture: fl_core::permissions::Posture,
     by: &str,
 ) -> Result<Option<HostedSessionRecord>, LifecycleError> {
-    let Some(mut record) = find_hosted_session(store, keys)? else {
+    let Some(mut record) = find_mutable_native_hosted_session(store, keys)? else {
         return Ok(None);
     };
-    if record.session_protocol != SessionProtocolKind::Native {
-        return Err(acp_native_lifecycle_refusal());
-    }
     record.set_posture(posture);
     record.updated_at_ms = now_ms();
     persist_hosted_session(store, &record, by)?;
@@ -7813,16 +7835,29 @@ pub(crate) fn lookup_saved_route(
     files: RouteFiles<'_>,
     query: RouteQuery<'_>,
 ) -> Option<VendorRoute> {
+    lookup_saved_route_checked(files, query, |_| Ok::<_, std::convert::Infallible>(()))
+        .unwrap_or_else(|error| match error {})
+}
+
+fn lookup_saved_route_checked<E>(
+    files: RouteFiles<'_>,
+    query: RouteQuery<'_>,
+    check: impl FnOnce(&VendorRoute) -> Result<(), E>,
+) -> Result<Option<VendorRoute>, E> {
     if !crate::discovery::saved_routes_fresh(files, Instant::now()) {
-        return None;
+        return Ok(None);
     }
-    route_in(&files.load(), query.persona, query.fallback_session_id)
-        .filter(|route| {
+    let Some(route) =
+        route_in(&files.load(), query.persona, query.fallback_session_id).filter(|route| {
             query
                 .session_id
                 .is_none_or(|id| route_serves_session(route, id))
         })
-        .filter(|route| route_looks_live(route, files.home_override))
+    else {
+        return Ok(None);
+    };
+    check(&route)?;
+    Ok(route_looks_live(&route, files.home_override).then_some(route))
 }
 
 /// Select a reset route without saving discovery or invalidating its cache. Unsupported saved
@@ -7898,15 +7933,14 @@ pub(crate) enum Undeliverable {
     PaneGone,
 }
 
-/// The pre-delivery check of [`dispatch_with_rediscovery`]: `Some` when `route` would refuse a
-/// delivery before receiving anything. `None` does not promise the delivery works; it means
-/// only that no cheap check proves it cannot.
+/// The pre-delivery check of [`dispatch_with_route_scan_checked`]: `Some` when `route` would
+/// refuse a delivery before receiving anything. `None` only means no cheap check proves it cannot.
 ///
 /// - Claude: the route's pid (when it names one) has no `/proc` entry.
 /// - Webhook: the socket file does not exist. The check never connects: fl-wire's webhook
 ///   contract is one connection per JSON line, so a probe connection would reach the receiver
 ///   as a delivery. A socket that exists but refuses is found by the real push instead (see
-///   [`dispatch_with_rediscovery`]).
+///   [`dispatch_with_route_scan_checked`]).
 /// - Muse, Grok: the route names tmux targets and none of them exists. fl-wire would then run
 ///   the vendor's headless CLI on the old session id instead.
 /// - Antigravity, Codex: no check; a stale route is bounded by [`lookup_route`] instead.
@@ -7976,6 +8010,7 @@ fn tmux_target_exists(target: &str) -> bool {
 /// [`PushError::NotConnected`] (the receiver was never reached, so nothing was delivered) and a
 /// scan then finds a different route. Every other failure of `send` is returned as it is, never
 /// retried: by then part of the delivery may have landed.
+#[cfg(test)]
 pub(crate) fn dispatch_with_rediscovery_typed<T>(
     files: RouteFiles<'_>,
     query: RouteQuery<'_>,
@@ -7988,27 +8023,59 @@ pub(crate) fn dispatch_with_route_scan<T>(
     files: RouteFiles<'_>,
     query: RouteQuery<'_>,
     scan: RouteScan,
-    mut send: impl FnMut(&VendorRoute) -> Result<T, PushError>,
+    send: impl FnMut(&VendorRoute) -> Result<T, PushError>,
 ) -> Option<Result<T, PushError>> {
+    dispatch_with_route_scan_checked(
+        files,
+        query,
+        scan,
+        |_| Ok::<_, std::convert::Infallible>(()),
+        send,
+    )
+    .unwrap_or_else(|error| match error {})
+}
+
+/// Check admission before inspecting the saved route, scanning the host, and each delivery.
+pub(crate) fn dispatch_with_route_scan_checked<T, E>(
+    files: RouteFiles<'_>,
+    query: RouteQuery<'_>,
+    scan: RouteScan,
+    mut preflight: impl FnMut(Option<&VendorRoute>) -> Result<(), E>,
+    mut send: impl FnMut(&VendorRoute) -> Result<T, PushError>,
+) -> Result<Option<Result<T, PushError>>, E> {
+    let saved = lookup_saved_route_checked(files, query, |route| preflight(Some(route)))?;
     let rescan = || scan.rescan(files, query);
-    let (route, from_saved) = match lookup_route_with_scan(files, query, scan)? {
-        RouteLookup::Saved(saved) if undeliverable(&saved).is_some() => {
+    let (route, from_saved) = match saved {
+        Some(saved) if undeliverable(&saved).is_some() => {
+            preflight(Some(&saved))?;
             (rescan().unwrap_or(saved), false)
         }
-        RouteLookup::Saved(saved) => (saved, true),
-        RouteLookup::Scanned(scanned) => (scanned, false),
+        Some(saved) => (saved, true),
+        None => {
+            preflight(None)?;
+            match rescan() {
+                Some(scanned) => (scanned, false),
+                None => return Ok(None),
+            }
+        }
     };
-    Some(match send(&route) {
+    preflight(Some(&route))?;
+    Ok(Some(match send(&route) {
         Err(PushError::NotConnected(refused)) if from_saved => {
+            preflight(Some(&route))?;
             match rescan().filter(|fresh| *fresh != route) {
-                Some(fresh) => send(&fresh),
+                Some(fresh) => {
+                    preflight(Some(&fresh))?;
+                    send(&fresh)
+                }
                 None => Err(PushError::NotConnected(refused)),
             }
         }
         sent => sent,
-    })
+    }))
 }
 
+#[cfg(test)]
 pub(crate) fn dispatch_with_rediscovery<T>(
     files: RouteFiles<'_>,
     query: RouteQuery<'_>,
@@ -8066,14 +8133,14 @@ impl HydrationOutcome {
 
 /// Best-effort ordinary delivery. Only proven non-delivery permits rediscovery and retry.
 fn deliver_prompt(
-    env: &LifecycleEnv<'_>,
+    files: RouteFiles<'_>,
     persona: &str,
     session_id: &str,
     by: &str,
     prompt: &str,
 ) -> HydrationOutcome {
     deliver_prompt_matching(
-        env,
+        files,
         persona,
         session_id,
         by,
@@ -8084,7 +8151,7 @@ fn deliver_prompt(
 }
 
 fn deliver_prompt_matching(
-    env: &LifecycleEnv<'_>,
+    files: RouteFiles<'_>,
     persona: &str,
     session_id: &str,
     by: &str,
@@ -8093,7 +8160,7 @@ fn deliver_prompt_matching(
     accepts: impl Fn(&VendorRoute) -> bool,
 ) -> HydrationOutcome {
     HydrationOutcome::from_delivery(dispatch_with_route_scan(
-        env.route_files(),
+        files,
         RouteQuery::persona(persona, session_id),
         scan,
         |route| {
@@ -8244,12 +8311,12 @@ fn route_file_error(action: &str, path: &Path, error: std::io::Error) -> Lifecyc
     ))
 }
 
-/// Validate every file and capture ownership before publishing any route removals.
-fn edit_saved_routes<T>(
+/// Hold all relevant sidecars in path order, including the legacy file.
+fn with_locked_saved_route_paths<T>(
     route_files: RouteFiles<'_>,
-    edit: impl FnOnce(&mut [LockedRouteFile]) -> Result<T, LifecycleError>,
+    run: impl FnOnce(&[PathBuf]) -> Result<T, LifecycleError>,
 ) -> Result<T, LifecycleError> {
-    let (result, changed) = crate::discovery::with_route_file_lock(|| {
+    crate::discovery::with_route_file_lock(|| {
         let mut seen = BTreeSet::new();
         let paths: Vec<_> = route_files
             .cleanup_paths()
@@ -8264,43 +8331,85 @@ fn edit_saved_routes<T>(
                     .map_err(|err| route_file_error("lock", path, err))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let mut files = Vec::new();
-        for path in paths {
-            let table = match std::fs::symlink_metadata(&path) {
-                Ok(_) => RouteTable::load_for_write(Some(&path))
-                    .map_err(|err| route_file_error("read", &path, err))?,
-                // The paths are checked individually. The legacy file has its own lock
-                // and must not be loaded or rewritten as a missing primary.
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => RouteTable::default(),
-                Err(err) => return Err(route_file_error("read", &path, err)),
-            };
-            files.push(LockedRouteFile {
-                path,
-                table,
-                changed: false,
-            });
-        }
-        let originals: Vec<_> = files.iter().map(|file| file.table.clone()).collect();
-        let result = edit(&mut files)?;
-        let mut published: Vec<(&Path, RouteTable)> = Vec::new();
-        for (file, original) in files.iter().zip(originals).filter(|(file, _)| file.changed) {
-            if let Err(mut error) = file.save() {
-                // Teardown still needs the original route IDs on retry. Keep all
-                // registration locks held while restoring the snapshots we published.
-                for (path, original) in published.into_iter().rev() {
-                    if let Err(restore) = original.save(Some(path)) {
-                        error = std::io::Error::other(format!(
-                            "{error}; could not restore snapshot at {}: {restore}",
-                            path.display()
-                        ));
-                    }
+        run(&paths)
+    })
+}
+
+/// A checked read may keep healthy entries alongside entries in an unknown protocol.
+fn read_known_saved_route(
+    path: &Path,
+    persona: &str,
+) -> Result<Option<RouteTable>, LifecycleError> {
+    let snapshot = RouteTable::read_dispatch_file(path)
+        .map_err(|error| route_file_error("read", path, error))?;
+    if let Some(table) = &snapshot {
+        session_protocol_compat::ensure_known_saved_route_protocol(table, persona)?;
+    }
+    Ok(snapshot)
+}
+
+/// Check the selected persona under the existing lifecycle and assignment guards.
+/// Release the route locks before the caller probes or mutates its runtime.
+pub(crate) fn ensure_known_lifecycle_route_protocol(
+    files: RouteFiles<'_>,
+    persona: &str,
+) -> Result<(), LifecycleError> {
+    with_locked_saved_route_paths(files, |paths| {
+        paths
+            .iter()
+            .try_for_each(|path| read_known_saved_route(path, persona).map(|_| ()))
+    })
+}
+
+/// Validate every file before publishing any route changes.
+fn edit_locked_saved_routes<T>(
+    paths: &[PathBuf],
+    edit: impl FnOnce(&mut [LockedRouteFile]) -> Result<T, LifecycleError>,
+) -> Result<(T, bool), LifecycleError> {
+    let mut files = Vec::new();
+    for path in paths {
+        let table = match std::fs::symlink_metadata(path) {
+            Ok(_) => RouteTable::load_for_write(Some(path))
+                .map_err(|err| route_file_error("read", path, err))?,
+            // The paths are checked individually. The legacy file has its own lock
+            // and must not be loaded or rewritten as a missing primary.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => RouteTable::default(),
+            Err(err) => return Err(route_file_error("read", path, err)),
+        };
+        files.push(LockedRouteFile {
+            path: path.clone(),
+            table,
+            changed: false,
+        });
+    }
+    let originals: Vec<_> = files.iter().map(|file| file.table.clone()).collect();
+    let result = edit(&mut files)?;
+    let mut published: Vec<(&Path, RouteTable)> = Vec::new();
+    for (file, original) in files.iter().zip(originals).filter(|(file, _)| file.changed) {
+        if let Err(mut error) = file.save() {
+            // Teardown still needs the original route IDs on retry. Keep all
+            // registration locks held while restoring the snapshots we published.
+            for (path, original) in published.into_iter().rev() {
+                if let Err(restore) = original.save(Some(path)) {
+                    error = std::io::Error::other(format!(
+                        "{error}; could not restore snapshot at {}: {restore}",
+                        path.display()
+                    ));
                 }
-                return Err(route_file_error("save", &file.path, error));
             }
-            published.push((&file.path, original));
+            return Err(route_file_error("save", &file.path, error));
         }
-        Ok::<_, LifecycleError>((result, !published.is_empty()))
-    })?;
+        published.push((&file.path, original));
+    }
+    Ok((result, !published.is_empty()))
+}
+
+fn edit_saved_routes<T>(
+    route_files: RouteFiles<'_>,
+    edit: impl FnOnce(&mut [LockedRouteFile]) -> Result<T, LifecycleError>,
+) -> Result<T, LifecycleError> {
+    let (result, changed) =
+        with_locked_saved_route_paths(route_files, |paths| edit_locked_saved_routes(paths, edit))?;
     if changed {
         refresh_saved_routes_in_daemon(route_files);
     }
@@ -8650,6 +8759,11 @@ fn reload_background_session<S: StateStore>(
 ) -> Result<Option<HostedSessionRecord>, LifecycleError> {
     let record = get_hosted_session_record(store, id)?;
     if let Some(record) = &record
+        && unknown_protocol_personas(store)?.contains(&record.persona.to_ascii_lowercase())
+    {
+        return Ok(None);
+    }
+    if let Some(record) = &record
         && !env
             .lifecycle_fence
             .is_some_and(|f| f.covers(&record.persona))
@@ -8865,6 +8979,8 @@ where
         return Err(acp_native_lifecycle_refusal());
     }
     let (mut v, validated_options) = req.validate_with_permission(env)?;
+    let session_id = format!("{}:{}", v.vendor, v.persona);
+    ensure_known_hosted_protocol(store, &[&session_id], &v.persona)?;
     if list_hosted_sessions(store)?.iter().any(|record| {
         record.persona == v.persona
             && record.session_protocol == SessionProtocolKind::AcpV1Stdio
@@ -8895,12 +9011,8 @@ where
     if v.cwd.is_none() {
         v.cwd = resolve_spin_up_cwd(store, &v.project, env)?;
     }
-    // Before any side effect: an API vendor whose key is missing would register an agent that
-    // can never run.
-    check_api_key(env, &v.vendor)?;
     // An HTTP API vendor has no CLI to host, so no tmux window is ever opened for it.
     let has_runtime = vendor_has_runtime(&v.vendor);
-    let session_id = format!("{}:{}", v.vendor, v.persona);
     // Before the agent is registered: another session's record may hold this session's slug.
     check_slug_free(store, &session_id)?;
     // The unfiltered record carries `created_at_ms`, `restart_count` and `runtime_spawned` over;
@@ -8926,6 +9038,9 @@ where
             existing.as_ref(),
         )?;
     }
+    ensure_known_lifecycle_route_protocol(env.route_files(), &v.persona)?;
+    // A missing API key would leave a registered agent unable to run.
+    check_api_key(env, &v.vendor)?;
     let mut respawn_state = HostedRespawnState::default();
     if let Some(record) = &previous {
         if !recast_staged_in_store && !is_decommissioned(record) {
@@ -9725,9 +9840,15 @@ where
         } else {
             RouteScan::Persist
         };
-        deliver_prompt_matching(env, &v.persona, &session_id, by, &prompt, scan, |route| {
-            spin_up_accepts_hydration_route(&v.vendor, route)
-        })
+        deliver_prompt_matching(
+            env.route_files().with_guarded_store(store),
+            &v.persona,
+            &session_id,
+            by,
+            &prompt,
+            scan,
+            |route| spin_up_accepts_hydration_route(&v.vendor, route),
+        )
     };
     record.runtime_spawned = (record.runtime_spawned || spawned) && survived;
     record.hydration_dispatched = hydration.dispatched;
@@ -9895,6 +10016,7 @@ impl SessionTarget {
         let persona_guess = disc_persona
             .map(|p| p.rsplit(':').next().unwrap_or(&p).to_ascii_lowercase())
             .unwrap_or(derived);
+        ensure_known_hosted_protocol(store, &[raw, &disc_id], &persona_guess)?;
         if validate_slug(&hosted_session_slug(raw)).is_ok()
             && let Some(retired) = get_hosted_session_record(store, raw)?.filter(is_retired_acp)
         {
@@ -10088,9 +10210,9 @@ fn record_for_target<S: AgentRegistry>(
 }
 
 /// `true` when the persona has a live route outside a hosted record (see [`find_route`]).
-fn has_live_route(env: &LifecycleEnv<'_>, target: &SessionTarget) -> bool {
+fn has_live_route(files: RouteFiles<'_>, target: &SessionTarget) -> bool {
     find_route(
-        env.route_files(),
+        files,
         RouteQuery::persona(&target.persona, &target.session_id),
     )
     .is_some()
@@ -10132,7 +10254,7 @@ fn retired_acp_native_successor<S: AgentRegistry>(
 
 /// A caller with local runtime management can treat a decommissioned record as absent
 /// when the persona has a live route (issue #485).
-fn may_adopt_over_decommissioned<S: AgentRegistry>(
+fn may_adopt_over_decommissioned<S: AgentRegistry + StateStore>(
     store: &S,
     env: &LifecycleEnv<'_>,
     target: &SessionTarget,
@@ -10145,7 +10267,10 @@ fn may_adopt_over_decommissioned<S: AgentRegistry>(
     if target.hosted.as_ref().is_some_and(is_retired_acp) {
         return retired_acp_native_successor(store, env, target);
     }
-    Ok(has_live_route(env, target))
+    Ok(has_live_route(
+        env.route_files().with_guarded_store(store),
+        target,
+    ))
 }
 
 /// `target` with its decommissioned record dropped, so adoption creates a new hosted record
@@ -10258,7 +10383,14 @@ fn prepare_decommission_fenced<S: AgentRegistry + StateStore>(
         if let Some(record) = target.hosted.as_ref().filter(|r| r.supervisor_transfer) {
             supervisor_transfer::prepare_handshake(store, env, record, by, &prompt)?
         } else {
-            deliver_prompt(env, &target.persona, &target.session_id, by, &prompt).dispatched
+            deliver_prompt(
+                env.route_files().with_guarded_store(store),
+                &target.persona,
+                &target.session_id,
+                by,
+                &prompt,
+            )
+            .dispatched
         };
 
     let mut record = record_for_target(store, target)?;
@@ -11189,6 +11321,7 @@ pub(crate) fn authorize_teardown<S: AgentRegistry + StateStore>(
 ) -> Result<(), LifecycleError> {
     authorize_unmanaged_teardown(store, target, caller)?;
     external_rebind::reject_pending_handback(store, &target.persona)?;
+    ensure_known_lifecycle_route_protocol(env.route_files(), &target.persona)?;
     if let Some(record) = target.hosted.as_ref().filter(|r| r.supervisor_transfer) {
         return supervisor_transfer::authorize(store, env, record, caller);
     }
@@ -11397,6 +11530,7 @@ fn teardown_session_fenced<S: AgentRegistry + StateStore>(
 ) -> Result<DecommissionResponse, LifecycleError> {
     authorize_unmanaged_teardown(store, target, caller)?;
     external_rebind::reject_pending_handback(store, &target.persona)?;
+    ensure_known_lifecycle_route_protocol(env.route_files(), &target.persona)?;
     let adopted;
     let target = if target
         .hosted
@@ -11933,6 +12067,7 @@ pub fn restart_agent_session<S: StateStore + AgentRegistry + Catalog + MessageSt
     caller: Caller,
 ) -> Result<RestartResponse, LifecycleError> {
     require_manual_restart_authority(caller, by)?;
+    ensure_known_hosted_selector(store, target)?;
     let id = select_restart_target(&list_hosted_sessions(store)?, target)?;
     restart_hosted_session_with_options(store, || Ok(store), env, &id, by, Some(target))
 }
@@ -11980,6 +12115,7 @@ where
     G: std::ops::Deref<Target = S>,
     F: FnMut() -> Result<G, LifecycleError>,
 {
+    ensure_known_hosted_selector(&*store_guard, strict_target.unwrap_or(id))?;
     let initial_record = find_hosted_session(&*store_guard, &[id])?
         .ok_or_else(|| LifecycleError::NotFound(format!("no hosted session `{id}`")))?;
     if env
@@ -12034,6 +12170,7 @@ where
     F: FnMut() -> Result<G, LifecycleError>,
 {
     let store: &S = &store_guard;
+    ensure_known_hosted_selector(store, id)?;
     let mut record = get_hosted_session_by_id(store, id)?
         .ok_or_else(|| LifecycleError::NotFound(format!("no hosted session `{id}`")))?;
     if record.session_protocol != SessionProtocolKind::Native {
@@ -12093,6 +12230,7 @@ where
             record.session_id
         )));
     }
+    ensure_known_lifecycle_route_protocol(env.route_files(), &record.persona)?;
     let automatic = by == AUTO_RESPAWN_ACTOR;
     let now = current_respawn_clock_ms();
     let mut respawn_state = load_hosted_respawn_state(store, &record.session_id)?;
@@ -12927,7 +13065,13 @@ where
             }
         }
     } else {
-        deliver_prompt(env, &record.persona, &record.session_id, by, &prompt)
+        deliver_prompt(
+            env.route_files().with_guarded_store(store),
+            &record.persona,
+            &record.session_id,
+            by,
+            &prompt,
+        )
     };
     record.hydration_dispatched = hydration.dispatched;
     record.hydration_status = hydration.status;
@@ -13335,41 +13479,52 @@ fn confirm_codex_startup<S: StateStore + AgentRegistry, G: std::ops::Deref<Targe
     {
         return;
     }
-    let Some(candidate) = reopen()
-        .ok()
-        .and_then(|store| codex_startup_candidate(&*store, env, record))
-    else {
-        return;
-    };
-    let (_, binding) = &candidate;
-    let (Some(endpoint), Some(generation), Some(adapter)) = (
-        binding.daemon.current_endpoint(),
-        record.hydration_generation.as_deref(),
-        env.host_vendor_adapter(&record.vendor),
-    ) else {
-        return;
-    };
-    let role = reforge_role_label(&binding.role);
-    let observed = adapter.confirms_startup(&fl_core::vendor_adapter::HostedStartupClaim {
-        endpoint,
-        vendor_session_id: &binding.thread,
-        cwd: &binding.cwd,
-        persona: &record.persona,
-        project: &record.project,
-        role: &role,
-        generation,
-        prompt_digest: &binding.prompt_digest,
-    });
-    if !observed {
-        return;
-    }
     with_background_lifecycle_fence(env, record, "codex-startup-confirmation", |env| {
+        let Some((fresh, candidate)) = ({
+            let store = reopen()?;
+            let _assignment = protect.map(|lock| lock(&*store)).transpose()?;
+            reload_background_session(&*store, env, &record.session_id)?
+                .filter(|current| {
+                    current.session_protocol == SessionProtocolKind::Native
+                        && current.hydration_generation == record.hydration_generation
+                })
+                .and_then(|current| {
+                    let candidate = codex_startup_candidate(&*store, env, &current)?;
+                    Some((current, candidate))
+                })
+        }) else {
+            return Ok(());
+        };
+        let (_, binding) = &candidate;
+        let (Some(endpoint), Some(generation), Some(adapter)) = (
+            binding.daemon.current_endpoint(),
+            fresh.hydration_generation.as_deref(),
+            env.host_vendor_adapter(&fresh.vendor),
+        ) else {
+            return Ok(());
+        };
+        let role = reforge_role_label(&binding.role);
+        // Keep this persona fenced, releasing the store and registry lock for the RPC.
+        if !adapter.confirms_startup(&fl_core::vendor_adapter::HostedStartupClaim {
+            endpoint,
+            vendor_session_id: &binding.thread,
+            cwd: &binding.cwd,
+            persona: &fresh.persona,
+            project: &fresh.project,
+            role: &role,
+            generation,
+            prompt_digest: &binding.prompt_digest,
+        }) {
+            return Ok(());
+        }
+
         let store = reopen()?;
         let _assignment = protect.map(|lock| lock(&*store)).transpose()?;
         let Some(fresh) = reload_background_session(&*store, env, &record.session_id)? else {
             return Ok(());
         };
-        if fresh.hydration_generation == record.hydration_generation
+        if fresh.session_protocol == SessionProtocolKind::Native
+            && fresh.hydration_generation.as_deref() == Some(generation)
             && codex_startup_candidate(&*store, env, &fresh).as_ref() == Some(&candidate)
         {
             record_hydration_ack(
@@ -14166,6 +14321,7 @@ fn plan_remodel<S: AgentRegistry + StateStore + Catalog>(
     caller: Caller,
 ) -> Result<RemodelPlan, LifecycleError> {
     let mode = RemodelMode::parse(req.mode.as_deref())?;
+    ensure_known_hosted_protocol(store, &[&target.session_id], &target.persona)?;
     if target.hosted.as_ref().is_some_and(|record| {
         record.session_protocol != SessionProtocolKind::Native && is_live_hosted(record)
     }) {
@@ -16140,7 +16296,13 @@ mod tests {
     fn hydration_status_webhook_transport_is_unconfirmed_and_no_route_is_failed() {
         let home = TempDir::new().unwrap();
         let env = env(&home);
-        let missing = deliver_prompt(&env, "ada", "claude:ada", "owner", "hydrate once");
+        let missing = deliver_prompt(
+            env.route_files(),
+            "ada",
+            "claude:ada",
+            "owner",
+            "hydrate once",
+        );
         assert!(!missing.dispatched);
         assert_eq!(serde_json::to_value(missing.status).unwrap(), "failed");
         webhook_route_file(home.path(), "ada");
@@ -16151,7 +16313,13 @@ mod tests {
             RouteFiles::for_home(Some(home.path())),
             Instant::now(),
         );
-        let sent = deliver_prompt(&env, "ada", "claude:ada", "owner", "hydrate once");
+        let sent = deliver_prompt(
+            env.route_files(),
+            "ada",
+            "claude:ada",
+            "owner",
+            "hydrate once",
+        );
         assert!(sent.dispatched);
         assert_eq!(serde_json::to_value(sent.status).unwrap(), "unconfirmed");
         let (mut stream, _) = listener.accept().unwrap();
@@ -17124,6 +17292,172 @@ mod tests {
             AgentStatus::Active
         );
         assert!(RouteTable::load(Some(&routes)).get("felicity").is_some());
+    }
+
+    #[test]
+    fn round_one_protocol_prepare_preserves_quarantined_generation_and_healthy_sibling() {
+        let store = MemStore::default();
+        let home = TempDir::new().unwrap();
+        let env = env(&home);
+        let generation = next_hydration_generation();
+        for persona in ["ada", "bea"] {
+            let mut record = hosted_record("claude", persona, STATUS_RUNNING, false);
+            record.hydration_generation = Some(generation.clone());
+            record.vendor_session_id = Some(format!("fixture-thread-{persona}"));
+            persist_hosted_session(&store, &record, "fixture").unwrap();
+        }
+
+        let path = webhook_route_file(home.path(), "bea");
+        let mut routes = RouteTable::read_writer_file(&path).unwrap().unwrap();
+        routes.upsert_explicit(
+            "ada",
+            VendorRoute::codex("fixture-quarantined-thread".into(), None),
+            stamp::now(),
+        );
+        let mut raw = serde_json::to_value(routes).unwrap();
+        raw["entries"]["ada"]["route"]["session_protocol"] = serde_json::json!("future_v2");
+        let bytes = serde_json::to_vec(&raw).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+
+        let runtime_rows = || {
+            store
+                .list_state(Some(&StateScope::Workspace), Some(StateConcern::Runtime))
+                .unwrap()
+        };
+        let before = runtime_rows();
+        let prepare = |id| {
+            let target = SessionTarget::resolve(&store, id, None).unwrap();
+            prepare_decommission(&store, &env, &target, "owner", Caller::Owner)
+        };
+        let result = prepare("claude:ada");
+        assert_eq!(
+            runtime_rows(),
+            before,
+            "prepare changed hosted or history state"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert!(
+            matches!(
+                result,
+                Err(LifecycleError::ProtocolConflict {
+                    code: "unknown_session_protocol",
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+
+        let out = prepare("claude:bea").unwrap();
+        assert_eq!(out.status, STATUS_DECOMMISSIONING);
+        let bea = get_hosted_session_by_id(&store, "claude:bea")
+            .unwrap()
+            .unwrap();
+        assert!(bea.hydration_generation.is_none());
+        let ada = get_hosted_session_by_id(&store, "claude:ada")
+            .unwrap()
+            .unwrap();
+        assert_eq!(ada.status, STATUS_RUNNING);
+        assert_eq!(
+            ada.hydration_generation.as_deref(),
+            Some(generation.as_str())
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    enum NativeLifecycleOperation {
+        SpinUp,
+        Restart,
+        Teardown,
+    }
+
+    fn assert_native_lifecycle_refuses_quarantined_route(operation: NativeLifecycleOperation) {
+        let store = MemStore::default();
+        let home = TempDir::new().unwrap();
+        let runtime = FakeRuntime::default();
+        let env = runtime.env(home.path());
+        if operation != NativeLifecycleOperation::SpinUp {
+            let record = hosted_record("claude", "ada", STATUS_STOPPED, false);
+            persist_hosted_session(&store, &record, "fixture").unwrap();
+        }
+        let route_path = webhook_route_file(home.path(), "bea");
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&route_path).unwrap()).unwrap();
+        raw["entries"]["ada"] = serde_json::json!({
+            "persona": "ada",
+            "route": {
+                "kind": "codex",
+                "thread_id": "fixture-quarantined-thread",
+                "session_protocol": "future_v2",
+            },
+            "updated_at": stamp::now(),
+        });
+        let bytes = serde_json::to_vec(&raw).unwrap();
+        std::fs::write(&route_path, &bytes).unwrap();
+
+        let runtime_rows = || {
+            store
+                .list_state(Some(&StateScope::Workspace), Some(StateConcern::Runtime))
+                .unwrap()
+        };
+        let before = runtime_rows();
+        let mut cleared = Vec::new();
+        let result = match operation {
+            NativeLifecycleOperation::SpinUp => spin_up(
+                &store,
+                &env,
+                &req("ada", "assistant", "claude"),
+                "owner",
+                Caller::Owner,
+            )
+            .map(|_| ()),
+            NativeLifecycleOperation::Restart => {
+                restart_hosted_session(&store, &env, "claude:ada", "owner").map(|_| ())
+            }
+            NativeLifecycleOperation::Teardown => {
+                let target = SessionTarget::resolve(&store, "claude:ada", None).unwrap();
+                teardown_session(&store, &env, &target, "owner", Caller::Owner, |key| {
+                    cleared.push(key.to_owned());
+                })
+                .map(|_| ())
+            }
+        };
+        assert!(
+            matches!(
+                result,
+                Err(LifecycleError::ProtocolConflict {
+                    code: "unknown_session_protocol",
+                    ..
+                })
+            ),
+            "{operation:?}: {result:?}"
+        );
+        assert_eq!(runtime_rows(), before, "{operation:?}");
+        assert!(
+            store.list_agents(None, true).unwrap().is_empty(),
+            "{operation:?}"
+        );
+        assert!(runtime.calls.borrow().is_empty(), "{operation:?}");
+        assert!(runtime.presence_calls.borrow().is_empty(), "{operation:?}");
+        assert_eq!(runtime.exists_calls.get(), 0, "{operation:?}");
+        assert_eq!(runtime.owns_calls.get(), 0, "{operation:?}");
+        assert!(cleared.is_empty(), "{operation:?}");
+        assert_eq!(std::fs::read(&route_path).unwrap(), bytes, "{operation:?}");
+    }
+
+    #[test]
+    fn round_one_protocol_native_spin_up_checks_route_before_launch() {
+        assert_native_lifecycle_refuses_quarantined_route(NativeLifecycleOperation::SpinUp);
+    }
+
+    #[test]
+    fn round_one_protocol_native_restart_checks_route_before_launch() {
+        assert_native_lifecycle_refuses_quarantined_route(NativeLifecycleOperation::Restart);
+    }
+
+    #[test]
+    fn round_one_protocol_native_teardown_checks_route_before_cleanup() {
+        assert_native_lifecycle_refuses_quarantined_route(NativeLifecycleOperation::Teardown);
     }
 
     #[test]

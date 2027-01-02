@@ -584,7 +584,11 @@ pub(crate) fn send_service_resume_notice_if_unnotified_in_store<
         && agents
             .iter()
             .any(|a| a.name_key.eq_ignore_ascii_case(&persona) && a.status == AgentStatus::Retired);
-    if is_retired {
+    if is_retired
+        || crate::lifecycle::unknown_protocol_personas(store)
+            .map_err(|error| error.to_string())?
+            .contains(&persona)
+    {
         return Ok(false);
     }
 
@@ -861,12 +865,14 @@ pub(crate) fn reconcile_pass_with(
     memory: &mut Memory,
 ) -> Result<Report, String> {
     let home = state.config.home_override.as_deref();
-    let (agents, hosted, mut epoch) = {
+    let (agents, hosted, blocked, mut epoch) = {
         let store = state.open_store().map_err(|e| e.to_string())?;
+        let blocked = crate::lifecycle::unknown_protocol_personas(&*store)
+            .map_err(|error| error.to_string())?;
         crate::lifecycle::refresh_decommission_tombstones(&*store, home);
         let agents = store.list_agents(None, true).map_err(|e| e.to_string())?;
         let hosted = list_hosted_sessions(&*store).unwrap_or_default();
-        (agents, hosted, epoch_state(&*store))
+        (agents, hosted, blocked, epoch_state(&*store))
     };
     crate::lifecycle::reconcile_acp_sessions_at_boot(state, &hosted);
     let active = |name: &str| {
@@ -904,7 +910,7 @@ pub(crate) fn reconcile_pass_with(
     let mut report = Report::default();
 
     // 1. Register the routes the restored sessions can prove from their own identity.
-    crate::discovery::scan_and_save_route_table(state.route_files());
+    crate::discovery::scan_and_save_route_table_excluding(state.route_files(), &blocked);
     crate::discovery::invalidate_route_discovery_cache();
 
     // 2. Restored panes whose persona is not an active agent get no route.
@@ -917,6 +923,9 @@ pub(crate) fn reconcile_pass_with(
             let PaneOwner::Persona(persona) = pane_owner(pane) else {
                 continue;
             };
+            if persona.as_ref().is_some_and(|name| blocked.contains(name)) {
+                continue;
+            }
             if persona.as_deref().is_some_and(active) {
                 pane_personas.extend(persona);
                 continue;
@@ -978,6 +987,8 @@ pub(crate) fn reconcile_pass_with(
             if record.notified.contains(&name)
                 || memory.notified.contains(&name)
                 || skip.contains(&name)
+                || blocked.contains(&name)
+                || routes.is_protocol_blocked(&name)
                 || !active(&name)
             {
                 continue;

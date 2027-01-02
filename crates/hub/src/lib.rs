@@ -1517,6 +1517,8 @@ impl HubState {
             home_override: self.config.home_override.as_deref(),
             primary_override: self.wire_routes_path.as_deref(),
             socket: Some(&self.wire_socket),
+            workspace: Some(self),
+            guarded_store: None,
         }
     }
 
@@ -1565,11 +1567,40 @@ impl HubState {
     pub fn cached_discovery_snapshot(
         &self,
     ) -> Result<discovery::DiscoveryStoreSnapshot, StoreError> {
+        let mut opened_store = None;
+        let mut snapshot = self.cached_discovery_snapshot_with(|| {
+            let store = self.open_store()?;
+            let snapshot = discovery::snapshot_discovery_store(&store);
+            opened_store = Some(store);
+            Ok(snapshot)
+        })?;
+        // Reuse the cache loader's store on a miss. A hit still has to check for
+        // slots reserved by a writer outside Hub.
+        let store = match opened_store {
+            Some(store) => store,
+            None => self.open_store()?,
+        };
+        snapshot.refresh_protocol_reservations(&store)?;
+        Ok(snapshot)
+    }
+
+    /// The TTL-cached snapshot. The caller must refresh protocol reservations
+    /// with its existing store read before using this view.
+    pub(crate) fn cached_discovery_snapshot_base(
+        &self,
+    ) -> Result<discovery::DiscoveryStoreSnapshot, StoreError> {
+        self.cached_discovery_snapshot_with(|| {
+            let store = self.open_store()?;
+            Ok(discovery::snapshot_discovery_store(&store))
+        })
+    }
+
+    fn cached_discovery_snapshot_with(
+        &self,
+        load: impl FnOnce() -> Result<discovery::DiscoveryStoreSnapshot, StoreError>,
+    ) -> Result<discovery::DiscoveryStoreSnapshot, StoreError> {
         self.discovery_snapshots
-            .get_or_load(self.config.store_path.clone(), Instant::now, || {
-                self.open_store()
-                    .map(|store| discovery::snapshot_discovery_store(&store))
-            })
+            .get_or_load(self.config.store_path.clone(), Instant::now, load)
     }
 
     /// Remember the model an operator chose. `key` is the discovered session id when discovery
@@ -1911,11 +1942,14 @@ impl HubState {
                 .strip_prefix(codex_route::LEGACY_SESSION_ID_PREFIX)
                 .map(str::to_string),
         };
-        let codex_registration =
-            prompt_delivery::capture(self.route_files(), intended_codex_thread_id.as_deref())
-                .ok()
-                .flatten()
-                .map(Arc::new);
+        let codex_registration = prompt_delivery::capture_for_persona(
+            self.route_files(),
+            intended_codex_thread_id.as_deref(),
+            persona.as_deref(),
+        )
+        .ok()
+        .flatten()
+        .map(Arc::new);
         let mut guard = self.prompt_queues.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.has_room(session_key) || effective_body.len() > MAX_QUEUED_PROMPT_BYTES {
             return None;

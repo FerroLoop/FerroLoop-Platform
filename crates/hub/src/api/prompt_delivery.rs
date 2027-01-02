@@ -29,6 +29,8 @@ use crate::{
 pub(crate) enum Refusal {
     #[error("Codex registration changed or is unverified; re-register and resubmit")]
     Route,
+    #[error("{0}")]
+    ProtocolConflict(LifecycleError),
     #[error("Codex registration is busy. Resubmit after the current dispatch finishes.")]
     RouteBusy,
     #[error("Codex registration is busy. Resubmit after the current dispatch finishes.")]
@@ -48,6 +50,7 @@ impl Refusal {
     pub(crate) fn code(&self) -> &'static str {
         match self {
             Self::Route => "target_unverified",
+            Self::ProtocolConflict(_) => "unknown_session_protocol",
             Self::RouteBusy | Self::HandbackPending => "route_registration_busy",
             Self::Pending => "codex_delivery_pending",
             Self::Unavailable | Self::WorkspaceBusy => "codex_journal_unavailable",
@@ -62,7 +65,7 @@ impl Refusal {
         match self {
             Self::RouteBusy | Self::HandbackPending => Some("route_registration_busy"),
             Self::WorkspaceBusy => Some("workspace_busy"),
-            Self::Route | Self::Pending | Self::Unavailable => None,
+            Self::Route | Self::ProtocolConflict(_) | Self::Pending | Self::Unavailable => None,
         }
     }
 
@@ -82,16 +85,22 @@ pub(crate) enum DispatchError {
 }
 
 fn read_effective(primary: &Path, fallback: Option<&Path>) -> io::Result<Option<RouteTable>> {
-    match RouteTable::read_writer_file(primary)? {
+    match RouteTable::read_dispatch_file(primary)? {
         Some(table) => Ok(Some(table)),
         None => fallback
-            .map(RouteTable::read_writer_file)
+            .map(RouteTable::read_dispatch_file)
             .transpose()
             .map(Option::flatten),
     }
 }
 
 fn exact_entry(table: &RouteTable, thread_id: &str) -> Result<Option<RouteEntry>, Refusal> {
+    api::ensure_known_native_prompt_route_protocol(
+        table,
+        ferrohost_codex_route_evidence::VENDOR_ID,
+        thread_id,
+    )
+    .map_err(Refusal::ProtocolConflict)?;
     let key = thread_key(thread_id);
     let mut matches = table.entries.values().filter(|entry| {
         entry
@@ -118,9 +127,18 @@ fn exact_entry(table: &RouteTable, thread_id: &str) -> Result<Option<RouteEntry>
     Ok(Some(entry.clone()))
 }
 
+#[cfg(test)]
 pub(crate) fn capture(
     files: RouteFiles<'_>,
     intended_id: Option<&str>,
+) -> Result<Option<RouteEntry>, Refusal> {
+    capture_for_persona(files, intended_id, None)
+}
+
+pub(crate) fn capture_for_persona(
+    files: RouteFiles<'_>,
+    intended_id: Option<&str>,
+    persona: Option<&str>,
 ) -> Result<Option<RouteEntry>, Refusal> {
     let Some(thread_id) = intended_id else {
         return Ok(None);
@@ -128,7 +146,13 @@ pub(crate) fn capture(
     let primary = files.primary();
     let fallback = files.durable_fallback(&primary);
     match read_effective(&primary, fallback.as_deref()).map_err(|_| Refusal::Route)? {
-        Some(table) => exact_entry(&table, thread_id),
+        Some(table) => {
+            if let Some(persona) = persona {
+                api::ensure_known_prompt_route_protocol(&table, persona)
+                    .map_err(Refusal::ProtocolConflict)?;
+            }
+            exact_entry(&table, thread_id)
+        }
         None => Ok(None),
     }
 }
@@ -141,7 +165,7 @@ pub(crate) fn lock_queue_registration(
 ) -> Result<LockedRouteSnapshot, Refusal> {
     let primary = files.primary();
     let fallback = files.durable_fallback(&primary);
-    let (locks, table) = RouteTable::lock_authoritative_snapshot(
+    let (locks, table) = RouteTable::lock_dispatch_snapshot(
         &primary,
         fallback.as_deref(),
         Instant::now() + Duration::from_secs(2),
@@ -153,6 +177,8 @@ pub(crate) fn lock_queue_registration(
             Refusal::Route
         }
     })?;
+    api::ensure_known_prompt_route_protocol(&table, &observed.persona)
+        .map_err(Refusal::ProtocolConflict)?;
     if !exact_entry(&table, thread_id)?.is_some_and(|current| {
         observed.persona == current.persona && observed.same_registration_identity(&current)
     }) {
@@ -171,6 +197,8 @@ fn verify_lifecycle(
     let Some(persona) = normalize_persona(&entry.persona) else {
         return Err(DispatchError::Refused(Refusal::Route));
     };
+    lifecycle::ensure_known_hosted_protocol(store, &[thread_id], &persona)
+        .map_err(lifecycle_refusal)?;
     if let Err(error) = lifecycle::reject_pending_handback(store, &persona) {
         return Err(DispatchError::Refused(match error {
             LifecycleError::Conflict(_) => Refusal::HandbackPending,
@@ -193,6 +221,7 @@ pub(crate) fn lifecycle_authorizes(
     let Some(persona) = normalize_persona(&entry.persona) else {
         return Ok(false);
     };
+    lifecycle::ensure_known_hosted_protocol(store, &[thread_id], &persona)?;
     lifecycle::reject_pending_handback(store, &persona)?;
     lifecycle_authorizes_for_persona(store, &persona, entry, thread_id)
 }
@@ -315,7 +344,7 @@ pub(crate) fn interrupt(
     state: &HubState,
     observed: &RouteEntry,
     thread: &str,
-) -> Result<&'static str, String> {
+) -> Result<&'static str, LifecycleError> {
     use fl_wire::dispatcher::{plan_interrupt, run_interrupt_checked};
     let invalid =
         || LifecycleError::Conflict("native interrupt target is unverified or changed".into());
@@ -325,7 +354,7 @@ pub(crate) fn interrupt(
             .codex_binding()
             .is_some_and(|binding| binding.raw_thread_id() == thread)
     {
-        return Err(invalid().to_string());
+        return Err(invalid());
     }
     let env = api::lifecycle_env(state);
     lifecycle::with_lifecycle_fence(&env, &observed.persona, "interrupt", |env| {
@@ -363,7 +392,10 @@ pub(crate) fn interrupt(
             }
         };
         let _registration = lock_queue_registration(state.route_files(), thread, observed)
-            .map_err(|_| invalid())?;
+            .map_err(|error| match error {
+                Refusal::ProtocolConflict(error) => error,
+                _ => invalid(),
+            })?;
         let tombstones = fl_wire::identity::checked_decommissioned_session_ids(env.home_override)
             .map_err(|_| invalid())?;
         if tombstones
@@ -391,7 +423,6 @@ pub(crate) fn interrupt(
         .map_err(LifecycleError::Conflict)?;
         Ok(plan.method())
     })
-    .map_err(|e| e.to_string())
 }
 
 pub(crate) fn dispatch(
@@ -411,6 +442,7 @@ pub(crate) fn dispatch(
 fn lifecycle_refusal(error: LifecycleError) -> DispatchError {
     DispatchError::Refused(match error {
         LifecycleError::Conflict(_) => Refusal::RouteBusy,
+        error @ LifecycleError::ProtocolConflict { .. } => Refusal::ProtocolConflict(error),
         _ => Refusal::Route,
     })
 }
@@ -453,7 +485,7 @@ fn dispatch_current(
     let fallback = files.durable_fallback(&primary);
     // Serialize registration changes with the native dispatch. A missing primary
     // may become authoritative even when an exact legacy row is currently readable.
-    let (_route_locks, table) = RouteTable::lock_authoritative_snapshot(
+    let (_route_locks, table) = RouteTable::lock_dispatch_snapshot(
         &primary,
         fallback.as_deref(),
         Instant::now() + Duration::from_secs(2),
@@ -465,6 +497,9 @@ fn dispatch_current(
             _ => Refusal::Route,
         })
     })?;
+    api::ensure_known_prompt_route_protocol(&table, &observed.persona)
+        .map_err(Refusal::ProtocolConflict)
+        .map_err(refuse)?;
     let current = exact_entry(&table, thread_id)
         .map_err(refuse)?
         .filter(|current| current.route == *route)

@@ -55,7 +55,7 @@ use crate::dispatch_diagnostics::{
     RouteRegistrationDiagnostic, SuppressionPhase,
 };
 use crate::dispatcher::{
-    DirectAdmission, RecoveryReadiness, RecoveryTarget, claim_direct_route,
+    DirectAdmission, RecoveryReadiness, RecoveryTarget, RouteReservationChecks, claim_direct_route,
     dispatch_message_for_recipient_on_recovery_target, dispatch_message_for_recipient_with_report,
     hosted_native_control_pending, permits_direct_hosted_route, probe_retained_fence_readiness,
     write_dispatch_receipt,
@@ -2123,12 +2123,6 @@ where
                     self.commit_worker_receipt(receipt, exact, status, increment, at)
                 },
                 |owns_guard| {
-                    if !matches!(
-                        (self.native_route_reserved)(self.store.as_ref(), recipient, &entry.route),
-                        Ok(false)
-                    ) {
-                        return Err(FenceRecoveryOutcome::HostedBindingUnavailable);
-                    }
                     let binding_check = if let Some(ref expected) = binding {
                         (self.recovery_host_lookup)(self.store.as_ref(), recipient, entry).and_then(
                             |current| match current {
@@ -2178,9 +2172,7 @@ where
                     {
                         return Ok(false);
                     }
-                    if !self.recovery_route_is_current(recipient, entry) {
-                        return Err(FenceRecoveryOutcome::RouteChanged);
-                    }
+                    self.checked_native_probe_route(recipient, Some(entry))?;
                     if matches!(
                         &*direct.authorization.borrow(),
                         DirectDispatch::FirstClaim { .. }
@@ -2353,6 +2345,19 @@ where
                         .get(recipient)
                         .filter(|entry| entry.explicit)
                         .cloned();
+                    let explicit_entry = explicit_entry.filter(|entry| {
+                        let latest = RouteTable::load(self.config.routes_path.as_deref());
+                        !latest.is_protocol_blocked(recipient)
+                            && !latest.is_route_protocol_blocked(&entry.route)
+                            && matches!(
+                                (self.native_route_reserved)(
+                                    self.store.as_ref(),
+                                    recipient,
+                                    &entry.route
+                                ),
+                                Ok(false)
+                            )
+                    });
                     let dead_explicit = explicit_entry.is_some_and(|entry| {
                         crate::identity::explicit_route_entry_is_dead(
                             &entry,
@@ -2378,6 +2383,14 @@ where
         &self,
         deadline: Instant,
     ) -> io::Result<(fs::File, MutexGuard<'_, RouteTable>)> {
+        self.lock_route_snapshot(deadline, RouteTable::load_for_write)
+    }
+
+    fn lock_route_snapshot(
+        &self,
+        deadline: Instant,
+        read: impl FnOnce(Option<&Path>) -> io::Result<RouteTable>,
+    ) -> io::Result<(fs::File, MutexGuard<'_, RouteTable>)> {
         let routes_path = self.config.routes_path.as_deref();
         let path = crate::identity::resolve_routes_path(
             routes_path,
@@ -2385,13 +2398,14 @@ where
             None,
         );
         let writer = RouteTable::lock_registration_file_until(&path, deadline)?;
-        let latest = RouteTable::load_for_write(routes_path)?;
+        let latest = read(routes_path)?;
         Ok((writer, self.apply_route_snapshot(latest)))
     }
 
     fn apply_route_snapshot(&self, latest: RouteTable) -> MutexGuard<'_, RouteTable> {
         let mut live = lock(&self.routes);
         let mut previous_disk = lock(&self.routes_disk);
+        live.refresh_protocol_blocks(&latest);
         live.apply_persisted_delta(&previous_disk, &latest, |name| {
             (self.hosted_codex_lookup)(self.store.as_ref(), name)
         });
@@ -2406,11 +2420,22 @@ where
         };
         // Hub can publish a rebind between dispatches. Reflect the checked file
         // in this response without mutating routes or waking delivery workers.
-        if let Ok(latest) = RouteTable::load_for_write(self.config.routes_path.as_deref()) {
-            live.apply_persisted_delta(&previous_disk, &latest, |name| {
-                (self.hosted_codex_lookup)(self.store.as_ref(), name)
-            });
+        let path = self.config.routes_path.as_deref();
+        match RouteTable::load_for_dispatch(path) {
+            Ok(latest) => {
+                live.refresh_protocol_blocks(&latest);
+                live.apply_persisted_delta(&previous_disk, &latest, |name| {
+                    (self.hosted_codex_lookup)(self.store.as_ref(), name)
+                });
+            }
+            Err(_) => live.refresh_protocol_blocks(&RouteTable::load(path)),
         }
+        live.entries.retain(|name, entry| {
+            matches!(
+                (self.native_route_reserved)(self.store.as_ref(), name, &entry.route),
+                Ok(false)
+            )
+        });
         live
     }
 
@@ -2448,8 +2473,10 @@ where
     fn refresh_routes_and_wake_hosted(self: &Arc<Self>) -> io::Result<()> {
         let mut first_holds = Vec::new();
         {
-            let (_writer, routes) =
-                self.lock_route_writer(Instant::now() + REGISTER_ROUTE_DEADLINE)?;
+            let (_writer, routes) = self.lock_route_snapshot(
+                Instant::now() + REGISTER_ROUTE_DEADLINE,
+                RouteTable::load_for_dispatch,
+            )?;
             let mut queues = lock(&self.dispatch_queues);
             let ready: Vec<_> = queues
                 .iter_mut()
@@ -2566,6 +2593,16 @@ where
             Instant::now() + REGISTER_ROUTE_DEADLINE,
         )
         .ok()?;
+        if !matches!(
+            (self.native_route_reserved)(
+                self.store.as_ref(),
+                &receipt.recipient_name,
+                &retry.route.route
+            ),
+            Ok(false)
+        ) {
+            return None;
+        }
         let live = self.apply_route_snapshot(latest);
         live.get(&receipt.recipient_name)
             .is_some_and(|live| retry.route.same_registration_identity(live))
@@ -2722,8 +2759,10 @@ where
         } else {
             // An Owner can publish a route outside this process. Refresh before selecting
             // a transport, keeping the normal receipt/binding gates and replay policy.
-            let (_writer, live) =
-                self.lock_route_writer(Instant::now() + REGISTER_ROUTE_DEADLINE)?;
+            let (_writer, live) = self.lock_route_snapshot(
+                Instant::now() + REGISTER_ROUTE_DEADLINE,
+                RouteTable::load_for_dispatch,
+            )?;
             live.clone()
         };
         let mut working = base.clone();
@@ -2747,8 +2786,11 @@ where
                 })
                 .cloned();
         }
-        report.rechecking_queue_guard = direct.guard_retry.is_some();
         let admitted_recipient = std::cell::RefCell::new(None);
+        let latest_route_protocol_blocked = |persona: &str, route: &VendorRoute| {
+            let latest = RouteTable::load(self.config.routes_path.as_deref());
+            latest.is_protocol_blocked(persona) || latest.is_route_protocol_blocked(route)
+        };
         let (updated, attempted) = dispatch(
             Some(&|receipt| {
                 allows_daemon_dispatch(
@@ -2777,7 +2819,7 @@ where
                     return DirectAdmission::Skip;
                 }
                 #[cfg(test)]
-                {
+                if msg.to.is_direct() || direct.guard_retry.is_some() {
                     let hook = lock(&self.before_direct_route_admission).take();
                     if let Some(hook) = hook {
                         hook();
@@ -2813,6 +2855,15 @@ where
                         return DirectAdmission::DeferQueueGuard;
                     }
                 }
+                if direct.guard_retry.is_none()
+                    && entry
+                        .is_some_and(|entry| latest_route_protocol_blocked(recipient, &entry.route))
+                {
+                    return DirectAdmission::Wait;
+                }
+                if !msg.to.is_direct() {
+                    return DirectAdmission::Permit;
+                }
                 let admission = self.admit_direct_route(receipt, entry, direct, may_have_sent_keys);
                 if direct.guard_retry.is_some() && admission != DirectAdmission::Permit {
                     return DirectAdmission::DeferQueueGuard;
@@ -2823,8 +2874,11 @@ where
                 admission
             }),
             &|native| (self.lookup_native_control_hold)(self.store.as_ref(), native),
-            Some(&|persona, route| {
-                (self.native_route_reserved)(self.store.as_ref(), persona, route)
+            Some(RouteReservationChecks {
+                native: &|persona, route| {
+                    (self.native_route_reserved)(self.store.as_ref(), persona, route)
+                },
+                latest_protocol_blocked: Some(&latest_route_protocol_blocked),
             }),
         );
         // Discovery inside the dispatch also learns replaced sessions and prunes dead routes;
@@ -2834,7 +2888,18 @@ where
             .as_ref()
             .and_then(|hold| hold.attempted_route.clone())
             .or_else(|| working.get(recipient).cloned());
-        let changed = !working.same_routes(&base);
+        let _publication_authority = match self
+            .workspace_registry
+            .as_deref()
+            .map(|store| RegistryAuthorityGuard::acquire(store, false))
+            .transpose()
+        {
+            Ok(authority) => authority,
+            Err(error) => {
+                warn(&format!("cannot update route discovery: {error}"));
+                return Ok((updated, attempted, attempted_route));
+            }
+        };
         let (writer, mut live) =
             match self.lock_route_writer(Instant::now() + REGISTER_ROUTE_DEADLINE) {
                 Ok(writer) => writer,
@@ -2843,6 +2908,16 @@ where
                     return Ok((updated, attempted, attempted_route));
                 }
             };
+        let permitted = |persona: &str, route: &VendorRoute| {
+            matches!(
+                (self.native_route_reserved)(self.store.as_ref(), persona, route),
+                Ok(false)
+            )
+        };
+        // The dispatch may have used an earlier reservation view. Recheck the
+        // entire scan under publication authority before sharing discoveries.
+        working.preserve_reserved_routes(&base, permitted);
+        let changed = !working.same_routes(&base);
         let before = live.clone();
         // Dispatch discovery has no new registration diagnostics of its own.
         working.registration_diagnostics.clear();
@@ -2850,7 +2925,10 @@ where
         if changed && let Err(error) = self.persist_route_change(before, &mut live) {
             warn(&format!("cannot save route discovery: {error}"));
         }
-        let winning_after_merge = live.get(recipient).map(|e| e.route.clone());
+        let winning_after_merge = live
+            .get(recipient)
+            .filter(|entry| permitted(recipient, &entry.route))
+            .map(|entry| entry.route.clone());
         drop(live);
         drop(writer);
         if let Some(winning) = winning_after_merge {
@@ -4235,10 +4313,38 @@ where
         diagnostics.record_fence_recovery(attempt);
     }
 
-    fn recovery_route_is_current(&self, recipient: &str, entry: &RouteEntry) -> bool {
-        lock(&self.routes)
+    /// Read the authoritative route before any native readiness probe or pinned write.
+    /// The writer and live-table guards leave scope before contacting Host.
+    fn checked_native_probe_route(
+        &self,
+        recipient: &str,
+        expected: Option<&RouteEntry>,
+    ) -> Result<RouteEntry, FenceRecoveryOutcome> {
+        let (_writer, routes) = self
+            .lock_route_snapshot(
+                Instant::now() + REGISTER_ROUTE_DEADLINE,
+                RouteTable::load_for_dispatch,
+            )
+            .map_err(|_| FenceRecoveryOutcome::RouteChanged)?;
+        if routes.is_protocol_blocked(recipient) {
+            return Err(FenceRecoveryOutcome::RouteChanged);
+        }
+        let current = routes
             .get(recipient)
-            .is_some_and(|current| entry.same_registration_identity(current))
+            .ok_or(FenceRecoveryOutcome::DeadRoute)?;
+        if expected.is_some_and(|expected| !expected.same_registration_identity(current)) {
+            return Err(FenceRecoveryOutcome::RouteChanged);
+        }
+        if current.route.is_hub_managed() {
+            return Err(FenceRecoveryOutcome::UnsupportedRoute);
+        }
+        if !matches!(
+            (self.native_route_reserved)(self.store.as_ref(), recipient, &current.route),
+            Ok(false)
+        ) {
+            return Err(FenceRecoveryOutcome::HostedBindingUnavailable);
+        }
+        Ok(current.clone())
     }
 
     fn probe_fence_recovery_route(
@@ -4249,15 +4355,7 @@ where
         let Some(route) = route else {
             return Err(FenceRecoveryOutcome::DeadRoute);
         };
-        {
-            let routes = lock(&self.routes);
-            let current = routes
-                .get(recipient)
-                .ok_or(FenceRecoveryOutcome::DeadRoute)?;
-            if !route.same_registration_identity(current) {
-                return Err(FenceRecoveryOutcome::RouteChanged);
-            }
-        }
+        self.checked_native_probe_route(recipient, Some(route))?;
         #[cfg(test)]
         if let Some(hook) = lock(&self.fence_recovery_probe_hook).as_mut() {
             return readiness_result(hook(), true).map(|target| (target, None));
@@ -5435,10 +5533,9 @@ where
                 self.pause_composer_reprobe(&recipient);
                 continue;
             }
-            let route = lock(&self.routes).get(&recipient).map(|e| e.route.clone());
-            let Some(route) = route else {
-                // A missing route still consumes probe budget and is logged, so polling
-                // stays bounded instead of retrying silently forever.
+            let Ok(entry) = self.checked_native_probe_route(&recipient, None) else {
+                // An absent or refused route still consumes probe budget, so
+                // polling stays bounded without probing a stale transport.
                 let counted = {
                     let mut reprobes = lock(&self.composer_occupied_reprobes);
                     reprobes.get_mut(&recipient).map(|entry| {
@@ -5464,21 +5561,22 @@ where
                 }
                 continue;
             };
+            let route = &entry.route;
             let ready = {
                 #[cfg(test)]
                 {
                     let mut hook = lock(&self.composer_probe_hook);
                     if let Some(ref mut f) = *hook {
-                        f(&recipient, &route)
+                        f(&recipient, route)
                     } else if tests::has_test_transport() {
                         None
                     } else {
-                        crate::dispatcher::probe_route_composer_ready(&route)
+                        crate::dispatcher::probe_route_composer_ready(route)
                     }
                 }
                 #[cfg(not(test))]
                 {
-                    crate::dispatcher::probe_route_composer_ready(&route)
+                    crate::dispatcher::probe_route_composer_ready(route)
                 }
             };
             let (probes_run, backoff, payload) = {
@@ -5611,6 +5709,19 @@ where
             crate::identity::host_probes_allowed(self.config.home_override.as_deref());
         let deadline = Instant::now() + REGISTER_ROUTE_DEADLINE;
         for attempt in 0..MAX_REGISTER_ROUTE_ATTEMPTS {
+            let routes_path = self.config.routes_path.as_deref();
+            let latest = RouteTable::load(routes_path);
+            if latest.is_protocol_blocked(&norm)
+                || latest.is_route_protocol_blocked(&route)
+                || !matches!(
+                    (self.native_route_reserved)(self.store.as_ref(), &norm, &route),
+                    Ok(false)
+                )
+            {
+                return LocalResponse::Error {
+                    message: format!("route for `{norm}` is reserved by the Hub"),
+                };
+            }
             let current_incumbent = lock(&self.routes).get(&norm).cloned();
             let mut current_dead = None;
             if explicit
@@ -5626,12 +5737,24 @@ where
                     hydration_generation.as_deref(),
                 );
                 if conflict.is_some() || inc.route.route_pid().is_some() {
+                    // A permitted incoming Hub route can have a reserved Native incumbent.
                     // Run liveness / host probes completely outside all daemon locks.
-                    current_dead = Some(crate::identity::explicit_route_entry_is_dead(
-                        inc,
-                        Some(&norm),
-                        allow_probes,
-                    ));
+                    current_dead = Some(
+                        !latest.is_route_protocol_blocked(&inc.route)
+                            && matches!(
+                                (self.native_route_reserved)(
+                                    self.store.as_ref(),
+                                    &norm,
+                                    &inc.route
+                                ),
+                                Ok(false)
+                            )
+                            && crate::identity::explicit_route_entry_is_dead(
+                                inc,
+                                Some(&norm),
+                                allow_probes,
+                            ),
+                    );
                 }
             }
             let peer_matches = if !hosted_claude_route
@@ -9075,6 +9198,7 @@ mod tests {
         after_awaiting_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         after_inbox_snapshot: SnapshotHook,
         after_queue_guard_inventory: SnapshotHook,
+        after_queue_guard_read: SnapshotHook,
         after_registry_snapshot: SnapshotHook,
         at_delivery_claim: SnapshotHook,
         before_delivery_runtime_lookup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -9102,7 +9226,12 @@ mod tests {
                 self.fail_runtime_reads.store(true, Ordering::SeqCst);
                 return Err(StoreError::Backend(SECRET_FAULT.into()));
             }
-            self.inner.wire_queue_guarded(receipt)
+            let guarded = self.inner.wire_queue_guarded(receipt);
+            let hook = lock(&self.after_queue_guard_read).take();
+            if let Some(hook) = hook {
+                hook();
+            }
+            guarded
         }
 
         fn wire_queue_guarded_receipts(
@@ -9448,6 +9577,598 @@ mod tests {
         (tmp, inner)
     }
 
+    #[test]
+    fn r1_protocol_status_omits_disk_and_workspace_reservations() {
+        let (tmp, mut inner) = fault_rig();
+        Arc::get_mut(&mut inner).unwrap().native_route_reserved =
+            |store, name, route| native_route_reserved(&store.inner, name, route);
+        let mut table = RouteTable::default();
+        for name in ["ada", "held", "bea"] {
+            table.upsert_explicit(
+                name,
+                VendorRoute::Webhook {
+                    socket_path: tmp.path().join(format!("{name}.sock")),
+                },
+                now_at(),
+            );
+        }
+        let primary = inner.config.routes_path.as_deref().unwrap();
+        table.save(Some(primary)).unwrap();
+        inner.refresh_routes_and_wake_hosted().unwrap();
+        let mut malformed = serde_json::to_value(&table).unwrap();
+        malformed["entries"]["ada"]["route"]["session_protocol"] = serde_json::json!("future_v2");
+        malformed["entries"]["bea"]["route"]["invalid_field"] = serde_json::json!(42);
+        let bytes = serde_json::to_vec(&malformed).unwrap();
+        fs::write(primary, &bytes).unwrap();
+        assert!(RouteTable::load_for_dispatch(Some(primary)).is_err());
+        put_recovery_runtime(
+            &inner,
+            "codex",
+            serde_json::json!({
+                "persona": "held", "status": "stopped", "session_protocol": "future_v2"
+            }),
+        );
+
+        let (LocalResponse::Status(status), _) = inner.handle_local_request(LocalRequest::Status {
+            include_codex_queues: true,
+        }) else {
+            panic!("expected status")
+        };
+        assert_eq!(
+            status
+                .routes
+                .iter()
+                .map(|entry| entry.persona.as_str())
+                .collect::<Vec<_>>(),
+            ["bea"]
+        );
+        assert_eq!(fs::read(primary).unwrap(), bytes);
+    }
+
+    #[test]
+    fn r1_protocol_queue_guard_allows_healthy_sibling_and_rechecks_target_reservation() {
+        let (tmp, mut inner) = fault_rig();
+        Arc::get_mut(&mut inner).unwrap().native_route_reserved =
+            |store, name, route| native_route_reserved(&store.inner, name, route);
+        let primary = inner.config.routes_path.as_deref().unwrap();
+        let mut table = RouteTable::default();
+        for name in ["ada", "held"] {
+            table.upsert_explicit(
+                name,
+                VendorRoute::Webhook {
+                    socket_path: tmp.path().join(format!("{name}.sock")),
+                },
+                now_at(),
+            );
+        }
+        table.save(Some(primary)).unwrap();
+        inner.refresh_routes_and_wake_hosted().unwrap();
+        let (_message, receipts) = inner.store.send_wire(mail("held", "deferred")).unwrap();
+        let head = receipts[0].clone();
+        let route = lock(&inner.routes).get("held").unwrap().clone();
+        let retry = QueueGuardRetry {
+            head: head.clone(),
+            route: route.clone(),
+            runtime: None,
+        };
+        let mut snapshot = serde_json::to_value(&table).unwrap();
+        snapshot["entries"]["ada"]["route"]["session_protocol"] = serde_json::json!("future_v2");
+        let bytes = serde_json::to_vec(&snapshot).unwrap();
+        fs::write(primary, &bytes).unwrap();
+        let _order = lock(&inner.enqueue_gate);
+        let try_lock = || inner.lock_queue_guard_retry_route(&retry, &head, Some(&route), false);
+        assert!(try_lock().is_some(), "the healthy seat is still admissible");
+        assert!(!lock(&inner.routes).entries.contains_key("ada"));
+        put_recovery_runtime(
+            &inner,
+            "codex",
+            serde_json::json!({
+                "persona": "held", "status": "stopped", "session_protocol": "future_v2"
+            }),
+        );
+        assert!(
+            try_lock().is_none(),
+            "the retry must recheck the exact target"
+        );
+        assert_eq!(fs::read(primary).unwrap(), bytes);
+    }
+
+    #[test]
+    fn r1_protocol_fallback_rechecks_reservation_after_the_push_returns() {
+        for reserved in [false, true] {
+            let (tmp, mut inner) = fault_rig();
+            Arc::get_mut(&mut inner).unwrap().native_route_reserved =
+                |store, name, route| native_route_reserved(&store.inner, name, route);
+            let socket_path = tmp.path().join("late.sock");
+            let _listener = crate::test_isolation::bind_unix_fixture(&socket_path).unwrap();
+            let mut table = RouteTable::default();
+            table.upsert_explicit(
+                "held",
+                VendorRoute::Webhook {
+                    socket_path: socket_path.clone(),
+                },
+                now_at(),
+            );
+            table.save(inner.config.routes_path.as_deref()).unwrap();
+            inner.refresh_routes_and_wake_hosted().unwrap();
+            let (message, _) = inner.store.send_wire(mail("held", "fallback")).unwrap();
+            let weak = Arc::downgrade(&inner);
+            *lock(&inner.before_worker_receipt_write) = Some(Box::new(move || {
+                // The route was alive during error classification. Make it dead
+                // and optionally reserve it before the daemon's fallback probe.
+                fs::remove_file(socket_path).unwrap();
+                if reserved {
+                    put_recovery_runtime(
+                        &weak.upgrade().unwrap(),
+                        "codex",
+                        serde_json::json!({
+                            "persona": "held", "status": "stopped", "session_protocol": "future_v2"
+                        }),
+                    );
+                }
+            }));
+            let mut report = DispatchReport::default();
+            let (outcome, _) = with_transport(Err("fixture transport error".into()), || {
+                inner
+                    .dispatch_and_propagate(
+                        &message,
+                        "held",
+                        now_at(),
+                        None,
+                        &DirectDispatchAttempt::new(DirectDispatch::Existing),
+                        &mut report,
+                    )
+                    .unwrap()
+            });
+            assert!(matches!(outcome, DispatchOutcome::Unconfirmed));
+            assert_eq!(report.route_dispatch_calls, 1);
+            assert_eq!(
+                report.failure_stages.last(),
+                Some(if reserved {
+                    &FailureStage::UnresolvedReceiptStatus
+                } else {
+                    &FailureStage::DeadExplicitRoute
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn r1_protocol_registration_refuses_before_incumbent_probe_phase() {
+        for disk_blocked in [false, true] {
+            let (_tmp, mut inner) = fault_rig();
+            Arc::get_mut(&mut inner).unwrap().native_route_reserved =
+                |store, name, route| native_route_reserved(&store.inner, name, route);
+            let mut table = RouteTable::default();
+            table.upsert_explicit(
+                "held",
+                VendorRoute::codex("incumbent".into(), None),
+                now_at(),
+            );
+            let primary = inner.config.routes_path.as_deref().unwrap();
+            table.save(Some(primary)).unwrap();
+            inner.refresh_routes_and_wake_hosted().unwrap();
+            if disk_blocked {
+                let mut snapshot = serde_json::to_value(&table).unwrap();
+                snapshot["entries"]["held"]["route"]["session_protocol"] =
+                    serde_json::json!("future_v2");
+                fs::write(primary, snapshot.to_string()).unwrap();
+            } else {
+                put_recovery_runtime(
+                    &inner,
+                    "codex",
+                    serde_json::json!({
+                        "persona": "held", "status": "stopped", "session_protocol": "future_v2"
+                    }),
+                );
+            }
+            let original = fs::read(primary).unwrap();
+            *lock(&inner.registration_probe_hook) = Some(Box::new(|_| {
+                panic!("the registration crossed the unlocked probe phase");
+            }));
+            let (response, _) = inner.handle_local_request(LocalRequest::RegisterRoute {
+                persona: "held".into(),
+                route: VendorRoute::codex("incoming".into(), None),
+                explicit: true,
+                replace: true,
+                hosted_id: None,
+                hydration_generation: None,
+                hosted_session_verified: false,
+                unverified_process: false,
+            });
+            assert!(
+                matches!(response, LocalResponse::Error { message } if message.contains("reserved"))
+            );
+            assert_eq!(fs::read(primary).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn registration_does_not_probe_a_cached_incumbent_with_a_quarantined_native_id() {
+        let (tmp, mut inner) = fault_rig();
+        Arc::get_mut(&mut inner).unwrap().native_route_reserved = |store, _, route| {
+            if route.session_identity() == Some(("codex", "quarantined-incumbent")) {
+                lock(&store.calls).push("incumbent probe admission");
+            }
+            Ok(false)
+        };
+        let incumbent = VendorRoute::codex("quarantined-incumbent".into(), None);
+        let mut table = RouteTable::default();
+        table.upsert_explicit("held", incumbent.clone(), now_at());
+        let primary = inner.config.routes_path.as_deref().unwrap();
+        table.save(Some(primary)).unwrap();
+        inner.refresh_routes_and_wake_hosted().unwrap();
+        assert_eq!(lock(&inner.routes).get("held").unwrap().route, incumbent);
+
+        let mut raw = serde_json::to_value(table).unwrap();
+        let mut quarantined = raw["entries"]
+            .as_object_mut()
+            .unwrap()
+            .remove("held")
+            .unwrap();
+        quarantined["persona"] = serde_json::json!("other");
+        quarantined["route"]["session_protocol"] = serde_json::json!("future_v2");
+        raw["entries"]["other"] = quarantined;
+        let bytes = serde_json::to_vec(&raw).unwrap();
+        fs::write(primary, &bytes).unwrap();
+        let latest = RouteTable::load(Some(primary));
+        assert!(!latest.is_protocol_blocked("held"));
+        assert!(latest.is_route_protocol_blocked(&incumbent));
+
+        let (response, _) = inner.handle_local_request(LocalRequest::RegisterRoute {
+            persona: "held".into(),
+            route: VendorRoute::Webhook {
+                socket_path: tmp.path().join("incoming.sock"),
+            },
+            explicit: true,
+            replace: true,
+            hosted_id: None,
+            hydration_generation: None,
+            hosted_session_verified: false,
+            unverified_process: false,
+        });
+        assert!(
+            matches!(response, LocalResponse::Error { .. }),
+            "{response:?}"
+        );
+        assert!(!lock(&inner.store.calls).contains(&"incumbent probe admission"));
+        assert_eq!(fs::read(primary).unwrap(), bytes);
+    }
+
+    #[test]
+    fn dispatch_fences_cached_routes_with_unsupported_protocol_and_delivers_healthy_sibling() {
+        let (tmp, inner) = fault_rig();
+        let affected_path = tmp.path().join("affected.sock");
+        let healthy_path = tmp.path().join("healthy.sock");
+        let affected = crate::test_isolation::bind_unix_fixture(&affected_path).unwrap();
+        let healthy = crate::test_isolation::bind_unix_fixture(&healthy_path).unwrap();
+        affected.set_nonblocking(true).unwrap();
+        healthy.set_nonblocking(true).unwrap();
+
+        let path = inner.config.routes_path.as_deref().unwrap();
+        let mut table = RouteTable::default();
+        for (name, socket_path) in [("held", affected_path), ("bea", healthy_path)] {
+            table.upsert_explicit(name, VendorRoute::Webhook { socket_path }, now_at());
+        }
+        table.save(Some(path)).unwrap();
+        inner.refresh_routes_and_wake_hosted().unwrap();
+        assert!(lock(&inner.routes).get("held").is_some());
+
+        let mut disk = serde_json::to_value(&table).unwrap();
+        disk["entries"]["held"]["route"]["session_protocol"] = serde_json::json!("future_v2");
+        disk["entries"]["bea"]["route"]["session_protocol"] = serde_json::json!("native");
+        let bytes = serde_json::to_vec(&disk).unwrap();
+        fs::write(path, &bytes).unwrap();
+        let affected_message = run_fault_job(&inner, "held");
+        assert!(inner.store.list_wire_receipts(&affected_message).unwrap()[0].is_unattempted());
+        assert_eq!(
+            affected.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let status = inner.routes_for_status();
+        assert!(status.get("held").is_none());
+        assert!(status.get("bea").is_some());
+        assert!(lock(&inner.routes).get("held").is_none());
+
+        let healthy_message = run_fault_job(&inner, "bea");
+        assert!(
+            healthy.accept().is_ok(),
+            "healthy route did not receive its push"
+        );
+        assert_eq!(
+            inner.store.list_wire_receipts(&healthy_message).unwrap()[0].status,
+            DeliveryStatus::Acked
+        );
+        let (response, _) = inner.handle_local_request(LocalRequest::UnregisterRoute {
+            persona: "bea".into(),
+        });
+        assert!(
+            matches!(response, LocalResponse::Error { .. }),
+            "{response:?}"
+        );
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn quarantined_native_thread_fences_cached_alias_before_any_socket_connection() {
+        for publish_after_selection in [false, true] {
+            let (tmp, inner) = fault_rig();
+            let blocked_socket = tmp.path().join("blocked.sock");
+            let healthy_socket = tmp.path().join("healthy.sock");
+            let blocked = crate::test_isolation::bind_unix_fixture(&blocked_socket).unwrap();
+            let healthy = crate::test_isolation::bind_unix_fixture(&healthy_socket).unwrap();
+            blocked.set_nonblocking(true).unwrap();
+            healthy.set_nonblocking(true).unwrap();
+
+            let key_path = tmp.path().join("0.key");
+            fs::write(&key_path, r#"{"peerToken":"fixture"}"#).unwrap();
+            let path = inner.config.routes_path.as_deref().unwrap();
+            let mut routes = RouteTable::default();
+            routes.upsert_explicit(
+                "alias",
+                VendorRoute::Claude {
+                    pid: 0,
+                    session_id: "blocked-thread".into(),
+                    socket_path: blocked_socket,
+                    key_path: Some(key_path),
+                },
+                now_at(),
+            );
+            routes.upsert_explicit(
+                "bea",
+                VendorRoute::Webhook {
+                    socket_path: healthy_socket,
+                },
+                now_at(),
+            );
+            routes.save(Some(path)).unwrap();
+            inner.refresh_routes_and_wake_hosted().unwrap();
+            assert!(lock(&inner.routes).get("alias").is_some());
+
+            let mut disk = serde_json::to_value(&routes).unwrap();
+            let mut ada = disk["entries"]["alias"].clone();
+            ada["persona"] = serde_json::json!("ada");
+            ada["route"]["session_protocol"] = serde_json::json!("future_v2");
+            disk["entries"]["ada"] = ada;
+            if publish_after_selection {
+                disk["entries"].as_object_mut().unwrap().remove("alias");
+            }
+            let bytes = serde_json::to_vec(&disk).unwrap();
+            if publish_after_selection {
+                let bytes = bytes.clone();
+                let path = path.to_owned();
+                *lock(&inner.before_direct_route_admission) =
+                    Some(Box::new(move || fs::write(path, bytes).unwrap()));
+            } else {
+                fs::write(path, &bytes).unwrap();
+            }
+
+            let message = run_fault_job(&inner, "alias");
+            assert!(inner.store.list_wire_receipts(&message).unwrap()[0].is_unattempted());
+            assert_eq!(
+                blocked.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            assert!(inner.routes_for_status().get("alias").is_none());
+
+            let message = run_fault_job(&inner, "bea");
+            assert!(healthy.accept().is_ok());
+            assert_eq!(
+                inner.store.list_wire_receipts(&message).unwrap()[0].status,
+                DeliveryStatus::Acked
+            );
+            assert_eq!(fs::read(path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn r1_vendor_scope_fanout_checks_late_quarantine_before_socket_connection() {
+        let (tmp, inner) = fault_rig();
+        let blocked_socket = tmp.path().join("blocked-fanout.sock");
+        let healthy_socket = tmp.path().join("healthy-fanout.sock");
+        let blocked = crate::test_isolation::bind_unix_fixture(&blocked_socket).unwrap();
+        let healthy = crate::test_isolation::bind_unix_fixture(&healthy_socket).unwrap();
+        blocked.set_nonblocking(true).unwrap();
+        healthy.set_nonblocking(true).unwrap();
+
+        for name in ["alias", "bea"] {
+            inner
+                .store
+                .register_agent(RegisterAgentArgs {
+                    display_name: name.into(),
+                    email: None,
+                    project: "fixture".into(),
+                    role: AgentRole::Assistant,
+                    extra_areas: Vec::new(),
+                    create_area: true,
+                    replace: false,
+                    at: At::from_unix_millis(1),
+                    by: "test".into(),
+                })
+                .unwrap();
+        }
+        let key_path = tmp.path().join("0.key");
+        fs::write(&key_path, r#"{"peerToken":"fixture"}"#).unwrap();
+        let path = inner.config.routes_path.clone().unwrap();
+        let mut routes = RouteTable::default();
+        routes.upsert_explicit(
+            "alias",
+            VendorRoute::Claude {
+                pid: 0,
+                session_id: "blocked-fanout-thread".into(),
+                socket_path: blocked_socket,
+                key_path: Some(key_path),
+            },
+            now_at(),
+        );
+        routes.upsert_explicit(
+            "bea",
+            VendorRoute::Webhook {
+                socket_path: healthy_socket,
+            },
+            now_at(),
+        );
+        routes.save(Some(&path)).unwrap();
+
+        let mut disk = serde_json::to_value(&routes).unwrap();
+        let mut ada = disk["entries"]["alias"].clone();
+        ada["persona"] = serde_json::json!("ada");
+        ada["route"]["session_protocol"] = serde_json::json!("future_v2");
+        disk["entries"]["ada"] = ada;
+        disk["entries"].as_object_mut().unwrap().remove("alias");
+        let bytes = serde_json::to_vec(&disk).unwrap();
+        *lock(&inner.store.after_queue_guard_read) = Some(Box::new({
+            let path = path.clone();
+            let bytes = bytes.clone();
+            move || fs::write(path, bytes).unwrap()
+        }));
+
+        let mut args = mail("alias", "fan-out with late quarantine");
+        args.to = WireAddress::All;
+        let (message, receipts) = inner.store.send_wire(args).unwrap();
+        assert_eq!(receipts.len(), 2);
+        let deliver = |name| {
+            let direct = DirectDispatchAttempt::new(DirectDispatch::Existing);
+            let mut report = DispatchReport::default();
+            inner
+                .dispatch_and_propagate(&message, name, now_at(), None, &direct, &mut report)
+                .unwrap();
+            report
+        };
+        let report = deliver("alias");
+        assert!(lock(&inner.store.after_queue_guard_read).is_none());
+        assert_eq!(report.route_dispatch_calls, 0, "{report:?}");
+        assert!(report.waiting_for_hosted_registration, "{report:?}");
+        assert_eq!(
+            blocked.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        deliver("bea");
+        assert!(healthy.accept().is_ok());
+        let receipts = inner.store.list_wire_receipts(&message.id).unwrap();
+        assert!(
+            receipts
+                .iter()
+                .find(|rcpt| rcpt.recipient_name == "alias")
+                .unwrap()
+                .is_unattempted()
+        );
+        assert_eq!(
+            receipts
+                .iter()
+                .find(|rcpt| rcpt.recipient_name == "bea")
+                .unwrap()
+                .status,
+            DeliveryStatus::Acked
+        );
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn dispatch_does_not_open_native_or_managed_socket_for_reserved_future_protocol() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for managed in [false, true] {
+            let (tmp, mut inner) = fault_rig();
+            Arc::get_mut(&mut inner).unwrap().native_route_reserved =
+                |store, name, route| native_route_reserved(&store.inner, name, route);
+            let dir = tmp.path().join("private");
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let path = dir.join("push.sock");
+            let listener = crate::test_isolation::bind_unix_fixture(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+
+            let mut table = RouteTable::default();
+            if managed {
+                table
+                    .install_hub_managed_route(
+                        "held",
+                        VendorRoute::HubManaged {
+                            vendor: "antigravity".into(),
+                            hosted_id: "antigravity:held".into(),
+                            session_protocol: fl_core::SessionProtocolKind::AcpV1Stdio,
+                            native_session_id: "old-conversation".into(),
+                            generation: 4,
+                            hub_socket_path: path,
+                        },
+                        now_at(),
+                    )
+                    .unwrap();
+            } else {
+                table.upsert_explicit("held", VendorRoute::Webhook { socket_path: path }, now_at());
+            }
+            let route_file = inner.config.routes_path.as_deref().unwrap();
+            table.save(Some(route_file)).unwrap();
+            let original = fs::read(route_file).unwrap();
+            put_recovery_runtime(
+                &inner,
+                "antigravity",
+                serde_json::json!({
+                    "session_id": "antigravity:held",
+                    "session_protocol": "future_v2",
+                    "status": "stopped",
+                }),
+            );
+
+            let message = run_fault_job(&inner, "held");
+            assert!(
+                inner.store.list_wire_receipts(&message).unwrap()[0].is_unattempted(),
+                "managed={managed}"
+            );
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock,
+                "managed={managed}"
+            );
+            assert_eq!(fs::read(route_file).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn dispatch_scan_does_not_publish_native_routes_for_reserved_future_protocol() {
+        let (tmp, mut inner) = fault_rig();
+        Arc::get_mut(&mut inner).unwrap().native_route_reserved =
+            |store, name, route| native_route_reserved(&store.inner, name, route);
+
+        let home = tmp.path().join(".codex");
+        fs::create_dir(&home).unwrap();
+        fs::write(
+            home.join("session_index.jsonl"),
+            concat!(
+                r#"{"id":"reserved-thread","agentName":"Held"}"#,
+                "\n",
+                r#"{"id":"healthy-thread","agentName":"Bea"}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let route_file = inner.config.routes_path.as_deref().unwrap();
+        RouteTable::default().save(Some(route_file)).unwrap();
+        lock(&inner.routes).entries.clear();
+        put_recovery_runtime(
+            &inner,
+            "antigravity",
+            serde_json::json!({
+                "session_id": "antigravity:held",
+                "session_protocol": "future_v2",
+                "status": "stopped",
+            }),
+        );
+
+        let message = run_fault_job(&inner, "held");
+        assert!(inner.store.list_wire_receipts(&message).unwrap()[0].is_unattempted());
+        let saved = RouteTable::load_for_write(Some(route_file)).unwrap();
+        let live = lock(&inner.routes);
+        for table in [&saved, &*live] {
+            assert!(table.get("bea").is_some(), "healthy discovery must survive");
+            assert!(table.get("held").is_none(), "reserved route was published");
+        }
+    }
+
     fn fault_rig_with_store<S>(tmp: &TempDir, store: S) -> Arc<DaemonInner<FaultStore<S>>>
     where
         S: MessageStore + StateStore + AgentRegistry + Send + Sync + 'static,
@@ -9462,6 +10183,7 @@ mod tests {
             after_awaiting_snapshot: Mutex::new(None),
             after_inbox_snapshot: Mutex::new(None),
             after_queue_guard_inventory: Mutex::new(None),
+            after_queue_guard_read: Mutex::new(None),
             after_registry_snapshot: Mutex::new(None),
             at_delivery_claim: Mutex::new(None),
             before_delivery_runtime_lookup: Mutex::new(None),
@@ -9533,9 +10255,9 @@ mod tests {
         recipient: &str,
         report: &mut DispatchReport,
         write_receipt: Option<&crate::dispatcher::DispatchReceiptWriter<'_>>,
-        admit_direct: Option<&crate::dispatcher::DirectRouteAdmission<'_>>,
+        admit_route: Option<&crate::dispatcher::RouteDispatchAdmission<'_>>,
         lookup_control_hold: &crate::dispatcher::NativeControlLookup<'_>,
-        native_route_reservation: Option<&crate::hub_managed::NativeRouteReservation<'_>>,
+        route_reservations: Option<RouteReservationChecks<'_>>,
     ) -> (Vec<DeliveryReceipt>, Option<bool>) {
         if TRANSPORT_RESULT.with(|cell| cell.borrow().is_some()) {
             crate::dispatcher::dispatch_message_for_recipient_with_test_dispatch(
@@ -9548,7 +10270,7 @@ mod tests {
                 recipient,
                 report,
                 write_receipt,
-                admit_direct,
+                admit_route,
                 |_, _| {
                     TRANSPORT_CALLS.with(|n| n.set(n.get() + 1));
                     TRANSPORT_PANIC.with(|flag| {
@@ -9570,9 +10292,9 @@ mod tests {
                 recipient,
                 report,
                 write_receipt,
-                admit_direct,
+                admit_route,
                 lookup_control_hold,
-                native_route_reservation,
+                route_reservations,
             )
         }
     }
@@ -10023,6 +10745,84 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    fn publish_unsupported_wire_protocol(inner: &DaemonInner<FaultStore>) {
+        let path = inner.config.routes_path.as_deref().unwrap();
+        let mut disk = serde_json::to_value(&*lock(&inner.routes)).unwrap();
+        disk["entries"]["held"]["route"]["session_protocol"] = serde_json::json!("future_v2");
+        fs::write(path, serde_json::to_vec(&disk).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn native_recovery_probes_skip_unknown_protocol_in_disk_or_store() {
+        for reserve_in_store in [false, true] {
+            let (_tmp, mut inner, listener, first, since) = timed_recovery_fixture();
+            Arc::get_mut(&mut inner).unwrap().native_route_reserved =
+                |store, name, route| native_route_reserved(&store.inner, name, route);
+            let probes = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&probes);
+            *lock(&inner.fence_recovery_probe_hook) = Some(Box::new(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                RecoveryReadiness::Hold(FenceRecoveryOutcome::SeatBusy)
+            }));
+            if reserve_in_store {
+                put_recovery_runtime(
+                    &inner,
+                    "codex",
+                    serde_json::json!({
+                        "session_id": "codex:held",
+                        "session_protocol": null,
+                        "status": "running",
+                    }),
+                );
+            } else {
+                publish_unsupported_wire_protocol(&inner);
+            }
+
+            inner.poll_retained_fences(At::from_unix_millis(since.unix_millis() + 300_000));
+
+            assert_eq!(probes.load(Ordering::SeqCst), 0, "store={reserve_in_store}");
+            assert!(inner.is_recipient_fenced("held"));
+            let receipt = &inner.store.list_wire_receipts(&first).unwrap()[0];
+            assert_eq!(receipt.status, DeliveryStatus::Pending);
+            assert_eq!(receipt.attempts, 1);
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[test]
+    fn native_recovery_refuses_unsupported_protocol_published_after_the_last_probe() {
+        let (_tmp, inner, listener, first, since) = timed_recovery_fixture();
+        let daemon = Arc::downgrade(&inner);
+        let mut probes = 0;
+        *lock(&inner.fence_recovery_probe_hook) = Some(Box::new(move || {
+            probes += 1;
+            if probes == 2 {
+                publish_unsupported_wire_protocol(&daemon.upgrade().unwrap());
+            }
+            RecoveryReadiness::Ready(crate::dispatcher::RecoveryTarget::FixtureWebhook)
+        }));
+
+        inner.poll_retained_fences(At::from_unix_millis(since.unix_millis() + 300_000));
+
+        wait_on_recovery(|| {
+            !inner
+                .diagnostics_snapshot()
+                .fence_recovery_attempts
+                .is_empty()
+        });
+        assert!(inner.is_recipient_fenced("held"));
+        let receipt = &inner.store.list_wire_receipts(&first).unwrap()[0];
+        assert_eq!(receipt.status, DeliveryStatus::Pending);
+        assert_eq!(receipt.attempts, 1);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]
@@ -25887,6 +26687,57 @@ printf '%s\n' "$3" >> '{}'
             !lock(&inner.composer_occupied_reprobes).contains_key("held"),
             "reprobe state must be cleared once delivery resolves"
         );
+    }
+
+    #[test]
+    fn composer_probe_skips_unknown_protocol_in_disk_or_store() {
+        for reserve_in_store in [false, true] {
+            let (tmp, mut inner) = fault_rig();
+            Arc::get_mut(&mut inner).unwrap().native_route_reserved =
+                |store, name, route| native_route_reserved(&store.inner, name, route);
+            let socket_path = tmp.path().join("composer-protocol.sock");
+            let listener = crate::test_isolation::bind_unix_fixture(&socket_path).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            lock(&inner.routes).upsert_explicit(
+                "held",
+                VendorRoute::Webhook { socket_path },
+                now_at(),
+            );
+            let occupied = "composer_occupied_by_non_wire_input: composer holds non-wire input or active dialog; holding delivery without sending keys";
+            let id = with_transport(Err(occupied.into()), || run_fault_job(&inner, "held"));
+            let probes = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&probes);
+            *lock(&inner.composer_probe_hook) = Some(Box::new(move |_, _| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Some(false)
+            }));
+            if reserve_in_store {
+                put_recovery_runtime(
+                    &inner,
+                    "codex",
+                    serde_json::json!({
+                        "session_id": "codex:held",
+                        "session_protocol": "future_v2",
+                        "status": "stopped",
+                    }),
+                );
+            } else {
+                publish_unsupported_wire_protocol(&inner);
+            }
+
+            let due = lock(&inner.composer_occupied_reprobes)["held"]
+                .next_probe_at
+                .clone();
+            inner.poll_composer_occupied_holds(due);
+
+            assert_eq!(probes.load(Ordering::SeqCst), 0, "store={reserve_in_store}");
+            assert!(inner.is_recipient_fenced("held"));
+            assert!(inner.store.list_wire_receipts(&id).unwrap()[0].is_unattempted());
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
     }
 
     #[test]

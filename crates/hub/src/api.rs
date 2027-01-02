@@ -2652,9 +2652,20 @@ fn handle_post_wire_send(
     let deliverable = |rcpt: &DeliveryReceipt| {
         rcpt.status == DeliveryStatus::Pending && rcpt.attempts < MAX_DELIVER
     };
+    let Ok(protocol_reservations) = state
+        .open_store()
+        .and_then(|store| lifecycle::unknown_protocol_personas(&*store))
+    else {
+        return respond(msg, receipts);
+    };
     let to_deliver: Vec<&DeliveryReceipt> = receipts
         .iter()
-        .filter(|rcpt| deliverable(rcpt) && normalize_persona(&rcpt.recipient_name).is_some())
+        .filter(|rcpt| {
+            deliverable(rcpt)
+                && normalize_persona(&rcpt.recipient_name).is_some_and(|name| {
+                    !protocol_reservations.contains(&name) && !routes.is_protocol_blocked(&name)
+                })
+        })
         .collect();
     let missing_route = to_deliver
         .iter()
@@ -2670,6 +2681,20 @@ fn handle_post_wire_send(
             Ok(None)
         )
     };
+    let disk_allows = |persona: &str, route: &fl_wire::identity::VendorRoute| {
+        let latest = files.load();
+        !latest.is_protocol_blocked(persona) && !latest.is_route_protocol_blocked(route)
+    };
+    let allowed = |receipt: &DeliveryReceipt, route: &fl_wire::identity::VendorRoute| {
+        let persona = &receipt.recipient_name;
+        disk_allows(persona, route)
+            && state.open_store().is_ok_and(|store| {
+                matches!(
+                    fl_wire::hub_managed::native_route_reserved(&*store, persona, route),
+                    Ok(false)
+                )
+            })
+    };
     let mut any_updated = false;
     for rcpt in &receipts {
         if !deliverable(rcpt) {
@@ -2678,12 +2703,18 @@ fn handle_post_wire_send(
         let Some(mut entry) = routes.get(&rcpt.recipient_name).cloned() else {
             continue;
         };
-        if scan_started.is_none() && crate::lifecycle::undeliverable(&entry.route).is_some() {
-            // Nothing was sent on the saved route: the session may have been replaced since it
-            // was saved, so scan once and push on the route the scan found, if any.
+        // Liveness itself can connect to the Host. Recheck reserved recipients even
+        // if a different recipient already started discovery.
+        if !allowed(rcpt, &entry.route) {
+            continue;
+        }
+        if scan_started.is_none() && lifecycle::undeliverable(&entry.route).is_some() {
             scan_routes_once(&mut routes, home, &mut scan_started);
             if let Some(fresh) = routes.get(&rcpt.recipient_name).cloned() {
                 entry = fresh;
+            }
+            if !allowed(rcpt, &entry.route) {
+                continue;
             }
         }
         if msg.to.is_direct() {
@@ -2699,6 +2730,18 @@ fn handle_post_wire_send(
                 #[cfg(test)]
                 if let Some(change_ownership) = BEFORE_WIRE_DELIVERY_CLAIM.take() {
                     change_ownership(&store, &msg);
+                }
+                if !disk_allows(&rcpt.recipient_name, &entry.route)
+                    || !matches!(
+                        fl_wire::hub_managed::native_route_reserved(
+                            &*store,
+                            &rcpt.recipient_name,
+                            &entry.route,
+                        ),
+                        Ok(false)
+                    )
+                {
+                    return None;
                 }
                 store
                     .claim_wire_delivery_if_runtime(rcpt, runtime.as_ref())
@@ -2716,18 +2759,25 @@ fn handle_post_wire_send(
         if let Some(before_push) = BEFORE_WIRE_DELIVERY_PUSH.take() {
             before_push(state, rcpt);
         }
+        if !allowed(rcpt, &entry.route) {
+            continue;
+        }
         let Some(mut pushed) =
             push_to_route_for_receipt(|| state.open_store(), &entry.route, rcpt, &msg)
         else {
             continue;
         };
-        if scan_started.is_none() && matches!(pushed, Err(PushError::NotConnected(_))) {
+        if scan_started.is_none()
+            && matches!(pushed, Err(PushError::NotConnected(_)))
+            && allowed(rcpt, &entry.route)
+        {
             // The saved route's receiver was never reached, so nothing was delivered: scan once
             // and push on the route the scan found, when it is a different one.
             scan_routes_once(&mut routes, home, &mut scan_started);
             if let Some(fresh) = routes
                 .get(&rcpt.recipient_name)
                 .filter(|fresh| fresh.route != entry.route)
+                && allowed(rcpt, &fresh.route)
                 && (!msg.to.is_direct()
                     || state
                         .open_store()
@@ -6509,12 +6559,19 @@ fn discovered_session_target<'a>(
     {
         return Some(matched);
     }
-    let native = trimmed.strip_prefix(codex_route::LEGACY_SESSION_ID_PREFIX)?;
-    uuid::Uuid::parse_str(native).ok()?;
+    let native = legacy_codex_native_id(trimmed)?;
     sessions
         .iter()
         .find(|session| session.id == native)
         .filter(|session| session.adapter == codex_route::VENDOR_ID)
+}
+
+fn legacy_codex_native_id(selector: &str) -> Option<&str> {
+    let native = selector
+        .trim()
+        .strip_prefix(codex_route::LEGACY_SESSION_ID_PREFIX)?;
+    uuid::Uuid::parse_str(native).ok()?;
+    Some(native)
 }
 
 fn has_other_vendor_session_for_persona(
@@ -6656,23 +6713,6 @@ fn no_route_error(persona: Option<&str>, fallback_session_id: &str) -> String {
         "no active vendor route for `{}`",
         persona.unwrap_or(fallback_session_id)
     )
-}
-
-/// Send on the session's route; a saved route that fails the pre-delivery check, or whose
-/// receiver could not be reached at all, is swapped for the one a rescan finds (see
-/// [`crate::lifecycle::dispatch_with_rediscovery`]). The outer `Err` is the no-route error.
-fn dispatch_to_session_route<T>(
-    state: &HubState,
-    persona: Option<&str>,
-    canonical_id: &str,
-    send: impl FnMut(&fl_wire::identity::VendorRoute) -> Result<T, PushError>,
-) -> Result<Result<T, String>, String> {
-    crate::lifecycle::dispatch_with_rediscovery(
-        state.route_files(),
-        session_route_query(persona, canonical_id),
-        send,
-    )
-    .ok_or_else(|| no_route_error(persona, canonical_id))
 }
 
 #[cfg(test)]
@@ -6897,6 +6937,8 @@ fn require_intended_vendor(
 enum OperatorPromptError {
     #[error("{0}")]
     Push(PushError),
+    #[error("{0}")]
+    Lifecycle(LifecycleError),
     #[error("resolved route does not match the requested vendor")]
     VendorMismatch,
     #[error("resolved route does not serve the requested session")]
@@ -7150,9 +7192,9 @@ fn capture_codex_prompt_registration(
     thread: Option<&str>,
     selected: Option<&RouteEntry>,
 ) -> Result<Option<std::sync::Arc<RouteEntry>>, prompt_delivery::Refusal> {
-    use prompt_delivery::{Refusal, capture};
+    use prompt_delivery::{Refusal, capture_for_persona};
 
-    let current = capture(files, thread)?;
+    let current = capture_for_persona(files, thread, selected.map(|entry| entry.persona.as_str()))?;
     let Some(selected) = selected else {
         return Ok(current.map(std::sync::Arc::new));
     };
@@ -7171,11 +7213,112 @@ fn capture_codex_prompt_registration(
     }
 }
 
+pub(crate) fn ensure_known_prompt_route_protocol(
+    routes: &RouteTable,
+    selector: &str,
+) -> Result<(), LifecycleError> {
+    if routes.is_protocol_blocked_selector(selector)
+        || legacy_codex_native_id(selector).is_some_and(|native| {
+            routes.is_native_session_protocol_blocked(codex_route::VENDOR_ID, native)
+        })
+    {
+        return Err(unknown_prompt_route_protocol(selector));
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_known_native_prompt_route_protocol(
+    routes: &RouteTable,
+    vendor: &str,
+    native_id: &str,
+) -> Result<(), LifecycleError> {
+    if routes.is_protocol_blocked(native_id)
+        || routes.is_native_session_protocol_blocked(vendor, native_id)
+    {
+        return Err(unknown_prompt_route_protocol(native_id));
+    }
+    Ok(())
+}
+
+fn unknown_prompt_route_protocol(selector: &str) -> LifecycleError {
+    LifecycleError::ProtocolConflict {
+        code: "unknown_session_protocol",
+        detail: format!(
+            "The route for `{selector}` uses an unsupported or invalid session protocol"
+        ),
+    }
+}
+
+fn ensure_known_prompt_protocol(
+    store: &impl fl_core::store::StateStore,
+    routes: &RouteTable,
+    id: &str,
+    persona: Option<&str>,
+    selected: Option<&fl_wire::identity::VendorRoute>,
+) -> Result<(), LifecycleError> {
+    let id = id.trim();
+    // With no discovered session, the supplied persona may still be a hosted selector.
+    let raw_selector = persona.unwrap_or(id);
+    let hosted_persona = fl_wire::identity::parse_hosted_identity(raw_selector)
+        .ok()
+        .map(|(_, persona)| persona);
+    let selector = hosted_persona
+        .as_deref()
+        .unwrap_or_else(|| raw_selector.rsplit(':').next().unwrap_or(raw_selector));
+    // Only a selected route with this exact native ID disambiguates its vendor.
+    // Initial requests by bare native ID still use the unqualified reservation.
+    let known_vendor = selected
+        .or_else(|| persona.and_then(|name| routes.get(name).map(|entry| &entry.route)))
+        .filter(|route| {
+            route
+                .session_identity()
+                .is_some_and(|(_, native)| native == id)
+        })
+        .map(fl_wire::identity::VendorRoute::canonical_vendor);
+    if let Some(vendor) = known_vendor {
+        ensure_known_native_prompt_route_protocol(routes, vendor, id)?;
+    } else {
+        ensure_known_prompt_route_protocol(routes, id)?;
+    }
+    if selector != id {
+        ensure_known_prompt_route_protocol(routes, selector)?;
+    }
+    if selected.is_some_and(|route| routes.is_route_protocol_blocked(route)) {
+        return Err(unknown_prompt_route_protocol(id));
+    }
+    let native = legacy_codex_native_id(id).unwrap_or(id);
+    lifecycle::ensure_known_hosted_protocol(store, &[id, native], selector)?;
+    // A native identifier may resolve to a hosted persona even when the reader
+    // filters that persona out of the discovery results.
+    for (name, entry) in &routes.entries {
+        if !name.eq_ignore_ascii_case(selector)
+            && ((entry.route.matches_session_id(id)
+                && known_vendor.is_none_or(|vendor| entry.route.canonical_vendor() == vendor))
+                || selected.is_some_and(|route| route == &entry.route))
+        {
+            ensure_known_prompt_route_protocol(routes, name)?;
+            lifecycle::ensure_known_hosted_protocol(store, &[], name)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn recheck_prompt_protocol(
+    state: &HubState,
+    id: &str,
+    persona: Option<&str>,
+    selected: Option<&fl_wire::identity::VendorRoute>,
+) -> Result<(), LifecycleError> {
+    let store = state.open_store()?;
+    ensure_known_prompt_protocol(&*store, &state.route_files().load(), id, persona, selected)
+}
+
 fn dispatch_operator_prompt_route<T>(
     state: &HubState,
     query: lifecycle::RouteQuery<'_>,
     antigravity_target: Option<&crate::PromptQueueTarget>,
     claim_owned: bool,
+    preflight: impl FnMut(Option<&fl_wire::identity::VendorRoute>) -> Result<(), LifecycleError>,
     mut send: impl FnMut(&fl_wire::identity::VendorRoute) -> Result<T, PushError>,
 ) -> Result<Option<Result<T, PushError>>, OperatorPromptError> {
     if let Some(target) = antigravity_target {
@@ -7215,11 +7358,14 @@ fn dispatch_operator_prompt_route<T>(
         )
         .map(Some)
     } else {
-        Ok(lifecycle::dispatch_with_rediscovery_typed(
+        lifecycle::dispatch_with_route_scan_checked(
             state.route_files(),
             query,
+            lifecycle::RouteScan::Persist,
+            preflight,
             send,
-        ))
+        )
+        .map_err(OperatorPromptError::Lifecycle)
     }
 }
 
@@ -7274,6 +7420,8 @@ fn dispatch_operator_prompt_with_intent_for_session(
         let binding = claude_binding.ok_or_else(|| {
             OperatorPromptError::ClaudeRefused("Claude registration is unbound".into())
         })?;
+        recheck_prompt_protocol(state, session_id, Some(binding.persona_name()), None)
+            .map_err(OperatorPromptError::Lifecycle)?;
         if let Some(claim) = claim {
             claim.begin_claude_dispatch();
         }
@@ -7356,9 +7504,19 @@ fn dispatch_operator_prompt_with_intent_for_session(
         route_query,
         antigravity_target,
         claim.is_some(),
+        |route| recheck_prompt_protocol(state, session_id, persona, route),
         |route| {
             // A second attempt reports its own route and transport evidence.
             deferred_vendor_mismatch = false;
+            if antigravity_target.is_none()
+                && let Err(conflict) =
+                    recheck_prompt_protocol(state, session_id, persona, Some(route))
+            {
+                let error = OperatorPromptError::Lifecycle(conflict);
+                let message = error.to_string();
+                terminal_error = Some(error);
+                return Err(PushError::Failed(message));
+            }
             if route.canonical_vendor() == ANTIGRAVITY_VENDOR && antigravity_target.is_none() {
                 let error = antigravity_prompt_target_refused();
                 let message = error.to_string();
@@ -7567,6 +7725,9 @@ fn dispatch_operator_prompt_with_intent_for_session(
                     }
                     Err(DispatchError::Refused(refusal)) => {
                         let error = match refusal {
+                            Refusal::ProtocolConflict(error) => {
+                                OperatorPromptError::Lifecycle(error)
+                            }
                             Refusal::Route => codex_route_refusal(),
                             _ => OperatorPromptError::CodexJournal(refusal),
                         };
@@ -7740,6 +7901,7 @@ fn with_operator_delivery(
                 | OperatorPromptError::ClaudeRefused(_)
                 | OperatorPromptError::ClaudePeerRefused(_)
                 | OperatorPromptError::VendorMismatch
+                | OperatorPromptError::Lifecycle(_)
                 | OperatorPromptError::SessionReplaced
                 | OperatorPromptError::CodexJournal(_)
                 | OperatorPromptError::AntigravityResetRefused { .. } => "refused",
@@ -7796,6 +7958,11 @@ fn with_operator_delivery(
                 }
                 OperatorPromptError::CodexJournal(refusal) => {
                     fields["refusal_reason"] = json!(refusal.code());
+                }
+                OperatorPromptError::Lifecycle(LifecycleError::ProtocolConflict {
+                    code, ..
+                }) => {
+                    fields["refusal_reason"] = json!(code);
                 }
                 OperatorPromptError::AntigravityResetRefused { code, .. } => {
                     fields["refusal_reason"] = json!(code);
@@ -7958,6 +8125,10 @@ fn complete_operator_queue_item(
             state.finish_bound_claude_hold(key, id, reason.clone(), stream.clone()),
             true,
         ),
+        Err(OperatorPromptError::Lifecycle(LifecycleError::ProtocolConflict { code, detail })) => (
+            state.hold_refused_queued_prompt(key, id, detail.clone(), Some(code), None, None),
+            true,
+        ),
         Err(error @ OperatorPromptError::SessionReplaced) => (
             state.hold_refused_queued_prompt(
                 key,
@@ -8080,26 +8251,32 @@ fn dispatch_unpinned_bridge_prompt(
     session_id: &str,
     sender_name: &str,
     body: &str,
-) -> bool {
+) -> Result<bool, LifecycleError> {
     let mut generic_attempt = false;
-    let result = dispatch_to_session_route(state, persona, session_id, |route| {
-        generic_attempt = route.canonical_vendor() != ANTIGRAVITY_VENDOR;
-        if !generic_attempt {
-            return Err(PushError::Failed(
-                antigravity_prompt_target_refused().to_string(),
-            ));
-        }
-        if route.codex_binding().is_some()
-            && ferrohost_codex_terminal::delivery::is_compact_command(body)
-        {
-            let _workspace = prompt_delivery::admit_control(state)
-                .map_err(|refusal| PushError::Failed(refusal.to_string()))?;
-            return push_operator_prompt_to_route(route, sender_name, body);
-        }
-        push_operator_prompt_to_route(route, sender_name, body)
-    });
-    let Ok(result) = result else {
-        return false;
+    let result = lifecycle::dispatch_with_route_scan_checked(
+        state.route_files(),
+        session_route_query(persona, session_id),
+        lifecycle::RouteScan::Persist,
+        |route| recheck_prompt_protocol(state, session_id, persona, route),
+        |route| {
+            generic_attempt = route.canonical_vendor() != ANTIGRAVITY_VENDOR;
+            if !generic_attempt {
+                return Err(PushError::Failed(
+                    antigravity_prompt_target_refused().to_string(),
+                ));
+            }
+            if route.codex_binding().is_some()
+                && ferrohost_codex_terminal::delivery::is_compact_command(body)
+            {
+                let _workspace = prompt_delivery::admit_control(state)
+                    .map_err(|refusal| PushError::Failed(refusal.to_string()))?;
+                return push_operator_prompt_to_route(route, sender_name, body);
+            }
+            push_operator_prompt_to_route(route, sender_name, body)
+        },
+    )?;
+    let Some(result) = result else {
+        return Ok(false);
     };
     #[cfg(test)]
     AFTER_PROMPT_DISPATCH.with(|hook| {
@@ -8112,7 +8289,73 @@ fn dispatch_unpinned_bridge_prompt(
     if generic_attempt {
         state.mark_session_in_flight_released(session_id);
     }
-    result.is_ok()
+    Ok(result.is_ok())
+}
+
+fn ensure_known_queued_prompt_protocol(
+    store: &impl fl_core::store::StateStore,
+    routes: &RouteTable,
+    session_id: &str,
+    persona: Option<&str>,
+    item: Option<&crate::QueuedOperatorPrompt>,
+) -> Result<(), LifecycleError> {
+    let check = |id: &str,
+                 persona: Option<&str>,
+                 route: Option<&fl_wire::identity::VendorRoute>|
+     -> Result<(), LifecycleError> {
+        ensure_known_prompt_protocol(store, routes, id, persona, route)?;
+        // Older queue keys can retain this spelling. This check only reserves
+        // the identity; it does not add a dispatch alias or permit a new target.
+        if let Some(native) = id
+            .trim()
+            .strip_prefix("codex-session-")
+            .filter(|native| uuid::Uuid::parse_str(native).is_ok())
+        {
+            let alias = format!("{}{native}", codex_route::LEGACY_SESSION_ID_PREFIX);
+            ensure_known_prompt_protocol(store, routes, &alias, persona, route)?;
+        }
+        Ok(())
+    };
+    check(session_id, persona, None)?;
+    let Some(item) = item else { return Ok(()) };
+    if item.session_id != session_id || item.persona.as_deref() != persona {
+        check(&item.session_id, item.persona.as_deref(), None)?;
+    }
+    if let Some(binding) = &item.claude_binding {
+        check(binding.native_session(), Some(binding.persona_name()), None)?;
+    }
+    let codex_registration = item.codex_registration.as_deref();
+    if let Some(thread) = item.intended_codex_thread_id.as_deref() {
+        check(
+            thread,
+            codex_registration
+                .map(|entry| entry.persona.as_str())
+                .or(item.persona.as_deref()),
+            codex_registration.map(|entry| &entry.route),
+        )?;
+    }
+    let antigravity_registration = if let Some(target) = &item.antigravity_target {
+        let registration = target.registration.as_deref();
+        check(
+            &target.session_id,
+            target.persona.as_deref(),
+            registration.map(|entry| &entry.route),
+        )?;
+        registration
+    } else {
+        None
+    };
+    for entry in [codex_registration, antigravity_registration]
+        .into_iter()
+        .flatten()
+    {
+        let id = entry
+            .route
+            .session_identity()
+            .map_or(item.session_id.as_str(), |(_, native)| native);
+        check(id, Some(&entry.persona), Some(&entry.route))?;
+    }
+    Ok(())
 }
 
 /// Automatically drain and dispatch the next queued operator prompt for any session whose
@@ -8136,8 +8379,13 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
         snapshot_discovery_store(&store)
     };
     let home = state.config.home_override.as_deref();
+    let routes = state.route_files().load();
     for session_id in keys {
-        if state.schedule_acp_queue_drain(&session_id)
+        let head = state.session_queue(&session_id).into_iter().next();
+        if !state.open_store().is_ok_and(|store| {
+            ensure_known_queued_prompt_protocol(&*store, &routes, &session_id, None, head.as_ref())
+                .is_ok()
+        }) || state.schedule_acp_queue_drain(&session_id)
             || acp::target(&snap.acp_records, &session_id)
                 .is_some_and(|record| record.status != lifecycle::STATUS_DECOMMISSIONED)
         {
@@ -8145,7 +8393,6 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
         }
         // Keep the discovered path across the dispatch: if the file disappears before
         // the post-send observation, it is unknown rather than a new empty transcript.
-        let head = state.session_queue(&session_id).into_iter().next();
         if head
             .as_ref()
             .is_some_and(crate::QueuedOperatorPrompt::is_recovered)
@@ -8465,6 +8712,7 @@ fn drain_ready_session_queues_at(state: &HubState, now_ms: i64) {
                     Err(OperatorPromptError::ClaudeRefused(_)
                         | OperatorPromptError::ClaudePeerRefused(_)
                         | OperatorPromptError::VendorMismatch
+                        | OperatorPromptError::Lifecycle(_)
                         | OperatorPromptError::SessionReplaced
                         | OperatorPromptError::CodexJournal(_)
                         | OperatorPromptError::AntigravityResetRefused { .. }
@@ -8669,6 +8917,21 @@ fn handle_post_queued_prompt_send_now(
     if let Some(refusal) = queued_prompt_refusal(authority, queued_item.as_ref()) {
         return refusal;
     }
+    let protocol = (|| -> Result<(), LifecycleError> {
+        let store = state.open_store()?;
+        let routes = state.route_files().load();
+        ensure_known_queued_prompt_protocol(&*store, &routes, raw_session_id, None, None)?;
+        ensure_known_queued_prompt_protocol(
+            &*store,
+            &routes,
+            &canonical_id,
+            target_persona.as_deref(),
+            queued_item.as_ref(),
+        )
+    })();
+    if let Err(error) = protocol {
+        return lifecycle_error_response(&error);
+    }
     // Explicit Send Now bypasses any automatic transient-busy backoff immediately.
     state.clear_transient_busy_auto_retry(prompt_id);
     // The claim must remember the physical row key so unwind and cancellation
@@ -8764,6 +9027,7 @@ fn handle_post_queued_prompt_send_now(
             Err(OperatorPromptError::ClaudeRefused(_)
                 | OperatorPromptError::ClaudePeerRefused(_)
                 | OperatorPromptError::VendorMismatch
+                | OperatorPromptError::Lifecycle(_)
                 | OperatorPromptError::SessionReplaced
                 | OperatorPromptError::CodexJournal(_)
                 | OperatorPromptError::AntigravityResetRefused { .. }
@@ -9239,7 +9503,7 @@ fn legacy_codex_rebind_persona(
     if !primary_missing() || !legacy.symlink_metadata().ok()?.is_file() {
         return None;
     }
-    let table = RouteTable::read_writer_file(&legacy).ok()??;
+    let table = RouteTable::read_dispatch_file(&legacy).ok()??;
     let names_successor = |id: &str| uuid::Uuid::parse_str(id.trim()).ok() == Some(successor);
     let mut matches = table.entries.iter().filter(|(persona, entry)| {
         persona.eq_ignore_ascii_case(intent)
@@ -9314,6 +9578,21 @@ fn handle_post_session_prompt(
         .map(|(_, persona)| persona.as_str());
     let intended_vendor = hosted_identity.as_ref().map(|(vendor, _)| vendor.clone());
     let files = state.route_files();
+    let routes = files.load();
+    let hosted_persona = hosted_identity
+        .as_ref()
+        .map(|(_, persona)| persona.as_str());
+    let names = {
+        let Ok(store) = state.open_store() else {
+            return store_open_failure();
+        };
+        if let Err(error) =
+            ensure_known_prompt_protocol(&*store, &routes, session_id, hosted_persona, None)
+        {
+            return lifecycle_error_response(&error);
+        }
+        snapshot_discovery_names(&store)
+    };
     let source = files.primary();
     let managed_route = acp::is_managed_route(state, session_id);
     use fl_wire::vendor_adapter::{ClaudeRegistrationBinding, ClaudeRegistrationError};
@@ -9331,6 +9610,14 @@ fn handle_post_session_prompt(
     } else if authority.is_owner() {
         let binding = match ClaudeRegistrationBinding::from_intent(source.clone(), session_id) {
             Ok(binding) => binding,
+            Err(ClaudeRegistrationError::UnknownSessionProtocol) => {
+                return lifecycle_error_response(&LifecycleError::ProtocolConflict {
+                    code: "unknown_session_protocol",
+                    detail: format!(
+                        "The route for `{session_id}` uses an unsupported or invalid session protocol"
+                    ),
+                });
+            }
             Err(ClaudeRegistrationError::Source(_))
                 if intended_vendor
                     .as_deref()
@@ -9366,10 +9653,6 @@ fn handle_post_session_prompt(
         .map(|_| codex_route::VENDOR_ID.to_owned())
         .or(intended_vendor);
 
-    let names = state
-        .open_store()
-        .map(|store| snapshot_discovery_names(&store))
-        .unwrap_or_default();
     let acp_record = acp::target(&names.acp_records, session_id);
     let acp_binding = if let Some(record) = acp_record {
         if payload.send_now {
@@ -9733,6 +10016,10 @@ fn handle_post_session_prompt(
         selected_codex_registration.as_ref(),
     ) {
         Ok(route) => route,
+        Err(prompt_delivery::Refusal::ProtocolConflict(error)) => {
+            cleanup_undelivered_attachments();
+            return lifecycle_error_response(&error);
+        }
         Err(error) => {
             cleanup_undelivered_attachments();
             return refuse(&error);
@@ -9801,6 +10088,15 @@ fn handle_post_session_prompt(
     #[cfg(test)]
     if let Some(hook) = BEFORE_PROMPT_ADMISSION.with(|hook| hook.borrow_mut().take()) {
         hook();
+    }
+    if let Err(error) = recheck_prompt_protocol(
+        state,
+        &canonical_session_id,
+        target_persona.as_deref(),
+        None,
+    ) {
+        cleanup_undelivered_attachments();
+        return lifecycle_error_response(&error);
     }
     let admit = |activity| {
         state.admit_direct_prompt_with_codex_alias(
@@ -9890,6 +10186,11 @@ fn handle_post_session_prompt(
             false,
         )
     });
+    if let Err(OperatorPromptError::Lifecycle(error)) = &delivery_res {
+        claim.finish();
+        cleanup_undelivered_attachments();
+        return lifecycle_error_response(error);
+    }
     if let Err(OperatorPromptError::CodexClaimDeferred { thread }) = &delivery_res {
         if payload.send_now {
             claim.finish();
@@ -10247,6 +10548,9 @@ fn handle_post_session_clear(
         }
     };
 
+    if let Err(error) = recheck_prompt_protocol(state, session_id, None, None) {
+        return lifecycle_error_response(&error);
+    }
     // Reset target resolution reads saved metadata only. General discovery can probe
     // terminals, including an unsupported route that is about to refuse the request.
     let snap = load_discovery_snapshot(state);
@@ -10268,6 +10572,9 @@ fn handle_post_session_clear(
             }),
         );
     };
+    if let Err(error) = recheck_prompt_protocol(state, canonical_id, Some(persona), Some(route)) {
+        return lifecycle_error_response(&error);
+    }
     if route.is_hub_managed() {
         return acp::reset_or_compact_refused(state, None, false);
     }
@@ -10533,10 +10840,10 @@ fn has_running_hosted_antigravity_record(store: &impl StateStore, persona: &str)
 
 fn saved_route_table_missing_persona(files: RouteFiles<'_>, persona: &str) -> bool {
     let primary = files.primary();
-    let saved = match RouteTable::read_writer_file(&primary) {
+    let saved = match RouteTable::read_dispatch_file(&primary) {
         Ok(Some(table)) => Some(table),
         Ok(None) => match files.durable_fallback(&primary) {
-            Some(fallback) => match RouteTable::read_writer_file(&fallback) {
+            Some(fallback) => match RouteTable::read_dispatch_file(&fallback) {
                 Ok(table) => table,
                 Err(_) => return false,
             },
@@ -10544,7 +10851,7 @@ fn saved_route_table_missing_persona(files: RouteFiles<'_>, persona: &str) -> bo
         },
         Err(_) => return false,
     };
-    saved.is_none_or(|table| table.get(persona).is_none())
+    saved.is_none_or(|table| !table.is_protocol_blocked(persona) && table.get(persona).is_none())
 }
 
 fn antigravity_hosted_error_response(
@@ -10555,6 +10862,7 @@ fn antigravity_hosted_error_response(
         OperatorPromptError::AntigravityResetRefused { code, .. } => {
             operator_prompt_refusal(session_id.trim(), 409, code, &error.to_string())
         }
+        OperatorPromptError::Lifecycle(error) => lifecycle_error_response(error),
         _ => antigravity_hosted_prompt_refusal(session_id),
     }
 }
@@ -10830,6 +11138,8 @@ fn with_current_antigravity_prompt_route<T>(
                 LifecycleError::Conflict(_) => busy(),
                 _ => refuse(),
             })?;
+            lifecycle::ensure_known_hosted_protocol(&*store, &[native], &observed.persona)
+                .map_err(OperatorPromptError::Lifecycle)?;
             let has_running_hosted_launch =
                 has_running_hosted_antigravity_record(&*store, &observed.persona);
             if !antigravity_lifecycle_authorizes(&*store, observed, native).map_err(|_| refuse())? {
@@ -10837,7 +11147,7 @@ fn with_current_antigravity_prompt_route<T>(
             }
             drop(store);
 
-            let (_route_locks, mut table) = RouteTable::lock_authoritative_snapshot(
+            let (_route_locks, mut table) = RouteTable::lock_dispatch_snapshot(
                 &primary,
                 fallback.as_deref(),
                 Instant::now() + Duration::from_secs(2),
@@ -10849,6 +11159,11 @@ fn with_current_antigravity_prompt_route<T>(
                     refuse()
                 }
             })?;
+            if table.is_route_protocol_blocked(&observed.route) {
+                return Err(OperatorPromptError::Lifecycle(unknown_prompt_route_protocol(native)));
+            }
+            ensure_known_prompt_route_protocol(&table, &observed.persona)
+                .map_err(OperatorPromptError::Lifecycle)?;
             // The registration authorizes a conversation, while discovery may
             // repair its endpoint, executable or other process evidence.
             let same_registration = |current: &&RouteEntry| {
@@ -11030,6 +11345,12 @@ fn dispatch_antigravity_reset(
             let store = state
                 .try_open_lifecycle_store()
                 .map_err(|error| (error.status(), json!({ "error": error.to_string() })))?;
+            lifecycle::ensure_known_hosted_protocol(
+                &*store,
+                &[requested, native],
+                &observed.persona,
+            )
+            .map_err(|error| lifecycle_error_parts(&error))?;
             let authorized = antigravity_lifecycle_authorizes(&*store, observed, native)
                 .map_err(|error| (error.status(), json!({ "error": error.to_string() })))?;
             let hold = persisted_antigravity_reset_hold(&*store, native)
@@ -11044,12 +11365,19 @@ fn dispatch_antigravity_reset(
             let files = state.route_files();
             let primary = files.primary();
             let fallback = files.durable_fallback(&primary);
-            let (_route_locks, table) = RouteTable::lock_authoritative_snapshot(
+            let (_route_locks, table) = RouteTable::lock_dispatch_snapshot(
                 &primary,
                 fallback.as_deref(),
                 Instant::now() + Duration::from_secs(2),
             )
             .map_err(|_| reset_target_refused())?;
+            if table.is_route_protocol_blocked(&observed.route) {
+                return Err(lifecycle_error_parts(&unknown_prompt_route_protocol(
+                    native,
+                )));
+            }
+            ensure_known_prompt_route_protocol(&table, &observed.persona)
+                .map_err(|error| lifecycle_error_parts(&error))?;
             let current = exact_antigravity_route(&table, native, Some(&observed.persona))
                 .filter(|current| current.same_registration_identity(observed))
                 .ok_or_else(reset_target_refused)?;
@@ -11155,6 +11483,17 @@ fn reset_session_with_prompt(
 ) -> Result<Value, (u16, Value)> {
     let files = state.route_files();
     let saved = files.load();
+    {
+        let store = state
+            .open_store()
+            .map_err(|error| lifecycle_error_parts(&error.into()))?;
+        ensure_known_prompt_protocol(&*store, &saved, raw_session_id, persona, None)
+            .map_err(|error| lifecycle_error_parts(&error))?;
+        if canonical_id != raw_session_id {
+            ensure_known_prompt_protocol(&*store, &saved, canonical_id, persona, None)
+                .map_err(|error| lifecycle_error_parts(&error))?;
+        }
+    }
     let exact_registration = exact_antigravity_route(&saved, canonical_id, persona);
     let route = match exact_registration
         .map(|entry| entry.route.clone())
@@ -11184,6 +11523,8 @@ fn reset_session_with_prompt(
         );
         return Err((409, json!(refusal)));
     }
+    recheck_prompt_protocol(state, canonical_id, persona, Some(&route))
+        .map_err(|error| lifecycle_error_parts(&error))?;
     let antigravity_registration = if matches!(&route, fl_wire::identity::VendorRoute::Agy { .. }) {
         Some(
             exact_registration
@@ -11241,6 +11582,12 @@ fn reset_session_with_prompt(
         } else {
             None
         };
+        if let Err(error) = recheck_prompt_protocol(state, canonical_id, persona, Some(&route)) {
+            if let Some(claim) = reset_claim {
+                claim.finish();
+            }
+            return Err(lifecycle_error_parts(&error));
+        }
         if let Err(error) = clear_reset_queue_state(state, &keys) {
             if let Some(claim) = reset_claim {
                 claim.finish();
@@ -11358,6 +11705,9 @@ fn handle_post_session_interrupt(
         Ok(reason) => reason,
         Err(resp) => return resp,
     };
+    if let Err(error) = recheck_prompt_protocol(state, session_id, None, None) {
+        return lifecycle_error_response(&error);
+    }
     // Resolve the native ID and the registration from one snapshot. A second
     // persona lookup may already name a successor in the same Host slot.
     let snapshot = load_discovery_snapshot(state);
@@ -11371,6 +11721,9 @@ fn handle_post_session_interrupt(
     if let Some(hook) = BEFORE_INTERRUPT_DISPATCH.with(|hook| hook.borrow_mut().take()) {
         hook();
     }
+    if let Err(error) = recheck_prompt_protocol(state, &canonical_id, persona.as_deref(), None) {
+        return lifecycle_error_response(&error);
+    }
     let interrupted = if selected.is_some_and(|s| s.adapter == codex_route::VENDOR_ID) {
         let Some(registration) = selected
             .filter(|s| s.source == "route")
@@ -11381,10 +11734,13 @@ fn handle_post_session_interrupt(
                 json!({"error": "native interrupt registration unavailable"}),
             );
         };
-        Ok(
-            prompt_delivery::interrupt(state, registration, &canonical_id)
-                .map(|method| (method, route_vendor(&registration.route))),
-        )
+        match prompt_delivery::interrupt(state, registration, &canonical_id) {
+            Ok(method) => Some(Ok((method, route_vendor(&registration.route)))),
+            Err(error @ LifecycleError::ProtocolConflict { .. }) => {
+                return lifecycle_error_response(&error);
+            }
+            Err(error) => Some(Err(PushError::Failed(error.to_string()))),
+        }
     } else {
         // Claude routes carry no tmux target; a hosted session's record names its pane.
         // A Claude session the hub does not host falls back to the live pane its key file names.
@@ -11392,24 +11748,40 @@ fn handle_post_session_interrupt(
             hosted_record_for(state, &[session_id, &canonical_id], persona.as_deref())
                 .and_then(|record| record.tmux_target);
         let env = lifecycle_env(state);
-        dispatch_to_session_route(state, persona.as_deref(), &canonical_id, |route| {
-            if route.codex_binding().is_some() {
-                return Err(PushError::Failed(
-                    "native interrupt registration changed".into(),
-                ));
-            }
-            let pane = hosted_pane
-                .clone()
-                .or_else(|| fl_wire::dispatcher::claude_route_live_pane(route));
-            session_actions::interrupt_route(&env, route, pane.as_deref())
-                .map(|method| (method, route_vendor(route)))
-                .map_err(PushError::Failed)
-        })
+        match lifecycle::dispatch_with_route_scan_checked(
+            state.route_files(),
+            session_route_query(persona.as_deref(), &canonical_id),
+            lifecycle::RouteScan::Persist,
+            |route| recheck_prompt_protocol(state, &canonical_id, persona.as_deref(), route),
+            |route| {
+                if route.codex_binding().is_some() {
+                    return Err(PushError::Failed(
+                        "native interrupt registration changed".into(),
+                    ));
+                }
+                let pane = hosted_pane
+                    .clone()
+                    .or_else(|| fl_wire::dispatcher::claude_route_live_pane(route));
+                session_actions::interrupt_route(&env, route, pane.as_deref())
+                    .map(|method| (method, route_vendor(route)))
+                    .map_err(PushError::Failed)
+            },
+        ) {
+            Ok(result) => result,
+            Err(error) => return lifecycle_error_response(&error),
+        }
     };
     let (method, vendor) = match interrupted {
-        Ok(Ok(done)) => done,
-        Ok(Err(e)) => return HttpResponse::json(502, json!({ "error": e })),
-        Err(e) => return HttpResponse::json(404, json!({ "error": e })),
+        Some(Ok(done)) => done,
+        Some(Err(error)) => {
+            return HttpResponse::json(502, json!({ "error": String::from(error) }));
+        }
+        None => {
+            return HttpResponse::json(
+                404,
+                json!({ "error": no_route_error(persona.as_deref(), &canonical_id) }),
+            );
+        }
     };
     // The app-server acknowledges the interrupt request before the turn finishes.
     // Keep its queue fenced until the normal completion observer proves idle.
@@ -11651,6 +12023,9 @@ pub(crate) fn handle_post_session_model_with(
             json!({ "error": "only Owner authority may change a session's model" }),
         );
     }
+    if let Err(error) = recheck_prompt_protocol(state, session_id, None, None) {
+        return lifecycle_error_response(&error);
+    }
     let snap = load_discovery_snapshot(state);
     if let Some(record) = acp::target(&snap.acp_records, session_id) {
         let Some(driver) = acp::active_driver(state, record) else {
@@ -11719,12 +12094,24 @@ pub(crate) fn handle_post_session_model_with(
         Some(s) => (s.id.clone(), s.persona.clone()),
         None => (trimmed.to_string(), Some(trimmed.to_ascii_lowercase())),
     };
+    if let Err(error) = recheck_prompt_protocol(state, &canonical_id, persona.as_deref(), None) {
+        return lifecycle_error_response(&error);
+    }
     let route = vendor_route_for_session(state, persona.as_deref(), &canonical_id).ok();
     // Do not turn a store error into a recordless success: persistence must precede all effects.
     let store = match open_store_response(state) {
         Ok(store) => store,
         Err(()) => return effort_refused_before_vendor().unwrap_or_else(store_open_failure),
     };
+    if let Err(error) = ensure_known_prompt_protocol(
+        &*store,
+        &state.route_files().load(),
+        &canonical_id,
+        persona.as_deref(),
+        route.as_ref(),
+    ) {
+        return lifecycle_error_response(&error);
+    }
     // When the live route supplies a vendor, never fall back to an unqualified persona:
     // that could select another vendor's record and persist an incompatible model.
     let route_vendor_hint = route
@@ -11823,17 +12210,17 @@ pub(crate) fn handle_post_session_model_with(
                     json!({"error":"hosted session disappeared before saving model"}),
                 );
             }
-            Err(err) => {
-                return HttpResponse::json(
-                    500,
-                    json!({"error":format!("failed to save hosted model: {err}")}),
-                );
-            }
+            Err(error) => return lifecycle_error_response(&error),
         }
     } else {
         None
     };
     drop(store);
+    if let Err(error) =
+        recheck_prompt_protocol(state, &canonical_id, persona.as_deref(), route.as_ref())
+    {
+        return lifecycle_error_response(&error);
+    }
     let override_key = match matched {
         Some(s) => s.id.clone(),
         None => hosted
@@ -11967,6 +12354,9 @@ fn handle_post_session_context_window(
         }
     };
 
+    if let Err(error) = recheck_prompt_protocol(state, session_id, None, None) {
+        return lifecycle_error_response(&error);
+    }
     let snap = load_discovery_snapshot(state);
     if acp::target(&snap.acp_records, session_id).is_some()
         || acp::is_managed_route(state, session_id)
@@ -11983,6 +12373,9 @@ fn handle_post_session_context_window(
         Some(s) => (s.id.clone(), s.persona.clone()),
         None => (trimmed.to_string(), Some(trimmed.to_ascii_lowercase())),
     };
+    if let Err(error) = recheck_prompt_protocol(state, &canonical_id, persona.as_deref(), None) {
+        return lifecycle_error_response(&error);
+    }
     let route = vendor_route_for_session(state, persona.as_deref(), &canonical_id).ok();
     let any_record = hosted_record_for(state, &[trimmed, &canonical_id], persona.as_deref());
     if matched.is_none() && route.is_none() && any_record.is_none() {
@@ -12037,23 +12430,40 @@ fn handle_post_session_context_window(
     if let Some(record) = &hosted {
         match open_store_response(state) {
             Ok(store) => {
+                if let Err(error) = ensure_known_prompt_protocol(
+                    &*store,
+                    &state.route_files().load(),
+                    &canonical_id,
+                    persona.as_deref(),
+                    route.as_ref(),
+                ) {
+                    return lifecycle_error_response(&error);
+                }
                 // Best effort, like the model: a failed write reports `persisted: false`. The
                 // record found above is written by its own id, so a request that named the
                 // session by its vendor id (not its persona) still reaches it.
-                persisted = matches!(
-                    lifecycle::set_hosted_session_context_window(
-                        &*store,
-                        &[record.session_id.as_str()],
-                        requested,
-                        authority.actor_name(),
-                    ),
-                    Ok(Some(_))
-                );
+                match lifecycle::set_hosted_session_context_window(
+                    &*store,
+                    &[record.session_id.as_str()],
+                    requested,
+                    authority.actor_name(),
+                ) {
+                    Ok(record) => persisted = record.is_some(),
+                    Err(error @ LifecycleError::ProtocolConflict { .. }) => {
+                        return lifecycle_error_response(&error);
+                    }
+                    Err(_) => {}
+                }
             }
             Err(()) => return store_open_failure(),
         }
     }
 
+    if let Err(error) =
+        recheck_prompt_protocol(state, &canonical_id, persona.as_deref(), route.as_ref())
+    {
+        return lifecycle_error_response(&error);
+    }
     // Only a live pane takes the command: the dispatcher's own Grok path would fall back to a
     // headless `grok -p` for a dead pane, which is not the running TUI.
     let live = match (&route, requested) {
@@ -12161,7 +12571,6 @@ fn handle_post_session_bulk_action(
         let outcome = match action.as_str() {
             "compact" => {
                 compact_session(state, actor, id, persona.as_deref(), registration.as_ref())
-                    .map_err(|error| (502, json!({ "error": error })))
             }
             mode => reset_session(state, actor, id, id, persona.as_deref(), mode).map(|_| ()),
         };
@@ -12169,7 +12578,10 @@ fn handle_post_session_bulk_action(
             Ok(()) => json!({ "session_id": id, "ok": true }),
             Err((status, mut error)) => {
                 // Compact and legacy reset errors keep their original per-item shape.
-                if error["code"] == "reset_unsupported" {
+                if matches!(
+                    error["code"].as_str(),
+                    Some("reset_unsupported" | "unknown_session_protocol")
+                ) {
                     error["status"] = json!(status);
                 }
                 error["session_id"] = json!(id);
@@ -12196,13 +12608,26 @@ fn compact_session(
     session_id: &str,
     persona: Option<&str>,
     registration: Option<&RouteEntry>,
-) -> Result<(), String> {
+) -> Result<(), (u16, Value)> {
+    let delivery_error = |message: String| (502, json!({"error": message}));
+    let protocol_error = |error: LifecycleError| lifecycle_error_parts(&error);
+    let target_persona = registration.map(|entry| entry.persona.as_str()).or(persona);
+    recheck_prompt_protocol(
+        state,
+        session_id,
+        target_persona,
+        registration.map(|entry| &entry.route),
+    )
+    .map_err(protocol_error)?;
     if let Some(observed) = registration {
         if observed.route.canonical_vendor() == ANTIGRAVITY_VENDOR {
             return dispatch_bound_antigravity_prompt(
                 state, observed, session_id, actor, "/compact",
             )
-            .map_err(|error| error.to_string());
+            .map_err(|error| match error {
+                OperatorPromptError::Lifecycle(error) => protocol_error(error),
+                other => delivery_error(other.to_string()),
+            });
         }
         use prompt_delivery::DispatchError;
         // Direct Compact validates the registration and holds its writer guard
@@ -12216,17 +12641,23 @@ fn compact_session(
         )
         .map(|_| ())
         .map_err(|error| match error {
-            DispatchError::Refused(refusal) => refusal.to_string(),
-            DispatchError::Delivery(error) | DispatchError::Control(error) => error.to_string(),
+            DispatchError::Refused(prompt_delivery::Refusal::ProtocolConflict(error)) => {
+                protocol_error(error)
+            }
+            DispatchError::Refused(refusal) => delivery_error(refusal.to_string()),
+            DispatchError::Delivery(error) | DispatchError::Control(error) => {
+                delivery_error(error.to_string())
+            }
         });
     }
 
     // Bulk selection already saved discovery. Generic fallback must leave the
     // registrations selected for other targets alone.
-    crate::lifecycle::dispatch_with_route_scan(
+    lifecycle::dispatch_with_route_scan_checked(
         state.route_files(),
         session_route_query(persona, session_id),
-        crate::lifecycle::RouteScan::ReadOnly,
+        lifecycle::RouteScan::ReadOnly,
+        |route| recheck_prompt_protocol(state, session_id, persona, route),
         |route| {
             if route.codex_binding().is_some() {
                 // A newly discovered Codex route has no registration pinned by bulk selection.
@@ -12242,19 +12673,20 @@ fn compact_session(
             push_operator_prompt_to_route(route, actor, "/compact")
         },
     )
+    .map_err(protocol_error)?
     .ok_or_else(|| {
         if let Some(entry) = persona.and_then(|name| state.route_files().load().get(name).cloned())
         {
             if entry.route.codex_binding().is_some() {
-                return prompt_delivery::Refusal::Route.to_string();
+                return delivery_error(prompt_delivery::Refusal::Route.to_string());
             }
             if entry.route.canonical_vendor() == ANTIGRAVITY_VENDOR {
-                return antigravity_prompt_target_refused().to_string();
+                return delivery_error(antigravity_prompt_target_refused().to_string());
             }
         }
-        no_route_error(persona, session_id)
+        delivery_error(no_route_error(persona, session_id))
     })?
-    .map_err(String::from)?;
+    .map_err(|error| delivery_error(error.into()))?;
     state.mark_session_in_flight_released(session_id);
     Ok(())
 }
@@ -12269,7 +12701,12 @@ fn handle_get_commands(state: &HubState) -> HttpResponse {
     HttpResponse::json(200, json!({ "commands": commands }))
 }
 
-fn lifecycle_error_response(err: &LifecycleError) -> HttpResponse {
+pub(crate) fn lifecycle_error_response(err: &LifecycleError) -> HttpResponse {
+    let (status, body) = lifecycle_error_parts(err);
+    HttpResponse::json(status, body)
+}
+
+fn lifecycle_error_parts(err: &LifecycleError) -> (u16, Value) {
     let fields = match err {
         LifecycleError::PrerequisiteUnavailable { code, detail } => Some((code.as_str(), detail)),
         LifecycleError::ProtocolConflict { code, detail } => Some((*code, detail)),
@@ -12280,7 +12717,7 @@ fn lifecycle_error_response(err: &LifecycleError) -> HttpResponse {
         body["code"] = json!(code);
         body["detail"] = json!(detail);
     }
-    HttpResponse::json(err.status(), body)
+    (err.status(), body)
 }
 
 pub(crate) fn lifecycle_env(state: &HubState) -> LifecycleEnv<'_> {
@@ -12425,6 +12862,8 @@ fn lifecycle_candidate(
 ) -> Result<(SessionTarget, bool), LifecycleError> {
     let snap = {
         let store = state.try_open_lifecycle_store()?;
+        lifecycle::ensure_known_hosted_selector(&*store, session_id)?;
+        ensure_known_prompt_route_protocol(&state.route_files().load(), session_id)?;
         let saved = lifecycle::find_hosted_session(&*store, &[session_id])?;
         if let Some(record) = saved.filter(|record| !lifecycle::is_retired_acp(record)) {
             // Capture the stream while the selected record is still under the same guard.
@@ -12470,6 +12909,8 @@ pub(crate) fn owned_lifecycle_target<'a>(
     session_id: &str,
     persona: &str,
 ) -> Result<(crate::HubStoreGuard<'a>, SessionTarget), LifecycleError> {
+    lifecycle::ensure_known_hosted_protocol(&*store, &[session_id], persona)?;
+    lifecycle::ensure_known_lifecycle_route_protocol(state.route_files(), persona)?;
     let saved = lifecycle::find_hosted_session(&*store, &[session_id])?;
     let discovered = if let Some(record) = saved.filter(|record| !lifecycle::is_retired_acp(record))
     {
@@ -13072,6 +13513,7 @@ fn handle_post_hosted_session_restart(
     }
     let selected = (|| {
         let store = state.try_open_lifecycle_store()?;
+        lifecycle::ensure_known_hosted_selector(&*store, id)?;
         lifecycle::find_hosted_session(&*store, &[id])?
             .ok_or_else(|| LifecycleError::NotFound(format!("no hosted session `{id}`")))
     })();
@@ -13086,6 +13528,7 @@ fn handle_post_hosted_session_restart(
         lifecycle::with_lifecycle_fence(&env, &selected.persona, "restart", |env| {
             let store = state.open_store().map_err(LifecycleError::from)?;
             let assignments = lifecycle::protect_hosted_launch(&store)?;
+            lifecycle::ensure_known_hosted_protocol(&*store, &[id], &selected.persona)?;
             let current = lifecycle::find_hosted_session(&*store, &[id])?
                 .ok_or_else(|| LifecycleError::NotFound(format!("no hosted session `{id}`")))?;
             if current.session_id != selected.session_id
@@ -14243,6 +14686,9 @@ fn handle_post_gate_bridge_webhook(
 
     match &plan.target {
         BridgeTarget::WireAgent { persona } => {
+            if let Err(error) = recheck_prompt_protocol(state, persona, None, None) {
+                return lifecycle_error_response(&error);
+            }
             let snapshot = load_discovery_snapshot(state);
             let (sessions, routes) = lookup_sessions_with_routes(&snapshot, state.route_files());
             let (canonical_id, target_persona) = resolve_session_target_in(&sessions, persona);
@@ -14268,20 +14714,23 @@ fn handle_post_gate_bridge_webhook(
                     ) {
                         Ok(()) => (true, false),
                         Err(OperatorPromptError::AntigravityUnconfirmed(_)) => (false, true),
+                        Err(OperatorPromptError::Lifecycle(error)) => {
+                            return lifecycle_error_response(&error);
+                        }
                         Err(_) => (false, false),
                     },
                     None => (false, false),
                 },
-                None => (
-                    dispatch_unpinned_bridge_prompt(
-                        state,
-                        target_persona.as_deref(),
-                        &canonical_id,
-                        &sender_label,
-                        &plan.prompt_body,
-                    ),
-                    false,
-                ),
+                None => match dispatch_unpinned_bridge_prompt(
+                    state,
+                    target_persona.as_deref(),
+                    &canonical_id,
+                    &sender_label,
+                    &plan.prompt_body,
+                ) {
+                    Ok(delivered) => (delivered, false),
+                    Err(error) => return lifecycle_error_response(&error),
+                },
             };
             let mut data = json!({
                 "status": "dispatched",
@@ -17349,8 +17798,8 @@ mod council_guidance_tests {
                     "stale unsupported route must never scan/probe"
                 );
                 assert_eq!(
-                    costs.store_opens, 0,
-                    "must refuse before guidance authority lookup"
+                    costs.store_opens, 1,
+                    "only the protocol reservation lookup may open the Store"
                 );
                 for (key, expected) in keys.iter().zip(before) {
                     assert_eq!(
@@ -17705,7 +18154,10 @@ mod council_guidance_tests {
                 .unwrap();
             let refusal = compact_session(state, "owner", native, Some("ferris"), Some(observed))
                 .unwrap_err();
-            assert!(refusal.contains("blocking"), "{refusal}");
+            assert!(
+                refusal.1["error"].as_str().unwrap().contains("blocking"),
+                "{refusal:?}"
+            );
             let bridge = with_antigravity_prompt(state, observed, native, false, false, |_| {
                 panic!("bridge sent without access to the operator queue");
             });
@@ -17743,7 +18195,12 @@ mod council_guidance_tests {
         let restarted = HubState::new(state.config.clone());
         let refusal = compact_session(&restarted, "owner", native, Some("ferris"), Some(observed))
             .unwrap_err();
-        assert!(refusal.contains("earlier Antigravity reset is unconfirmed"));
+        assert!(
+            refusal.1["error"]
+                .as_str()
+                .unwrap()
+                .contains("earlier Antigravity reset is unconfirmed")
+        );
         let still_held =
             with_antigravity_prompt(&restarted, observed, native, false, false, |_| {
                 panic!("bridge send must stay held after Hub restart");
@@ -17849,9 +18306,15 @@ mod council_guidance_tests {
                             .unwrap_err()
                     };
                     let error = dispatch();
-                    assert!(error.contains("unconfirmed"), "{error}");
+                    assert!(
+                        error.1["error"].as_str().unwrap().contains("unconfirmed"),
+                        "{error:?}"
+                    );
                     let error = dispatch();
-                    assert!(error.contains("blocking"), "{error}");
+                    assert!(
+                        error.1["error"].as_str().unwrap().contains("blocking"),
+                        "{error:?}"
+                    );
                 }
                 assert_eq!(
                     fs::read_to_string(exe.with_extension("calls")).unwrap(),
@@ -17860,6 +18323,232 @@ mod council_guidance_tests {
                 assert!(state.session_in_flight_unconfirmed(native));
                 assert!(!state.session_in_flight_unconfirmed("ferris"));
             }
+        });
+    }
+
+    #[cfg(unix)]
+    fn write_wire_bridge_config(home: &Path, target: &str) {
+        let config = home.join(".config/fl/gate");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(
+            config.join("bridge-hook.toml"),
+            format!(
+                r#"
+id = "bridge-hook"
+title = "Bridge hook"
+base_url = "http://127.0.0.1:1"
+allowed_hosts = ["127.0.0.1"]
+[[bridges]]
+id = "bridge-hook"
+kind = "webhook"
+allowed_user_ids = ["allowed"]
+default_target = "{target}"
+"#
+            ),
+        )
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    fn wire_bridge_fixture(
+        target: &str,
+    ) -> (TempDir, Arc<HubState>, std::os::unix::net::UnixListener) {
+        use fl_wire::identity::{RouteTable, VendorRoute};
+
+        let tmp = TempDir::new().unwrap();
+        let state = Arc::new(crate::tests::test_hub_state_at(
+            &tmp,
+            tmp.path(),
+            tmp.path(),
+        ));
+        write_wire_bridge_config(tmp.path(), target);
+        let socket_path = tmp.path().join("recipient.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut routes = RouteTable::default();
+        routes.upsert_explicit(
+            "bridge-recipient",
+            VendorRoute::Webhook { socket_path },
+            stamp::now(),
+        );
+        routes.save(Some(&state.route_files().primary())).unwrap();
+        (tmp, state, listener)
+    }
+
+    #[cfg(unix)]
+    fn reserve_wire_bridge_recipient(state: &HubState, vendor: &str, persona: &str) {
+        let session_id = format!("{vendor}:{persona}");
+        lifecycle::save_unknown_protocol_test_row(
+            &*state.open_store().unwrap(),
+            &lifecycle::hosted_session_slug(&session_id),
+            json!({
+                "session_id": session_id,
+                "persona": persona,
+                "vendor": vendor,
+                "status": "stopped",
+            }),
+        );
+    }
+
+    #[cfg(unix)]
+    fn post_wire_bridge(state: &HubState, token: &str, sender_id: &str) -> HttpResponse {
+        handle_http_request(
+            state,
+            &HttpRequest::new("POST", "/api/v1/gate/bridges/bridge-hook/webhook")
+                .with_header("Authorization", format!("Bearer {token}"))
+                .with_json_body(&json!({
+                    "bridge_id": "ignored",
+                    "channel_id": "channel",
+                    "sender_id": sender_id,
+                    "content": "offline bridge fixture",
+                })),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wire_bridge_protocol_refusal_follows_auth_and_precedes_discovery() {
+        use crate::discovery::cost_counters::measure;
+
+        let (_tmp, state, listener) = wire_bridge_fixture("wire:bridge-recipient");
+        let healthy = post_wire_bridge(&state, "owner-tok-secret", "allowed");
+        assert_eq!(healthy.status, 200, "{:?}", healthy.json_value());
+        assert_eq!(healthy.json_value().unwrap()["delivered"], true);
+        listener.accept().unwrap();
+        let path = state.route_files().primary();
+        let before = fs::read(&path).unwrap();
+        reserve_wire_bridge_recipient(&state, "codex", "bridge-recipient");
+
+        for (token, sender_id) in [
+            ("peer-tok-secret", "allowed"),
+            ("owner-tok-secret", "denied"),
+        ] {
+            let (response, costs) = measure(|| post_wire_bridge(&state, token, sender_id));
+            assert_eq!(response.status, 403, "{:?}", response.json_value());
+            assert_eq!(costs.route_scans, 0);
+        }
+
+        let (response, costs) = measure(|| post_wire_bridge(&state, "owner-tok-secret", "allowed"));
+        let body = response.json_value().unwrap();
+        assert_eq!(response.status, 409, "{body}");
+        assert_eq!(body["code"], "unknown_session_protocol");
+        assert_eq!(costs.route_scans, 0);
+        assert_eq!(fs::read(path).unwrap(), before);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wire_bridge_protocol_refusal_rechecks_after_route_selection() {
+        use crate::discovery::cost_counters::measure;
+
+        let (_tmp, state, listener) = wire_bridge_fixture("wire:bridge-recipient");
+        let path = state.route_files().primary();
+        let before = fs::read(&path).unwrap();
+        let selected = state.clone();
+        before_next_prompt_dispatch(move || {
+            reserve_wire_bridge_recipient(&selected, "codex", "bridge-recipient");
+        });
+
+        let (response, costs) = measure(|| post_wire_bridge(&state, "owner-tok-secret", "allowed"));
+        let body = response.json_value().unwrap();
+        assert_eq!(response.status, 409, "{body}");
+        assert_eq!(body["code"], "unknown_session_protocol");
+        assert_eq!(costs.route_scans, 1, "only initial discovery may run");
+        assert_eq!(fs::read(path).unwrap(), before);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wire_bridge_protocol_refusal_for_hosted_selectors_precedes_discovery() {
+        use crate::discovery::cost_counters::measure;
+
+        for target in ["session:codex:ada", "wire:ada.codex", "wire:muse.ada"] {
+            let (_tmp, state, listener) = wire_bridge_fixture(target);
+            let path = state.route_files().primary();
+            let before = fs::read(&path).unwrap();
+            reserve_wire_bridge_recipient(&state, "claude", "ada");
+
+            let (response, costs) =
+                measure(|| post_wire_bridge(&state, "owner-tok-secret", "allowed"));
+            let body = response.json_value().unwrap();
+            assert_eq!(response.status, 409, "{target}: {body}");
+            assert_eq!(body["code"], "unknown_session_protocol", "{target}");
+            assert_eq!(costs.route_scans, 0, "{target}");
+            assert_eq!(fs::read(path).unwrap(), before);
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wire_bridge_protocol_refusal_rechecks_unresolved_hosted_selectors() {
+        use crate::discovery::cost_counters::measure;
+
+        let (_tmp, state, listener) = wire_bridge_fixture("wire:ada.codex");
+        let path = state.route_files().primary();
+        let before = fs::read(&path).unwrap();
+        let selected = state.clone();
+        before_next_prompt_dispatch(move || {
+            reserve_wire_bridge_recipient(&selected, "claude", "ada")
+        });
+
+        let (response, costs) = measure(|| post_wire_bridge(&state, "owner-tok-secret", "allowed"));
+        let body = response.json_value().unwrap();
+        assert_eq!(response.status, 409, "{body}");
+        assert_eq!(body["code"], "unknown_session_protocol");
+        assert_eq!(costs.route_scans, 1, "only initial discovery may run");
+        assert_eq!(fs::read(path).unwrap(), before);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn antigravity_bridge_protocol_refusal_rechecks_the_bound_native_route() {
+        use crate::discovery::cost_counters::measure;
+
+        crate::direct_quota::with_probe_lock(|| {
+            let tmp = TempDir::new().unwrap();
+            let state = Arc::new(crate::latency_tests::hub_with_ferris(&tmp, 3));
+            let native = "conv-ferris-1";
+            write_wire_bridge_config(tmp.path(), &format!("session:{native}"));
+            let _native = crate::latency_tests::AgyNativeFixture::start(tmp.path(), native);
+            let path = state.route_files().primary();
+            let before = fs::read(&path).unwrap();
+            let snapshot = load_discovery_snapshot(&state);
+            let (sessions, routes) = lookup_sessions_with_routes(&snapshot, state.route_files());
+            let registration = discovered_session_target(&sessions, native)
+                .and_then(|session| crate::PromptQueueTarget::observed(session, native))
+                .and_then(|target| target.with_registration(&routes).registration)
+                .expect("bridge must bind the exact Antigravity route");
+            assert_eq!(registration.persona, "ferris");
+            assert!(registration.route.matches_session_id(native));
+            let selected = state.clone();
+            before_next_prompt_dispatch(move || {
+                reserve_wire_bridge_recipient(&selected, "codex", "ferris")
+            });
+
+            let (response, costs) =
+                measure(|| post_wire_bridge(&state, "owner-tok-secret", "allowed"));
+            let body = response.json_value().unwrap();
+            assert_eq!(response.status, 409, "{body}");
+            assert_eq!(body["code"], "unknown_session_protocol");
+            assert_eq!(costs.route_scans, 1, "only initial discovery may run");
+            assert_eq!(fs::read(path).unwrap(), before);
+            assert!(!tmp.path().join(".local/bin/agy.calls").exists());
         });
     }
 
@@ -17986,8 +18675,13 @@ default_target = "session:{native}"
             assert_eq!(admitted.route.route_pid(), Some(native_fixture.pid()));
             let query = session_route_query(Some("ferris"), native);
             let mut attempts = 0;
-            let result =
-                dispatch_operator_prompt_route(&state, query, Some(&target), false, |route| {
+            let result = dispatch_operator_prompt_route(
+                &state,
+                query,
+                Some(&target),
+                false,
+                |_| Ok(()),
+                |route| {
                     let VendorRoute::Agy {
                         conversation_id,
                         ls_address,
@@ -18020,7 +18714,8 @@ default_target = "session:{native}"
                         2 => Ok(()),
                         _ => panic!("only one pre-write retry is allowed"),
                     }
-                });
+                },
+            );
             assert_eq!(attempts, 2, "{result:?}");
             assert!(matches!(result, Ok(Some(Ok(())))), "{result:?}");
             assert_eq!(
@@ -18217,6 +18912,49 @@ default_target = "session:{native}"
         }
     }
 
+    #[test]
+    fn round_one_protocol_native_lifecycle_http_refuses_without_discovery() {
+        use crate::discovery::cost_counters::measure;
+
+        let tmp = TempDir::new().unwrap();
+        let state = crate::latency_tests::hub_with_ferris(&tmp, 3);
+        let path = state.route_files().primary();
+        let bytes = serde_json::to_vec(&json!({"entries": {
+            "ada": {
+                "persona": "ada",
+                "route": {
+                    "kind": "codex",
+                    "thread_id": "fixture-quarantined-thread",
+                    "session_protocol": "future_v2",
+                },
+                "updated_at": stamp::now(),
+            }
+        }}))
+        .unwrap();
+        fs::write(&path, &bytes).unwrap();
+        for (url, data) in [
+            (
+                "/api/v1/sessions/ada/decommission",
+                json!({"mode": "teardown"}),
+            ),
+            (
+                "/api/v1/sessions/fixture-quarantined-thread/remodel",
+                json!({"vendor": "claude", "mode": "prepare"}),
+            ),
+        ] {
+            let request = HttpRequest::new("POST", url)
+                .with_header("Authorization", "Bearer owner-tok-secret")
+                .with_json_body(&data);
+            let (response, costs) = measure(|| handle_http_request(&state, &request));
+            let body = response.json_value().unwrap();
+            assert_eq!(response.status, 409, "{url}: {body}");
+            assert_eq!(body["code"], "unknown_session_protocol", "{url}: {body}");
+            assert_eq!(costs.route_scans, 0, "{url}");
+            assert_eq!(costs.transcript_finds, 0, "{url}");
+            assert_eq!(fs::read(&path).unwrap(), bytes, "{url}");
+        }
+    }
+
     const HOSTED_AGY_ALIAS: &str = "antigravity:ferris";
     const HOSTED_AGY_NATIVE: &str = "conv-ferris-1";
     const HOSTED_AGY_GENERATION: &str = "generation-one";
@@ -18255,6 +18993,419 @@ default_target = "session:{native}"
         hosted_agy_prompt_routes(&state, HOSTED_AGY_GENERATION);
         save_hosted_agy_prompt_record(&state);
         state
+    }
+
+    #[test]
+    fn quarantined_native_thread_refuses_prompt_alias_and_selected_route() {
+        let tmp = TempDir::new().unwrap();
+        let state = crate::latency_tests::hub_with_ferris(&tmp, 3);
+        let path = state.route_files().primary();
+        let route = fl_wire::identity::VendorRoute::codex("blocked-thread".into(), None);
+        let at = stamp::now();
+        let mut raw = json!({
+            "entries": {
+                "ada": {"persona": "ada", "route": {"kind": "codex", "thread_id": "blocked-thread", "session_protocol": "future_v2"}, "updated_at": at},
+                "alias": {"persona": "alias", "route": route, "updated_at": at}
+            }
+        });
+        let bytes = serde_json::to_vec(&raw).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let response = post_agy_prompt(&state, "alias", "disallowed", "Bearer owner-tok-secret");
+        let body = response.json_value().unwrap();
+        assert_eq!(response.status, 409, "{body}");
+        assert_eq!(body["code"], "unknown_session_protocol", "{body}");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(state.session_queue("alias").is_empty());
+
+        raw["entries"].as_object_mut().unwrap().remove("alias");
+        fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let store = state.open_store().unwrap();
+        assert!(matches!(
+            ensure_known_prompt_protocol(
+                &*store,
+                &state.route_files().load(),
+                "alias",
+                Some("alias"),
+                Some(&route)
+            ),
+            Err(LifecycleError::ProtocolConflict {
+                code: "unknown_session_protocol",
+                ..
+            })
+        ));
+    }
+
+    fn r2_protocol_queue_item(
+        state: &HubState,
+        key: &str,
+        configure: impl FnOnce(&mut crate::DirectPromptInput),
+    ) -> crate::QueuedOperatorPrompt {
+        let mut input = crate::DirectPromptInput {
+            queue_target: None,
+            intended_codex_thread_id: None,
+            codex_registration: None,
+            claude_terminal: false,
+            claude_binding: None,
+            intended_vendor: None,
+            persona: None,
+            prompt: "queued prompt".into(),
+            effective_body: "queued prompt".into(),
+            by: "owner".into(),
+            attachments: Vec::new(),
+        };
+        configure(&mut input);
+        let mut queues = state.prompt_queues.lock().unwrap();
+        let (mut item, _) = queues.enqueue(key, input);
+        item.admitted_current = false;
+        queues.queues.get_mut(key).unwrap()[0] = item.clone();
+        item
+    }
+
+    fn r2_protocol_queue_refusal(state: &HubState, item: &crate::QueuedOperatorPrompt) {
+        let key = &item.session_id;
+        let mut events = state.subscribe();
+        reset_queued_delivery_calls();
+        drain_ready_session_queues(state);
+        assert_eq!(
+            state.session_queue(key).as_slice(),
+            std::slice::from_ref(item),
+            "{key}"
+        );
+        assert_eq!(queued_delivery_calls(), 0, "{key}");
+        assert!(events.try_recv().is_err(), "{key}");
+
+        state
+            .prompt_queues
+            .lock()
+            .unwrap()
+            .transient_busy_auto_retries
+            .insert(
+                item.id.clone(),
+                (1, Instant::now() + Duration::from_secs(60)),
+            );
+        let request = HttpRequest::new(
+            "POST",
+            format!("/api/v1/sessions/{key}/queue/{}/send-now", item.id),
+        )
+        .with_header("Authorization", "Bearer owner-tok-secret");
+        let response = handle_http_request(state, &request);
+        let body = response.json_value().unwrap();
+        assert_eq!(response.status, 409, "{key}: {body}");
+        assert_eq!(body["code"], "unknown_session_protocol", "{key}: {body}");
+        assert!(state.is_transient_busy_auto_retry_deferred(&item.id));
+        assert_eq!(
+            state.session_queue(key).as_slice(),
+            std::slice::from_ref(item),
+            "{key}"
+        );
+        assert_eq!(queued_delivery_calls(), 0, "{key}");
+        assert!(events.try_recv().is_err(), "{key}");
+    }
+
+    #[test]
+    fn r2_protocol_queue_legacy_codex_keys_are_quarantined() {
+        let tmp = TempDir::new().unwrap();
+        let state = crate::latency_tests::hub_with_ferris(&tmp, 0);
+        let native = "03a7dd33-7392-49c2-b26d-e00451613070";
+        lifecycle::save_unknown_protocol_test_row(
+            &*state.open_store().unwrap(),
+            "hosted-session-codex-reserved",
+            json!({
+                "persona": "reserved", "status": "stopped",
+                "vendor_session_id": native,
+            }),
+        );
+        for prefix in [codex_route::LEGACY_SESSION_ID_PREFIX, "codex-session-"] {
+            let item = r2_protocol_queue_item(&state, &format!("{prefix}{native}"), |_| {});
+            assert!(legacy_owner_unclassified(&item));
+            r2_protocol_queue_refusal(&state, &item);
+        }
+        let healthy = r2_protocol_queue_item(&state, "unreserved", |_| {});
+        drain_ready_session_queues(&state);
+        let view = state.session_prompt_queue_view(&healthy.session_id, None, true);
+        assert_eq!(view[0].id, healthy.id);
+        assert_eq!(view[0].refusal_reason.as_deref(), Some("target_unverified"));
+    }
+
+    #[test]
+    fn r2_protocol_queue_retained_registrations_are_quarantined() {
+        use fl_wire::identity::VendorRoute;
+
+        let tmp = TempDir::new().unwrap();
+        let state = crate::latency_tests::hub_with_ferris(&tmp, 0);
+        lifecycle::save_unknown_protocol_test_row(
+            &*state.open_store().unwrap(),
+            "hosted-session-claude-reserved",
+            json!({"persona":"reserved", "status":"stopped"}),
+        );
+        let mut registrations = RouteTable::default();
+        registrations.upsert_explicit(
+            "reserved",
+            VendorRoute::Codex {
+                thread_id: "03a7dd33-7392-49c2-b26d-e00451613070".into(),
+                cwd: None,
+            },
+            stamp::now(),
+        );
+        let codex = r2_protocol_queue_item(&state, "retained-codex", |input| {
+            input.codex_registration = Some(std::sync::Arc::new(
+                registrations.get("reserved").unwrap().clone(),
+            ));
+        });
+        r2_protocol_queue_refusal(&state, &codex);
+
+        registrations.upsert_explicit(
+            "reserved",
+            VendorRoute::Agy {
+                conversation_id: "retained-agy".into(),
+                ls_pid: None,
+                ls_address: None,
+                csrf_token: None,
+                agentapi_exe: None,
+            },
+            stamp::now(),
+        );
+        let route = std::sync::Arc::new(registrations.get("reserved").unwrap().clone());
+        let agy = r2_protocol_queue_item(&state, "retained-agy", |input| {
+            input.queue_target = Some(crate::PromptQueueTarget {
+                session_id: "retained-agy".into(),
+                persona: None,
+                adapter: ANTIGRAVITY_VENDOR.into(),
+                aliases: Default::default(),
+                registration: Some(route),
+            });
+        });
+        r2_protocol_queue_refusal(&state, &agy);
+    }
+
+    #[test]
+    fn r2_protocol_queue_intended_codex_thread_is_quarantined() {
+        let tmp = TempDir::new().unwrap();
+        let state = crate::latency_tests::hub_with_ferris(&tmp, 0);
+        let native = "03a7dd33-7392-49c2-b26d-e00451613070";
+        let path = state.route_files().primary();
+        let snapshot = json!({"entries": {
+            "reserved": {"persona": "reserved", "route": {
+                "kind": "codex", "thread_id": native, "session_protocol": "future_v2"
+            }, "updated_at": stamp::now()}
+        }});
+        fs::write(path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        let item = r2_protocol_queue_item(&state, "intended-codex", |input| {
+            input.intended_codex_thread_id = Some(native.into());
+        });
+        r2_protocol_queue_refusal(&state, &item);
+    }
+
+    #[test]
+    fn r2_protocol_dot_form_selectors_reserve_store_only_personas() {
+        let tmp = TempDir::new().unwrap();
+        let state = crate::latency_tests::hub_with_ferris(&tmp, 0);
+        lifecycle::save_unknown_protocol_test_row(
+            &*state.open_store().unwrap(),
+            "hosted-session-codex-ada",
+            json!({"persona":"ada", "status":"stopped"}),
+        );
+        for selector in ["Ada.claude", "Ada.codex", "muse.ada"] {
+            assert!(
+                matches!(
+                    lifecycle::ensure_known_hosted_selector(
+                        &*state.open_store().unwrap(),
+                        selector
+                    ),
+                    Err(LifecycleError::ProtocolConflict {
+                        code: "unknown_session_protocol",
+                        ..
+                    })
+                ),
+                "{selector}"
+            );
+            let response = post_agy_prompt(&state, selector, "blocked", "Bearer owner-tok-secret");
+            let body = response.json_value().unwrap();
+            assert_eq!(response.status, 409, "{selector}: {body}");
+            assert_eq!(
+                body["code"], "unknown_session_protocol",
+                "{selector}: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn quarantined_native_thread_refuses_legacy_codex_uuid_selector() {
+        let tmp = TempDir::new().unwrap();
+        let state = crate::latency_tests::hub_with_ferris(&tmp, 3);
+        let path = state.route_files().primary();
+        let native = "03a7dd33-7392-49c2-b26d-e00451613070";
+        let legacy = format!("{}{native}", codex_route::LEGACY_SESSION_ID_PREFIX);
+        let check_refusal = || {
+            let response =
+                post_agy_prompt(&state, &legacy, "disallowed", "Bearer owner-tok-secret");
+            let body = response.json_value().unwrap();
+            assert_eq!(response.status, 409, "{body}");
+            assert_eq!(body["code"], "unknown_session_protocol", "{body}");
+            assert!(state.session_queue(&legacy).is_empty());
+        };
+
+        let snapshot = json!({"entries": {
+            "ada": {"persona": "ada", "route": {"kind": "codex", "thread_id": native, "session_protocol": "future_v2"}, "updated_at": stamp::now()}
+        }});
+        let bytes = serde_json::to_vec(&snapshot).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        check_refusal();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+
+        fs::remove_file(&path).unwrap();
+        let store = state.open_store().unwrap();
+        let slug = "hosted-session-codex-ada";
+        let original = store
+            .upsert_state(UpsertStateArgs {
+                scope: StateScope::Workspace,
+                slug: slug.into(),
+                sensitivity: SensitivityPatch::Inherit,
+                payload: StatePayload::Runtime(RuntimeEntry {
+                    value: json!({
+                        "session_id": "codex:ada", "persona": "ada", "vendor": "codex",
+                        "vendor_session_id": native, "session_protocol": "future_v2", "status": "stopped",
+                    }),
+                    merge_mode: MergeMode::LastWriter,
+                }),
+                at: stamp::now(),
+                by: "test".into(),
+            })
+            .unwrap();
+        drop(store);
+        check_refusal();
+        assert!(!path.exists());
+        assert_eq!(
+            state
+                .open_store()
+                .unwrap()
+                .get_state_by_key(&StateScope::Workspace, StateConcern::Runtime, slug)
+                .unwrap(),
+            Some(original)
+        );
+    }
+
+    #[test]
+    fn r1_vendor_scope_qualified_prompt_keeps_cross_vendor_native_id_sibling() {
+        let tmp = TempDir::new().unwrap();
+        let state = Arc::new(hosted_agy_prompt_fixture(&tmp));
+        let path = state.route_files().primary();
+        let mut raw = serde_json::to_value(state.route_files().load()).unwrap();
+        raw["entries"]["ada"] = json!({
+            "persona": "ada",
+            "route": {"kind": "codex", "thread_id": HOSTED_AGY_NATIVE, "session_protocol": "future_v2"},
+            "updated_at": stamp::now(),
+        });
+        let bytes = serde_json::to_vec(&raw).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let prompt = |id| post_agy_prompt(&state, id, "wait in queue", "Bearer owner-tok-secret");
+        for ambiguous_or_blocked in [HOSTED_AGY_NATIVE, "ada"] {
+            let response = prompt(ambiguous_or_blocked);
+            let body = response.json_value().unwrap();
+            assert_eq!(response.status, 409, "{body}");
+            assert_eq!(body["code"], "unknown_session_protocol", "{body}");
+        }
+
+        let concurrent = Arc::clone(&state);
+        before_next_prompt_admission(move || {
+            record_test_agy_dispatch(&concurrent, false);
+        });
+        let response = prompt(HOSTED_AGY_ALIAS);
+        let body = response.json_value().unwrap();
+        assert_eq!(response.status, 200, "{body}");
+        assert_eq!(body["queued"], true, "{body}");
+        assert_eq!(body["session_id"], HOSTED_AGY_NATIVE, "{body}");
+        assert_eq!(state.session_queue(HOSTED_AGY_NATIVE).len(), 1);
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        assert!(!tmp.path().join(".local/bin/agy.calls").exists());
+    }
+
+    #[test]
+    fn r1_vendor_scope_exact_codex_capture_keeps_cross_vendor_native_id_sibling() {
+        let tmp = TempDir::new().unwrap();
+        let state = crate::latency_tests::hub_with_ferris(&tmp, 3);
+        let path = state.route_files().primary();
+        let thread = "03a7dd33-7392-49c2-b26d-e00451613070";
+        let route = fl_wire::identity::VendorRoute::codex(thread.into(), None);
+        let mut raw = json!({"entries": {
+            "ada": {
+                "persona": "ada",
+                "route": {"kind": "agy", "conversation_id": thread, "session_protocol": "future_v2"},
+                "updated_at": stamp::now()
+            },
+            "bea": {"persona": "bea", "route": route, "updated_at": stamp::now()}
+        }});
+        fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let capture =
+            || prompt_delivery::capture_for_persona(state.route_files(), Some(thread), Some("bea"));
+        assert_eq!(capture().unwrap().unwrap().route, route);
+
+        raw["entries"]["bea"]["route"]["session_protocol"] = json!("future_v2");
+        fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        assert!(matches!(
+            capture(),
+            Err(prompt_delivery::Refusal::ProtocolConflict(
+                LifecycleError::ProtocolConflict {
+                    code: "unknown_session_protocol",
+                    ..
+                }
+            ))
+        ));
+    }
+
+    #[test]
+    fn checked_antigravity_prompt_ignores_quarantined_sibling_and_refuses_quarantined_target() {
+        let tmp = TempDir::new().unwrap();
+        let state = hosted_agy_prompt_fixture(&tmp);
+        let path = state.route_files().primary();
+        let mut routes = state.route_files().load();
+        let observed = routes.get("ferris").unwrap().clone();
+        routes.upsert_explicit(
+            "ada",
+            fl_wire::identity::VendorRoute::Webhook {
+                socket_path: tmp.path().join("never-connect.sock"),
+            },
+            stamp::now(),
+        );
+        let mut raw = serde_json::to_value(routes).unwrap();
+        raw["entries"]["ada"]["route"]["session_protocol"] = json!("future_v2");
+        let sibling_bytes = serde_json::to_vec(&raw).unwrap();
+        fs::write(&path, &sibling_bytes).unwrap();
+        with_current_antigravity_prompt_route(
+            &state,
+            &observed,
+            HOSTED_AGY_NATIVE,
+            AntigravityRouteCheck::ExactSaved,
+            |entry| {
+                assert_eq!(entry, &observed.route);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), sibling_bytes);
+
+        raw["entries"]["ferris"]["route"]["session_protocol"] = json!(null);
+        let blocked_bytes = serde_json::to_vec(&raw).unwrap();
+        fs::write(&path, &blocked_bytes).unwrap();
+        let result = with_current_antigravity_prompt_route(
+            &state,
+            &observed,
+            HOSTED_AGY_NATIVE,
+            AntigravityRouteCheck::ExactSaved,
+            |_| -> Result<(), OperatorPromptError> {
+                panic!("a quarantined exact route must never dispatch");
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(OperatorPromptError::Lifecycle(
+                LifecycleError::ProtocolConflict {
+                    code: "unknown_session_protocol",
+                    ..
+                }
+            ))
+        ));
+        assert_eq!(fs::read(path).unwrap(), blocked_bytes);
     }
 
     fn save_hosted_agy_prompt_record(state: &HubState) {
@@ -18716,7 +19867,7 @@ default_target = "session:{native}"
         )
         .unwrap_err();
         assert_eq!(
-            compact_agy_err,
+            compact_agy_err.1["error"],
             antigravity_prompt_target_refused().to_string()
         );
 
@@ -18743,7 +19894,7 @@ default_target = "session:{native}"
         )
         .unwrap_err();
         assert_eq!(
-            compact_codex_err,
+            compact_codex_err.1["error"],
             prompt_delivery::Refusal::Route.to_string()
         );
     }
@@ -22200,6 +23351,44 @@ mod claude_registration_binding_tests {
     }
 
     #[test]
+    fn r1_queue_drainer_uses_retained_claude_binding_for_protocol_reservation() {
+        let (_tmp, state, native, stream) = parking_fixture();
+        let _dispatch = stub_claude_dispatch(move |_, _| Err(busy_hold(&stream)));
+        let parked = owner_post(&state, "pending").json_value().unwrap();
+        assert_eq!(parked["hold_reason"], "session_busy");
+        {
+            let mut queues = state.prompt_queues.lock().unwrap();
+            let item = &mut queues.queues.get_mut(&native).unwrap()[0];
+            assert_eq!(item.claude_binding.as_ref().unwrap().persona_name(), "ada");
+            item.persona = None;
+        }
+        std::fs::remove_file(state.route_files().primary()).unwrap();
+        state
+            .open_store()
+            .unwrap()
+            .upsert_state(UpsertStateArgs {
+                scope: StateScope::Workspace,
+                slug: lifecycle::hosted_session_slug("codex:ada"),
+                sensitivity: SensitivityPatch::Inherit,
+                payload: StatePayload::Runtime(RuntimeEntry {
+                    value: json!({
+                        "session_id": "codex:ada", "persona": "ada", "vendor": "codex",
+                        "status": "stopped", "session_protocol": "future_v2"
+                    }),
+                    merge_mode: fl_core::state::MergeMode::LastWriter,
+                }),
+                at: stamp::now(),
+                by: "fixture".into(),
+            })
+            .unwrap();
+        let before = state.session_queue(&native);
+        let _probe = stub_composer_probes(vec![Some(true)]);
+        drain_ready_session_queues_at(&state, stamp::now().unix_millis() as i64 + 120_000);
+        assert_eq!(composer_probe_calls(), 0);
+        assert_eq!(state.session_queue(&native), before);
+    }
+
+    #[test]
     fn composer_hold_observation_changes_keep_separate_retry_budgets() {
         const OCCUPIED: &str =
             "composer_occupied_by_non_wire_input: occupied; holding delivery without sending keys";
@@ -22906,7 +24095,7 @@ mod claude_registration_binding_tests {
                     });
                     assert_eq!(response.status, 409, "{condition}: {requested}");
                     assert_eq!(costs.route_scans, 0);
-                    assert_eq!(costs.store_opens, 0);
+                    assert_eq!(costs.store_opens, 1, "only the protocol reservation lookup");
                     assert_eq!(std::fs::read(&alternate).unwrap(), before);
                     assert!(!tmp.path().join("attachments").exists());
                 }

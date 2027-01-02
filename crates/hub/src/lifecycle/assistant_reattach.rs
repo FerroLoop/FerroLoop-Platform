@@ -36,8 +36,10 @@ pub(super) fn needs_recovery(
     {
         return Ok(true);
     }
-    let table = RouteTable::load_for_write(Some(&env.route_files().primary()))
-        .map_err(|err| LifecycleError::Store(err.to_string()))?;
+    let primary = env.route_files().primary();
+    let table = RouteTable::load_for_dispatch(Some(&primary))
+        .map_err(|err| route_file_error("read", &primary, err))?;
+    session_protocol_compat::ensure_known_saved_route_protocol(&table, &record.persona)?;
     let Some(entry) = table
         .get(&record.persona)
         .filter(|entry| entry.hosted_id.as_deref() == Some(&record.session_id))
@@ -175,12 +177,13 @@ pub(super) fn reattach<S: StateStore + AgentRegistry>(
 
     let files = env.route_files();
     let primary = files.primary();
-    let (_locks, table) = RouteTable::lock_authoritative_snapshot(
+    let (_locks, table) = RouteTable::lock_dispatch_snapshot(
         &primary,
         files.durable_fallback(&primary).as_deref(),
         Instant::now() + Duration::from_secs(2),
     )
     .map_err(|err| LifecycleError::Store(err.to_string()))?;
+    session_protocol_compat::ensure_known_saved_route_protocol(&table, &record.persona)?;
     let entry = table.get(&record.persona).ok_or_else(hold)?;
     let verify = assistant_route_verifier(&record.vendor).ok_or_else(hold)?;
     let native_id = verify(&entry.route, record.cwd.as_deref().map(Path::new)).ok_or_else(hold)?;

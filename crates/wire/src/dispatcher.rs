@@ -7836,6 +7836,9 @@ fn check_bound_claude_registration(
     binding.revalidate().map_err(|error| match error {
         ClaudeRegistrationError::Source(reason) => BoundClaudeCheckError::Unavailable(reason),
         ClaudeRegistrationError::Refused(reason) => BoundClaudeCheckError::Refused(reason),
+        ClaudeRegistrationError::UnknownSessionProtocol => {
+            BoundClaudeCheckError::Refused(crate::registration_evidence::BLOCKED_REGISTRATION)
+        }
     })
 }
 
@@ -8503,8 +8506,17 @@ pub(crate) enum DirectAdmission {
     DeferQueueGuard,
 }
 
-pub(crate) type DirectRouteAdmission<'a> =
+pub(crate) type RouteDispatchAdmission<'a> =
     dyn Fn(&DeliveryReceipt, Option<&RouteEntry>, bool) -> DirectAdmission + 'a;
+
+type RouteProtocolBlockCheck<'a> = dyn Fn(&str, &VendorRoute) -> bool + 'a;
+
+pub(crate) struct RouteReservationChecks<'a> {
+    pub(crate) native: &'a NativeRouteReservation<'a>,
+    // A fresh disk check is needed at retry setup, outside the direct assignment
+    // gate and without re-reading disk for every discovery candidate.
+    pub(crate) latest_protocol_blocked: Option<&'a RouteProtocolBlockCheck<'a>>,
+}
 
 /// An uncertain earlier transport may already have submitted the mail. Leave
 /// hosted recovery of that receipt to the operator.
@@ -8570,7 +8582,10 @@ pub fn dispatch_message_for_store<S: MessageStore + StateStore>(
         None,
         None,
         Some(&|native| hosted_native_control_pending(store, native)),
-        Some(&|persona, route| native_route_reserved(store, persona, route)),
+        Some(RouteReservationChecks {
+            native: &|persona, route| native_route_reserved(store, persona, route),
+            latest_protocol_blocked: None,
+        }),
         dispatch_to_route_for_recipient_with_push_error,
     )
     .0
@@ -8640,7 +8655,10 @@ pub fn dispatch_message_for_workspace_store<S: MessageStore + StateStore>(
             }
         }),
         Some(&|native| hosted_native_control_pending(store, native)),
-        Some(&|persona, route| native_route_reserved(store, persona, route)),
+        Some(RouteReservationChecks {
+            native: &|persona, route| native_route_reserved(store, persona, route),
+            latest_protocol_blocked: None,
+        }),
         dispatch_to_route_for_recipient_with_push_error,
     );
     failure.into_inner().map_or(Ok(()), Err)
@@ -8668,7 +8686,10 @@ pub(crate) fn dispatch_message_for_recipient<S: MessageStore + StateStore>(
         None,
         None,
         &|native| hosted_native_control_pending(store, native),
-        Some(&|persona, route| native_route_reserved(store, persona, route)),
+        Some(RouteReservationChecks {
+            native: &|persona, route| native_route_reserved(store, persona, route),
+            latest_protocol_blocked: None,
+        }),
     )
 }
 
@@ -8684,9 +8705,9 @@ pub(crate) fn dispatch_message_for_recipient_with_report<S: MessageStore>(
     recipient: &str,
     report: &mut DispatchReport,
     write_receipt: Option<&DispatchReceiptWriter<'_>>,
-    admit_direct: Option<&DirectRouteAdmission<'_>>,
+    admit_route: Option<&RouteDispatchAdmission<'_>>,
     lookup_control_hold: &NativeControlLookup<'_>,
-    native_route_reservation: Option<&NativeRouteReservation<'_>>,
+    route_reservations: Option<RouteReservationChecks<'_>>,
 ) -> (Vec<DeliveryReceipt>, Option<bool>) {
     dispatch_message_selected_with_status(
         check_assignment,
@@ -8699,9 +8720,9 @@ pub(crate) fn dispatch_message_for_recipient_with_report<S: MessageStore>(
         report,
         None,
         write_receipt,
-        admit_direct,
+        admit_route,
         Some(lookup_control_hold),
-        native_route_reservation,
+        route_reservations,
         dispatch_to_route_for_recipient_with_push_error,
     )
 }
@@ -8764,7 +8785,7 @@ pub(crate) fn dispatch_message_for_recipient_with_test_dispatch<S: MessageStore>
     recipient: &str,
     report: &mut DispatchReport,
     write_receipt: Option<&DispatchReceiptWriter<'_>>,
-    admit_direct: Option<&DirectRouteAdmission<'_>>,
+    admit_route: Option<&RouteDispatchAdmission<'_>>,
     mut dispatch: impl FnMut(&VendorRoute, &WireMessage) -> Result<(), String>,
 ) -> (Vec<DeliveryReceipt>, Option<bool>) {
     dispatch_message_selected_with_status(
@@ -8778,7 +8799,7 @@ pub(crate) fn dispatch_message_for_recipient_with_test_dispatch<S: MessageStore>
         report,
         None,
         write_receipt,
-        admit_direct,
+        admit_route,
         None,
         None,
         |route, _recipient, msg, _guard, _native_refusal| {
@@ -8845,9 +8866,9 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
     report: &mut DispatchReport,
     mut recovery: Option<FixedRecoveryDispatch<'_>>,
     write_receipt: Option<&DispatchReceiptWriter<'_>>,
-    admit_direct: Option<&DirectRouteAdmission<'_>>,
+    admit_route: Option<&RouteDispatchAdmission<'_>>,
     lookup_control_hold: Option<&NativeControlLookup<'_>>,
-    native_route_reservation: Option<&NativeRouteReservation<'_>>,
+    route_reservations: Option<RouteReservationChecks<'_>>,
     mut dispatch: impl FnMut(
         &VendorRoute,
         Option<&str>,
@@ -8899,19 +8920,25 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
     let routable = |rcpt: &DeliveryReceipt| {
         deliverable(rcpt) && normalize_persona(&rcpt.recipient_name).is_some()
     };
+    let native_route_reservation = route_reservations.as_ref().map(|checks| checks.native);
     let missing_route = receipts
         .iter()
         .any(|rcpt| routable(rcpt) && routes.get(&rcpt.recipient_name).is_none());
     let stale_table =
         || routes.discovery_due(ROUTE_REDISCOVERY_INTERVAL) && receipts.iter().any(routable);
     if recovery.is_none() && (home_override.is_some() || missing_route || stale_table()) {
-        routes.discover_routes(home_override, now.clone());
+        routes.discover_routes_for_dispatch(home_override, now.clone(), native_route_reservation);
     }
     let allow_probes = crate::identity::host_probes_allowed(home_override);
     let permitted_route = |persona: &str, route: &VendorRoute| {
         native_route_reservation.is_none_or(|check| matches!(check(persona, route), Ok(false)))
     };
-    let admit_direct = admit_direct.filter(|_| msg.to.is_direct() || report.rechecking_queue_guard);
+    let latest_protocol_blocked =
+        route_reservations.and_then(|checks| checks.latest_protocol_blocked);
+    let permits_retry_probe = |persona: &str, route: &VendorRoute| {
+        permitted_route(persona, route)
+            && latest_protocol_blocked.is_none_or(|blocked| !blocked(persona, route))
+    };
     let mut updated = Vec::new();
     let mut attempted = false;
     let mut assignment_eligible = None;
@@ -8948,8 +8975,11 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
                 }
             }
         }
-        if let Some(entry) = entry
-            && !permitted_route(&rcpt.recipient_name, &entry.route)
+        if routes.is_protocol_blocked(&rcpt.recipient_name)
+            || entry.is_some_and(|entry| {
+                routes.is_route_protocol_blocked(&entry.route)
+                    || !permitted_route(&rcpt.recipient_name, &entry.route)
+            })
         {
             report.waiting_for_hosted_registration = true;
             continue;
@@ -8965,7 +8995,7 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
             }
             continue;
         }
-        match admit_direct.map_or(DirectAdmission::Permit, |admit| admit(&rcpt, entry, false)) {
+        match admit_route.map_or(DirectAdmission::Permit, |admit| admit(&rcpt, entry, false)) {
             DirectAdmission::Permit => (),
             DirectAdmission::Wait => {
                 report.waiting_for_hosted_registration = true;
@@ -9020,7 +9050,8 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
         };
         if report.observe_external_codex_refusal
             && report.route_dispatch_calls == 1
-            && admit_direct.is_some()
+            && msg.to.is_direct()
+            && admit_route.is_some()
             && routes.has_registered_external_codex_thread(&entry)
             && let Some(observation) = slot.and_then(|slot| report.route_observations.get_mut(slot))
         {
@@ -9047,11 +9078,12 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
             } else {
                 let dead_explicit = entry.explicit
                     && (matches!(err, WirePushError::Push(PushError::NotConnected(_)))
-                        || crate::identity::explicit_route_entry_is_dead(
-                            &entry,
-                            Some(&rcpt.recipient_name),
-                            allow_probes,
-                        ));
+                        || (permits_retry_probe(&rcpt.recipient_name, &entry.route)
+                            && crate::identity::explicit_route_entry_is_dead(
+                                &entry,
+                                Some(&rcpt.recipient_name),
+                                allow_probes,
+                            )));
                 report.record_failure(if dead_explicit {
                     FailureStage::DeadExplicitRoute
                 } else {
@@ -9064,11 +9096,20 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
                     && matches!(&entry.route, VendorRoute::Codex { .. });
                 if recovery.is_none()
                     && !matches!(entry.route, VendorRoute::HubManaged { .. })
-                    && routes.refresh_persona(&rcpt.recipient_name, home_override, now.clone())
+                    && permits_retry_probe(&rcpt.recipient_name, &entry.route)
+                    && {
+                        routes.discover_routes_for_dispatch(
+                            home_override,
+                            now.clone(),
+                            native_route_reservation,
+                        );
+                        routes.get(&rcpt.recipient_name).map(|fresh| &fresh.route)
+                            != Some(&entry.route)
+                    }
                     && let Some(fresh) = routes.get(&rcpt.recipient_name).cloned()
-                    && permitted_route(&rcpt.recipient_name, &fresh.route)
+                    && permits_retry_probe(&rcpt.recipient_name, &fresh.route)
                     && check_assignment.is_none_or(|check| matches!(check(&rcpt), Ok(true)))
-                    && admit_direct.is_none_or(|admit| {
+                    && admit_route.is_none_or(|admit| {
                         admit(&rcpt, Some(&fresh), may_have_sent_keys) == DirectAdmission::Permit
                     })
                     && !uncertain_direct_submission
@@ -9108,11 +9149,14 @@ fn dispatch_message_selected_with_status<S: MessageStore>(
                                 && (matches!(
                                     retry_err,
                                     WirePushError::Push(PushError::NotConnected(_))
-                                ) || crate::identity::explicit_route_entry_is_dead(
+                                ) || (permits_retry_probe(
+                                    &rcpt.recipient_name,
+                                    &attempted_entry.route,
+                                ) && crate::identity::explicit_route_entry_is_dead(
                                     attempted_entry,
                                     Some(&rcpt.recipient_name),
                                     allow_probes,
-                                ));
+                                )));
                             report.record_failure(if retry_dead_explicit {
                                 FailureStage::DeadExplicitRoute
                             } else {
@@ -15674,8 +15718,8 @@ mod tests {
     }
 
     #[test]
-    fn direct_route_rediscovery_only_retries_after_a_proven_no_submit() {
-        for no_submit in [true, false] {
+    fn direct_route_rediscovery_only_retries_an_unreserved_route_after_a_proven_no_submit() {
+        for (no_submit, quarantine_fresh) in [(true, false), (false, false), (true, true)] {
             let store = MemStore::default();
             let tmp = TempDir::new().unwrap();
             let codex_home = tmp.path().join(".codex");
@@ -15702,7 +15746,13 @@ mod tests {
                 None,
                 Some(&|_, _, _| DirectAdmission::Permit),
                 None,
-                None,
+                Some(RouteReservationChecks {
+                    native: &|_, _| Ok(false),
+                    latest_protocol_blocked: Some(&|_, route| {
+                        quarantine_fresh
+                            && route.session_identity() == Some(("codex", "discovered-thread"))
+                    }),
+                }),
                 |route, _, _, _, _| {
                     let (_, thread) = route.session_identity().unwrap();
                     targets.push(thread.to_string());
@@ -15730,7 +15780,7 @@ mod tests {
             );
             assert_eq!(attempted, Some(true));
             assert_eq!(updated[0].attempts, 1);
-            if no_submit {
+            if no_submit && !quarantine_fresh {
                 assert_eq!(targets, ["old-thread", "discovered-thread"]);
                 assert_eq!(updated[0].status, DeliveryStatus::Delivered);
                 assert_eq!(report.route_dispatch_calls, 2);
@@ -16430,6 +16480,88 @@ mod tests {
         assert_eq!(updated[0].status, DeliveryStatus::Delivered);
         let lines = handle.join().unwrap();
         assert!(lines[1].contains("discovery"), "{lines:?}");
+    }
+
+    #[test]
+    fn failed_send_does_not_probe_or_rediscover_a_newly_reserved_route() {
+        let _scrub = SCRUB_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let _tmux = TMUX_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let _no_tmux = EnvGuard::remove("FL_WIRE_TMUX_BIN");
+        let _no_disable = EnvGuard::remove("FL_WIRE_DISABLE_HOST_DISCOVERY");
+        let tmp = TempDir::new().unwrap();
+        let endpoint =
+            fl_host_proto::HostEndpoint::unix(tmp.path().join("unused-host.sock")).unwrap();
+        let _runtime = crate::runtime_context::pin(endpoint, None);
+        assert!(crate::identity::host_probes_allowed(None));
+
+        for use_disk_quarantine in [false, true] {
+            let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let _tcp = crate::test_isolation::register_tcp_listener(&listener).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let source = tmp.path().join("retry-routes.json");
+            let reserved = std::cell::Cell::new(false);
+            let store = MemStore::default();
+            let msg = mail_to(&store, "retry-resident");
+            let mut routes = RouteTable::default();
+            let route = VendorRoute::Agy {
+                conversation_id: "retry-conversation".into(),
+                ls_pid: None,
+                ls_address: Some(listener.local_addr().unwrap().to_string()),
+                csrf_token: None,
+                agentapi_exe: None,
+            };
+            routes.upsert_explicit("retry-resident", route, At::from_unix_millis(1));
+            routes.set_last_discovery(Some(Instant::now()));
+            routes.save(Some(&source)).unwrap();
+
+            let before_discovery = discoveries();
+            let mut attempts = 0;
+            let mut report = DispatchReport::default();
+            let (updated, attempted) = dispatch_message_selected_with_status(
+                None,
+                &store,
+                &mut routes,
+                None,
+                &msg,
+                At::from_unix_millis(20),
+                Some("retry-resident"),
+                &mut report,
+                None,
+                None,
+                None,
+                None,
+                Some(RouteReservationChecks {
+                    native: &|_, _| Ok(reserved.get()),
+                    latest_protocol_blocked: Some(&|name, route| {
+                        let latest = RouteTable::load(Some(&source));
+                        latest.is_protocol_blocked(name) || latest.is_route_protocol_blocked(route)
+                    }),
+                }),
+                |_, _, _, _, _| {
+                    attempts += 1;
+                    if use_disk_quarantine {
+                        fs::write(
+                            &source,
+                            br#"{"entries":{"other":{"persona":"other","route":{"kind":"agy","conversation_id":"retry-conversation","session_protocol":"future_v2"},"updated_at":"1970-01-01T00:00:00.001Z"}}}"#,
+                        )
+                        .unwrap();
+                    } else {
+                        reserved.set(true);
+                    }
+                    Err(WirePushError::failed("first transport failed".into()))
+                },
+            );
+            assert_eq!(attempts, 1);
+            assert_eq!(attempted, Some(true));
+            assert_eq!(updated[0].status, DeliveryStatus::Pending);
+            assert_eq!(updated[0].attempts, 1);
+            let probe = listener.accept().err().map(|err| err.kind());
+            assert_eq!(
+                (discoveries() - before_discovery, probe),
+                (0, Some(std::io::ErrorKind::WouldBlock)),
+                "disk quarantine={use_disk_quarantine}"
+            );
+        }
     }
 
     #[test]

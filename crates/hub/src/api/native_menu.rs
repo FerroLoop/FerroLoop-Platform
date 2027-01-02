@@ -33,6 +33,7 @@ struct Target {
 
 #[derive(Debug)]
 enum Failure {
+    ProtocolConflict(lifecycle::LifecycleError),
     Changed,
     Unavailable,
     Unqualified,
@@ -41,6 +42,7 @@ enum Failure {
 impl Failure {
     fn response(self) -> HttpResponse {
         let (code, message) = match self {
+            Self::ProtocolConflict(error) => return super::lifecycle_error_response(&error),
             Self::Changed => (
                 409,
                 "The hosted launch or terminal view changed. Refresh the terminal.",
@@ -236,6 +238,14 @@ fn resolve(
     vendor: &str,
     persona: &str,
 ) -> Result<Target, Failure> {
+    lifecycle::ensure_known_hosted_protocol(store, &[id], persona).map_err(
+        |error| match error {
+            error @ lifecycle::LifecycleError::ProtocolConflict { .. } => {
+                Failure::ProtocolConflict(error)
+            }
+            _ => Failure::Unavailable,
+        },
+    )?;
     lifecycle::reject_pending_handback(store, persona).map_err(|_| Failure::Changed)?;
     let record = lifecycle::get_hosted_session_record(store, id)
         .map_err(|_| Failure::Unavailable)?
@@ -332,6 +342,9 @@ pub(super) fn handle(
     if !lifecycle::is_valid_hydration_generation(&generation) {
         return invalid();
     }
+    if let Err(error) = super::recheck_prompt_protocol(state, id, Some(&persona), None) {
+        return super::lifecycle_error_response(&error);
+    }
     let env = lifecycle_env(state);
     if !cfg!(target_os = "linux") || !env.spawn_runtime {
         return Failure::Changed.response();
@@ -342,6 +355,11 @@ pub(super) fn handle(
     let result = lifecycle::with_lifecycle_fence(&env, &persona, "native-menu", |_| {
         let store = state.try_open_lifecycle_store()?;
         let _registry = lifecycle::protect_hosted_launch(&store)?;
+        if let Err(error) =
+            super::ensure_known_prompt_route_protocol(&state.route_files().load(), &persona)
+        {
+            return Ok(Err(Failure::ProtocolConflict(error)));
+        }
         let target = match resolve(&store, id, &generation, &vendor, &persona) {
             Ok(target) => target,
             Err(error) => return Ok(Err(error)),

@@ -39,7 +39,7 @@ enum RecordedClaimSource {
 /// The running Wire version may be unable to produce this metadata.
 pub fn read_snapshot(path: &Path) -> io::Result<Option<(RouteTable, Vec<NativeClaimRefusal>)>> {
     const MAX_ROUTE_SNAPSHOT_BYTES: u64 = 1024 * 1024;
-    RouteTable::read_checked_file(path, Some(MAX_ROUTE_SNAPSHOT_BYTES), |value| {
+    RouteTable::read_checked_file(path, Some(MAX_ROUTE_SNAPSHOT_BYTES), false, |value| {
         let Some(rows) = value
             .get("registration_diagnostics")
             .and_then(Value::as_array)

@@ -8,26 +8,34 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::identity::{
-    RouteEntry, RouteTable, normalize_persona, parse_hosted_identity, persisted,
-    route_entry_proven_live, validate_typed_route_entries,
+    RouteEntry, RouteTable, extract_unsupported_route_protocols, normalize_persona,
+    parse_hosted_identity, persisted, route_entry_proven_live, validate_typed_route_entries,
 };
+
+const INVALID_SOURCE: &str = "invalid registration source; re-register and resubmit";
+pub(crate) const BLOCKED_REGISTRATION: &str = "registration uses an unsupported session protocol";
 
 fn strict_table(source: &Path) -> Result<RouteTable, &'static str> {
     let raw = std::fs::read(source)
         .map_err(|_| "registration source unavailable; re-register and resubmit")?;
-    let value = crate::unique_json::from_slice(&raw)
+    let mut value = crate::unique_json::from_slice(&raw)
         .map_err(|_| "invalid or ambiguous registration source; re-register and resubmit")?;
-    if persisted::is_versioned_route_snapshot(&value) {
-        return persisted::decode_versioned_route_snapshot(value)
-            .ok_or("invalid registration source; re-register and resubmit");
+    let versioned = persisted::is_versioned_route_snapshot(&value);
+    if !versioned {
+        let entries = value
+            .get("entries")
+            .and_then(Value::as_object)
+            .ok_or(INVALID_SOURCE)?;
+        validate_typed_route_entries(entries)?;
     }
-    let entries = value
-        .get("entries")
-        .and_then(Value::as_object)
-        .ok_or("invalid registration source; re-register and resubmit")?;
-    validate_typed_route_entries(entries)?;
-    serde_json::from_value(value)
-        .map_err(|_| "invalid registration source; re-register and resubmit")
+    let blocked = extract_unsupported_route_protocols(&mut value, versioned, true)
+        .map_err(|_| INVALID_SOURCE)?;
+    let table = if versioned {
+        persisted::decode_versioned_route_snapshot(value).ok_or(INVALID_SOURCE)?
+    } else {
+        serde_json::from_value::<RouteTable>(value).map_err(|_| INVALID_SOURCE)?
+    };
+    Ok(table.with_protocol_blocks(blocked))
 }
 
 /// A source failure is distinct from a source-backed identity refusal, so an
@@ -36,6 +44,7 @@ fn strict_table(source: &Path) -> Result<RouteTable, &'static str> {
 pub enum RegistrationError {
     Source(&'static str),
     Refused(&'static str),
+    UnknownSessionProtocol,
 }
 impl From<&'static str> for RegistrationError {
     fn from(message: &'static str) -> Self {
@@ -46,6 +55,7 @@ impl fmt::Display for RegistrationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Source(message) | Self::Refused(message) => f.write_str(message),
+            Self::UnknownSessionProtocol => f.write_str(BLOCKED_REGISTRATION),
         }
     }
 }
@@ -81,6 +91,9 @@ impl RegistrationBinding {
         let intent = intent.trim();
         let canonical = parse_hosted_identity(intent).ok();
         let bare = normalize_persona(intent);
+        if table.is_protocol_blocked_selector(intent) {
+            return Err(RegistrationError::UnknownSessionProtocol);
+        }
         let mut found = Vec::new();
         for (key, entry) in &table.entries {
             let entry_persona = normalize_persona(&entry.persona);
@@ -160,6 +173,11 @@ impl RegistrationBinding {
     ) -> Result<RouteEntry, RegistrationError> {
         let adapter = policy.adapter();
         let table = strict_table(source).map_err(RegistrationError::Source)?;
+        if table.is_protocol_blocked(persona)
+            || table.is_native_session_protocol_blocked(adapter.vendor_id(), native_id)
+        {
+            return Err(RegistrationError::UnknownSessionProtocol);
+        }
         // Find every full-intent collision before checking vendor or invoking policy.
         let mut candidates = table.entries.into_iter().filter(|(key, entry)| {
             normalize_persona(key).as_deref() == Some(persona)
@@ -271,6 +289,179 @@ mod tests {
             "payload":{"pid":pid, "socket_path":socket_path, "key_path":key_path},
         });
         value
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn r1_protocol_quarantine_refuses_registration_and_native_id_collision() {
+        let (_dir, source, ada) = fixture();
+        let mut bea = ada.clone();
+        bea.persona = "bea".into();
+        bea.hosted_id = Some("claude:bea".into());
+        let VendorRoute::Claude { session_id, .. } = &mut bea.route else {
+            unreachable!()
+        };
+        *session_id = "b30e4502-e379-4d68-ad4e-a240bb24d0ac".into();
+        let bea_id = session_id.clone();
+        let (_, ada_id) = ada.route.session_identity().unwrap();
+        for versioned in [false, true] {
+            let mut blocked = if versioned {
+                envelope_entry(&ada)
+            } else {
+                serde_json::to_value(&ada).unwrap()
+            };
+            let healthy = if versioned {
+                envelope_entry(&bea)
+            } else {
+                serde_json::to_value(&bea).unwrap()
+            };
+            if versioned {
+                blocked["route"]["payload"]["session_protocol"] = serde_json::json!("future_v2");
+            } else {
+                blocked["route"]["session_protocol"] = serde_json::json!("future_v2");
+            }
+            let mut snapshot = serde_json::json!({"entries": {"ada": blocked, "bea": healthy}});
+            if versioned {
+                snapshot["route_format"] = serde_json::json!("ferrowire-route-envelope-v1");
+            }
+            std::fs::write(&source, snapshot.to_string()).unwrap();
+            for intent in ["ada", "claude:ada", ada_id] {
+                assert!(
+                    matches!(
+                        ClaudeRegistrationBinding::from_intent(source.clone(), intent),
+                        Err(RegistrationError::UnknownSessionProtocol)
+                    ),
+                    "{versioned} {intent}"
+                );
+            }
+            assert!(matches!(
+                ClaudeRegistrationBinding::acquire(source.clone(), ada_id, "ada"),
+                Err(RegistrationError::UnknownSessionProtocol)
+            ));
+            let healthy = ClaudeRegistrationBinding::from_intent(source.clone(), "claude:bea")
+                .unwrap()
+                .unwrap();
+            assert_eq!(healthy.native_session(), bea_id);
+            healthy.revalidate().unwrap();
+
+            let native_field = if versioned { "native_id" } else { "session_id" };
+            snapshot["entries"]["ada"]["route"][native_field] = serde_json::json!(bea_id);
+            std::fs::write(&source, snapshot.to_string()).unwrap();
+            for intent in ["bea", bea_id.as_str()] {
+                assert!(
+                    matches!(
+                        ClaudeRegistrationBinding::from_intent(source.clone(), intent),
+                        Err(RegistrationError::UnknownSessionProtocol)
+                    ),
+                    "{versioned} alias {intent}"
+                );
+            }
+            assert!(matches!(
+                healthy.revalidate(),
+                Err(RegistrationError::UnknownSessionProtocol)
+            ));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exact_registration_only_ignores_proven_different_vendor_quarantine() {
+        let (_dir, source, healthy) = fixture();
+        let (_, native_id) = healthy.route.session_identity().unwrap();
+        write_entry(&source, &healthy);
+        let binding = ClaudeRegistrationBinding::acquire(source.clone(), native_id, "ada").unwrap();
+
+        for (kind, declared_vendor, versioned, allowed) in [
+            (Some("codex"), None, true, true),
+            (Some("claude"), None, true, false),
+            (Some("host_cli"), Some("codex"), true, true),
+            (Some("host_cli"), None, true, false),
+            (Some("host_cli"), Some("future_vendor"), true, false),
+            (Some("codex"), Some("claude"), false, false),
+            (Some("future_kind"), None, false, false),
+            (None, None, false, false),
+        ] {
+            let mut blocked = serde_json::to_value(&healthy).unwrap();
+            blocked["persona"] = serde_json::json!("bea");
+            blocked["hosted_id"] = Value::Null;
+            let snapshot = if versioned {
+                blocked["route"] = serde_json::json!({
+                    "vendor": kind, "native_id": native_id,
+                    "payload": {"session_protocol": "future_v2"}
+                });
+                if let Some(declared_vendor) = declared_vendor {
+                    blocked["route"]["payload"]["vendor"] = serde_json::json!(declared_vendor);
+                }
+                serde_json::json!({
+                    "route_format": "ferrowire-route-envelope-v1",
+                    "entries": {"ada": envelope_entry(&healthy), "bea": blocked}
+                })
+            } else {
+                blocked["route"] = serde_json::json!({
+                    "native_session_id": native_id, "session_protocol": "future_v2"
+                });
+                if let Some(kind) = kind {
+                    blocked["route"]["kind"] = serde_json::json!(kind);
+                }
+                if let Some(declared_vendor) = declared_vendor {
+                    blocked["route"]["vendor"] = serde_json::json!(declared_vendor);
+                }
+                serde_json::json!({"entries": {"ada": healthy, "bea": blocked}})
+            };
+            std::fs::write(&source, snapshot.to_string()).unwrap();
+
+            assert!(matches!(
+                ClaudeRegistrationBinding::from_intent(source.clone(), native_id),
+                Err(RegistrationError::UnknownSessionProtocol)
+            ));
+            let exact = ClaudeRegistrationBinding::acquire(source.clone(), native_id, "ada");
+            let qualified = ClaudeRegistrationBinding::from_intent(source.clone(), "claude:ada");
+            if allowed {
+                assert_eq!(exact.unwrap().native_session(), native_id);
+                assert_eq!(qualified.unwrap().unwrap().native_session(), native_id);
+                binding.revalidate().unwrap();
+            } else {
+                assert!(matches!(
+                    exact,
+                    Err(RegistrationError::UnknownSessionProtocol)
+                ));
+                assert!(matches!(
+                    qualified,
+                    Err(RegistrationError::UnknownSessionProtocol)
+                ));
+                assert!(matches!(
+                    binding.revalidate(),
+                    Err(RegistrationError::UnknownSessionProtocol)
+                ));
+            }
+        }
+
+        // A reserved persona that happens to look like Ada's bound UUID is
+        // ambiguous only to raw selectors. The acquired identity names Ada.
+        let mut blocked = envelope_entry(&healthy);
+        blocked["persona"] = serde_json::json!(native_id);
+        blocked["hosted_id"] = Value::Null;
+        blocked["route"] = serde_json::json!({
+            "vendor": "codex", "native_id": "unrelated-conversation",
+            "payload": {"session_protocol": "future_v2"}
+        });
+        let snapshot = serde_json::json!({
+            "route_format": "ferrowire-route-envelope-v1",
+            "entries": {"ada": envelope_entry(&healthy), native_id: blocked}
+        });
+        std::fs::write(&source, snapshot.to_string()).unwrap();
+        assert!(matches!(
+            ClaudeRegistrationBinding::from_intent(source.clone(), native_id),
+            Err(RegistrationError::UnknownSessionProtocol)
+        ));
+        assert_eq!(
+            ClaudeRegistrationBinding::from_intent(source, "claude:ada")
+                .unwrap()
+                .unwrap()
+                .native_session(),
+            native_id
+        );
+        binding.revalidate().unwrap();
     }
 
     #[cfg(target_os = "linux")]

@@ -642,9 +642,15 @@ impl AcpDrainClaim {
     ) -> Option<RegistryAuthorityGuard> {
         let store = self.state.open_store().ok()?;
         let authority = RegistryAuthorityGuard::acquire(&store, false).ok()?;
+        lifecycle::ensure_known_hosted_selector(&*store, &self.item.session_id).ok()?;
         let record = lifecycle::get_hosted_session_by_id(&*store, &self.item.session_id).ok()??;
         if !record.hosted
             || record.status != STATUS_RUNNING
+            || self
+                .state
+                .route_files()
+                .load()
+                .is_protocol_blocked(&record.persona)
             || !record_matches_driver(&record, driver)
         {
             return None;

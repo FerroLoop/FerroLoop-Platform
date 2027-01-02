@@ -2,8 +2,8 @@
 
 mod hosted_handback;
 
-use hosted_handback::HandbackState;
 pub use hosted_handback::HostedHandback;
+use hosted_handback::{HandbackState, hosted_id};
 pub(super) use hosted_handback::{handback_for_persona, reject_pending_handback};
 
 use super::*;
@@ -63,6 +63,59 @@ impl RebindRequest {
         Uuid::parse_str(id.trim()).is_ok_and(|id| {
             id == self.expected_incumbent_thread_id || id == self.successor_thread_id
         })
+    }
+
+    fn ensure_known_protocol(
+        &self,
+        store: &impl StateStore,
+        persona: &str,
+    ) -> Result<(), LifecycleError> {
+        ensure_known_hosted_protocol(
+            store,
+            &[
+                &hosted_id(persona),
+                &self.expected_incumbent_thread_id.to_string(),
+                &self.successor_thread_id.to_string(),
+            ],
+            persona,
+        )
+    }
+
+    fn skip_unrelated_unknown_hosted_row(
+        &self,
+        slug: &str,
+        value: &Value,
+        persona: &str,
+    ) -> Result<bool, LifecycleError> {
+        use super::session_protocol_compat::{
+            is_unknown_protocol, personas, reject_unknown_protocol,
+        };
+        if !is_unknown_protocol(value) {
+            return Ok(false);
+        }
+        let claims_thread = ["session_id", "vendor_session_id", "acp_session_id"]
+            .into_iter()
+            .filter_map(|field| value[field].as_str())
+            .chain(
+                value["tombstone_ids"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str),
+            )
+            .any(|id| self.names_thread(id));
+        let claims_generation = self
+            .expected_hosted_hydration_generation
+            .as_deref()
+            .is_some_and(|generation| value["hydration_generation"].as_str() == Some(generation));
+        if claims_thread
+            || claims_generation
+            || slug.eq_ignore_ascii_case(&hosted_session_slug(&hosted_id(persona)))
+            || personas(slug, value).any(|name| name.eq_ignore_ascii_case(persona))
+        {
+            reject_unknown_protocol(slug, value)?;
+        }
+        Ok(true)
     }
 
     fn is_exact_successor(&self, entry: &RouteEntry, persona: &str) -> bool {
@@ -437,6 +490,7 @@ fn supervisor(
     persona: &str,
     request: &RebindRequest,
 ) -> Result<(AgentRecord, Option<HandbackState>), LifecycleError> {
+    request.ensure_known_protocol(store, persona)?;
     if request.expected_hosted_hydration_generation.is_some() {
         let agent = active_supervisor(store, persona)?;
         let handback = HandbackState::load(store, env, &agent, request)?;
@@ -492,7 +546,9 @@ fn external_supervisor(
             }
             continue;
         }
-        if !row.slug.starts_with(HOSTED_SLUG_PREFIX) {
+        if !row.slug.starts_with(HOSTED_SLUG_PREFIX)
+            || request.skip_unrelated_unknown_hosted_row(&row.slug, &runtime.value, persona)?
+        {
             continue;
         }
         let record: HostedSessionRecord = serde_json::from_value(runtime.value).map_err(|_| {
@@ -2608,6 +2664,69 @@ mod tests {
                 .contains("hosted binding")
         );
         assert_eq!(fixture.route(PERSONA).external_codex_thread_id(), Some(OLD));
+    }
+
+    #[test]
+    fn round_one_protocol_external_rebind_refuses_target_and_keeps_unrelated_rows() {
+        let fixture = Fixture::new();
+        let before = fs::read(&fixture.routes).unwrap();
+        let slug = "hosted-session-custom-vendor-bea";
+        for value in [
+            json!({"persona":PERSONA, "status":"running"}),
+            json!({"persona":"bea", "tombstone_ids":[NEW], "status":"decommissioned"}),
+        ] {
+            save_unknown_protocol_test_row(&*fixture.hub.open_store().unwrap(), slug, value);
+            let refused = fixture.post(OWNER, &fixture.payload());
+            assert_eq!(refused.status, 409, "{:?}", refused.json_value());
+            assert_eq!(
+                refused.json_value().unwrap()["code"],
+                "unknown_session_protocol"
+            );
+            assert_eq!(fs::read(&fixture.routes).unwrap(), before);
+        }
+        let saved = save_unknown_protocol_test_row(
+            &*fixture.hub.open_store().unwrap(),
+            slug,
+            json!({"persona":"bea", "status":"stopped"}),
+        );
+        let server = fixture.native(true, NEW, false, "active", || {});
+        let response = fixture.post(OWNER, &fixture.payload());
+        assert_eq!(response.status, 200, "{:?}", response.json_value());
+        assert_eq!(server.join().unwrap().last().unwrap(), "thread/read");
+        let row = fixture
+            .hub
+            .open_store()
+            .unwrap()
+            .get_state_by_key(&StateScope::Workspace, StateConcern::Runtime, slug)
+            .unwrap()
+            .unwrap();
+        let StatePayload::Runtime(runtime) = row.payload else {
+            panic!("expected runtime row")
+        };
+        assert_eq!(runtime.value, saved);
+    }
+
+    #[test]
+    fn round_one_protocol_hosted_handback_fences_generation_claim() {
+        let fixture = Fixture::new();
+        let runtime = fixture.seed_handback();
+        let original = fs::read(&fixture.routes).unwrap();
+        let store = fixture.hub.open_store().unwrap();
+        save_unknown_protocol_test_row(
+            &*store,
+            "hosted-session-custom-vendor-bea",
+            json!({"persona":"bea", "status":"stopped", "hydration_generation":GENERATION}),
+        );
+        drop(store);
+        assert!(matches!(
+            fixture.handback(&runtime, fixture.handback_request(), None),
+            Err(LifecycleError::ProtocolConflict {
+                code: "unknown_session_protocol",
+                ..
+            }),
+        ));
+        assert_eq!(runtime.exact_stop_calls.get(), 0);
+        assert_eq!(fs::read(&fixture.routes).unwrap(), original);
     }
 
     #[test]

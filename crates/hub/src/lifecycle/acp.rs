@@ -18,46 +18,46 @@ pub(crate) fn spin_up_acp_http(
 ) -> Result<SpinUpResponse, LifecycleError> {
     use crate::acp_sessions::{self, AcpActivation};
 
-    acp_sessions::check_opt_in(
-        req.session_protocol,
-        crate::artifact_dirs::current_settings(state).acp_opt_in,
-        None,
-    )?;
-    let vendor = req.vendor.trim().to_ascii_lowercase();
-    let factory = state
-        .acp_factory(&vendor)
-        .ok_or_else(acp_vendor_unsupported)?;
-    let (mut v, _) = req.validate_with_permission(env)?;
-    if !v.hosted || v.node_id != DEFAULT_NODE_ID {
-        return Err(acp_sessions::conflict(
-            "acp_local_host_required",
-            "ACP requires a hosted session on this Hub",
-        ));
-    }
-    // The transport contract has no context-window control.
-    if v.context_window.is_some() {
-        return Err(acp_sessions::conflict(
-            "acp_context_window_unsupported",
-            "ACP cannot apply a context window override",
-        ));
-    }
-    acp_sessions::sandbox_for(&v.permission)?;
-    let socket = acp_wire_socket(state)?;
+    let factory = || {
+        acp_sessions::check_opt_in(
+            req.session_protocol,
+            crate::artifact_dirs::current_settings(state).acp_opt_in,
+            None,
+        )?;
+        state
+            .acp_factory(&req.vendor)
+            .ok_or_else(acp_vendor_unsupported)
+    };
+    let (mut v, _) = req
+        .validate_with_permission(env)
+        .or_else(|error| factory().and(Err(error)))?;
     let persona = v.persona.clone();
     let session_id = format!("{}:{persona}", v.vendor);
     with_lifecycle_fence(env, &persona, "ACP spin-up", |env| {
-        let (assignments, agent, mut record) = {
+        let (assignments, agent, mut record, factory, socket) = {
             let record_lock = state.acp_record_mutation_lock(&session_id);
             let _record_guard = record_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let store = state.open_store()?;
             let assignments = protect_hosted_launch(&store)?;
-            acp_sessions::check_opt_in(
-                req.session_protocol,
-                crate::artifact_dirs::current_settings(state).acp_opt_in,
-                None,
-            )?;
+            ensure_known_hosted_protocol(&*store, &[&session_id], &persona)?;
+            let factory = factory()?;
+            if !v.hosted || v.node_id != DEFAULT_NODE_ID {
+                return Err(acp_sessions::conflict(
+                    "acp_local_host_required",
+                    "ACP requires a hosted session on this Hub",
+                ));
+            }
+            // The transport contract has no context-window control.
+            if v.context_window.is_some() {
+                return Err(acp_sessions::conflict(
+                    "acp_context_window_unsupported",
+                    "ACP cannot apply a context window override",
+                ));
+            }
+            acp_sessions::sandbox_for(&v.permission)?;
+            let socket = acp_wire_socket(state)?;
             external_rebind::reject_pending_handback(&*store, &persona)?;
             validate_catalog_role(&*store, &v.role)?;
             check_slug_free(&*store, &session_id)?;
@@ -77,6 +77,9 @@ pub(crate) fn spin_up_acp_http(
                     "This persona already has a hosted session; restart or decommission the existing session",
                 ));
             }
+            // Check the route under registry authority before reaching the native Host.
+            // The sidecars are released by the check before any runtime call.
+            check_acp_routes(env, &persona, &session_id, None, &socket)?;
             if env.spawn_runtime
                 && env
                     .runtime
@@ -94,7 +97,6 @@ pub(crate) fn spin_up_acp_http(
                     .unwrap_or_else(|| state.config.repo_root.clone()),
             };
             let cwd = acp_workspace_dir(&cwd)?;
-            check_acp_routes(env, &persona, &session_id, None, &socket)?;
             let policy = caller.registry_policy();
             let registration = check_registration(&*store, &v, OwnAgent::AsIs, policy)?;
             let agent = register_spun_up_agent(&*store, &v, by, policy, registration)?;
@@ -160,7 +162,7 @@ pub(crate) fn spin_up_acp_http(
             // Publish the ACP intent before launch so all readers keep this persona off native
             // transports, including if the Hub exits before publishing its new route.
             persist_hosted_session(&*store, &record, by)?;
-            (assignments, agent, record)
+            (assignments, agent, record, factory, socket)
         };
         let activation = acp_sessions::activate(
             factory.as_ref(),
@@ -243,32 +245,114 @@ fn check_acp_routes(
     record: Option<&HostedSessionRecord>,
     socket: &Path,
 ) -> Result<(), LifecycleError> {
-    edit_saved_routes(env.route_files(), |files| {
-        for file in files {
-            if let (Some(record), Some(entry)) = (record, file.table.get(persona))
-                && !matching_acp_route(&entry.route, record)
-            {
-                return Err(crate::acp_sessions::conflict(
-                    "acp_route_occupied",
-                    "The persona's Wire route belongs to another runtime",
-                ));
-            }
-            file.table
-                .check_hub_managed_attach(
-                    persona,
-                    session_id,
-                    record.and_then(|record| record.acp_session_id.as_deref()),
-                    socket,
-                )
-                .map_err(|_| {
-                    crate::acp_sessions::conflict(
-                        "acp_route_occupied",
-                        "The persona's Wire route belongs to another runtime",
-                    )
-                })?;
-        }
-        Ok(())
+    with_locked_saved_route_paths(env.route_files(), |paths| {
+        check_locked_acp_routes(paths, persona, session_id, record, socket, false).map(|_| ())
     })
+}
+
+/// Verify blocked identities before inspecting bindings. Reuse the exact
+/// primary route on resume when an opaque sibling prevents a strict write.
+fn check_locked_acp_routes(
+    paths: &[PathBuf],
+    persona: &str,
+    session_id: &str,
+    record: Option<&HostedSessionRecord>,
+    socket: &Path,
+    allow_reuse: bool,
+) -> Result<bool, LifecycleError> {
+    let snapshots = read_locked_acp_routes(paths, persona)?;
+    let reuse_required = snapshots
+        .iter()
+        .flatten()
+        .any(RouteTable::has_protocol_blocks);
+    if reuse_required {
+        let exact_route = snapshots
+            .first()
+            .and_then(Option::as_ref)
+            .and_then(|table| table.get(persona))
+            .is_some_and(|entry| {
+                entry.explicit
+                    && record.is_some_and(|record| matching_acp_route(&entry.route, record))
+                    && matches!(&entry.route, VendorRoute::HubManaged { hub_socket_path, .. } if hub_socket_path == socket)
+            });
+        if !allow_reuse || !exact_route {
+            return Err(acp_snapshot_unsupported());
+        }
+    } else {
+        for path in paths {
+            RouteTable::read_writer_file(path)
+                .map_err(|error| route_file_error("read", path, error))?;
+        }
+    }
+    for table in snapshots.iter().flatten() {
+        if let (Some(record), Some(entry)) = (record, table.get(persona))
+            && !matching_acp_route(&entry.route, record)
+        {
+            return Err(acp_route_occupied());
+        }
+        table
+            .check_hub_managed_attach(
+                persona,
+                session_id,
+                record.and_then(|record| record.acp_session_id.as_deref()),
+                socket,
+            )
+            .map_err(|_| acp_route_occupied())?;
+    }
+    Ok(reuse_required)
+}
+
+fn read_locked_acp_routes(
+    paths: &[PathBuf],
+    persona: &str,
+) -> Result<Vec<Option<RouteTable>>, LifecycleError> {
+    let mut snapshots = Vec::new();
+    let mut error = None;
+    for path in paths {
+        match RouteTable::read_dispatch_file(path) {
+            Ok(Some(table)) => {
+                session_protocol_compat::ensure_known_saved_route_protocol(&table, persona)?;
+                snapshots.push(Some(table));
+            }
+            Ok(None) => snapshots.push(None),
+            Err(read_error) => {
+                let mut classified = route_file_error("read", path, read_error);
+                // Diagnostics can still identify an opaque reservation when a checked
+                // snapshot also has bad structure. Never use this table for attachment.
+                if path.is_file() {
+                    let diagnostic = RouteTable::load(Some(path));
+                    session_protocol_compat::ensure_known_saved_route_protocol(
+                        &diagnostic,
+                        persona,
+                    )?;
+                    if diagnostic.has_protocol_blocks() {
+                        classified = acp_snapshot_unsupported();
+                    }
+                }
+                if error.is_none() || acp_route_blocks_activation(&classified) {
+                    error = Some(classified);
+                }
+            }
+        }
+    }
+    match error {
+        Some(error) => Err(error),
+        None => Ok(snapshots),
+    }
+}
+
+fn acp_snapshot_unsupported() -> LifecycleError {
+    crate::acp_sessions::conflict(
+        "acp_route_occupied",
+        "Cannot publish the ACP route while a Wire snapshot contains an unsupported protocol",
+    )
+}
+
+fn acp_route_occupied() -> LifecycleError {
+    crate::acp_sessions::conflict(
+        "acp_route_occupied",
+        "The persona's Wire route belongs to another runtime",
+    )
 }
 
 fn matching_acp_route(route: &VendorRoute, record: &HostedSessionRecord) -> bool {
@@ -299,6 +383,7 @@ fn record_acp_stop(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let store = state.reopen_registry_store(assignments)?;
+    ensure_known_hosted_protocol(&*store, &[&record.session_id], &record.persona)?;
     let retained = get_hosted_session_record(&*store, &record.session_id)?.is_some_and(|current| {
         current.session_protocol == SessionProtocolKind::AcpV1Stdio
             && current.acp_generation == record.acp_generation
@@ -431,13 +516,6 @@ fn complete_acp_activation(
             record.acp_uncertain_permission_fences = latest.acp_uncertain_permission_fences;
             saved_fences = record.acp_uncertain_permission_fences.clone();
             verify_activation_binding(&*store, record, driver.as_ref())?;
-            check_acp_routes(
-                env,
-                &record.persona,
-                &record.session_id,
-                Some(record),
-                socket,
-            )?;
             let route = VendorRoute::HubManaged {
                 vendor: record.vendor.clone(),
                 hosted_id: record.session_id.clone(),
@@ -446,24 +524,37 @@ fn complete_acp_activation(
                 native_session_id: native_id,
                 generation: record.acp_generation.expect("activated generation"),
             };
-            record.status = STATUS_RUNNING.into();
-            record.stop_reason = None;
-            record.launch_prerequisite_detail = None;
-            record.acp_profile_fingerprint = None;
-            record.updated_at_ms = now_ms();
-            persist_hosted_session(&*store, record, by)?;
-            edit_saved_routes(env.route_files(), |files| {
-                let Some(file) = files.first_mut() else {
-                    return Err(LifecycleError::Store(
-                        "ACP route file is unavailable".into(),
-                    ));
-                };
-                file.table
-                    .install_hub_managed_route(&record.persona, route, stamp::now())
-                    .map_err(|err| route_file_error("publish ACP", &file.path, err))?;
-                file.changed = true;
-                Ok(())
+            let files = env.route_files();
+            let changed = with_locked_saved_route_paths(files, |paths| {
+                let reuse = check_locked_acp_routes(
+                    paths,
+                    &record.persona,
+                    &record.session_id,
+                    Some(record),
+                    socket,
+                    before_activation.acp_session_id.is_some(),
+                )?;
+                if reuse {
+                    persist_acp_running_record(&*store, record, by)?;
+                    return Ok(false);
+                }
+                edit_locked_saved_routes(paths, |files| {
+                    let Some(file) = files.first_mut() else {
+                        return Err(LifecycleError::Store(
+                            "ACP route file is unavailable".into(),
+                        ));
+                    };
+                    file.table
+                        .install_hub_managed_route(&record.persona, route, stamp::now())
+                        .map_err(|err| route_file_error("publish ACP", &file.path, err))?;
+                    file.changed = true;
+                    persist_acp_running_record(&*store, record, by)
+                })
+                .map(|((), changed)| changed)
             })?;
+            if changed {
+                refresh_saved_routes_in_daemon(files);
+            }
             if clear_matching_permission_fences
                 && record
                     .acp_uncertain_permission_fences
@@ -490,10 +581,35 @@ fn complete_acp_activation(
             Ok(()) => error,
             Err(close_error) => close_error,
         };
-        record_acp_stop(state, assignments, record, &error, by)?;
+        if !acp_route_blocks_activation(&error) {
+            record_acp_stop(state, assignments, record, &error, by)?;
+        }
         return Err(error);
     }
     Ok(())
+}
+
+fn persist_acp_running_record(
+    store: &impl StateStore,
+    record: &mut HostedSessionRecord,
+    by: &str,
+) -> Result<(), LifecycleError> {
+    record.status = STATUS_RUNNING.into();
+    record.stop_reason = None;
+    record.launch_prerequisite_detail = None;
+    record.acp_profile_fingerprint = None;
+    record.updated_at_ms = now_ms();
+    persist_hosted_session(store, record, by)
+}
+
+fn acp_route_blocks_activation(error: &LifecycleError) -> bool {
+    matches!(
+        error,
+        LifecycleError::ProtocolConflict {
+            code: "acp_route_occupied" | "unknown_session_protocol",
+            ..
+        }
+    )
 }
 
 fn verify_activation_binding(
@@ -533,6 +649,7 @@ fn reload_acp_record<S: StateStore>(
     store: &S,
     selected: &HostedSessionRecord,
 ) -> Result<HostedSessionRecord, LifecycleError> {
+    ensure_known_hosted_protocol(store, &[&selected.session_id], &selected.persona)?;
     get_hosted_session_record(store, &selected.session_id)?
         .filter(|record| {
             record.hosted
@@ -562,19 +679,25 @@ fn resume_acp_fenced(
     mode: fl_core::vendor_adapter::InteractiveResumeMode,
 ) -> Result<RestartResponse, LifecycleError> {
     use crate::acp_sessions::{self, AcpActivation};
-    let store = state.open_store()?;
-    let assignments = protect_hosted_launch(&store)?;
-    let mut record = reload_acp_record(&*store, selected)?;
-    if !matches!(record.status.as_str(), STATUS_RUNNING | STATUS_STOPPED) {
-        return Err(acp_sessions::conflict(
-            "acp_restart_unavailable",
-            "This ACP session is decommissioning or decommissioned",
-        ));
-    }
-    state.preflight_acp_queue_idle(&record.session_id)?;
-    external_rebind::reject_pending_handback(&*store, &record.persona)?;
-    let agent = ensure_acp_assignment(&*store, &record);
-    drop(store);
+    let (assignments, mut record, agent) = {
+        let record_lock = state.acp_record_mutation_lock(&selected.session_id);
+        let _record_guard = record_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let store = state.open_store()?;
+        let assignments = protect_hosted_launch(&store)?;
+        let record = reload_acp_record(&*store, selected)?;
+        if !matches!(record.status.as_str(), STATUS_RUNNING | STATUS_STOPPED) {
+            return Err(acp_sessions::conflict(
+                "acp_restart_unavailable",
+                "This ACP session is decommissioning or decommissioned",
+            ));
+        }
+        state.preflight_acp_queue_idle(&record.session_id)?;
+        external_rebind::reject_pending_handback(&*store, &record.persona)?;
+        let agent = ensure_acp_assignment(&*store, &record);
+        (assignments, record, agent)
+    };
     let inputs = (|| {
         acp_sessions::check_opt_in(
             record.session_protocol,
@@ -585,13 +708,16 @@ fn resume_acp_fenced(
             .acp_factory(&record.vendor)
             .ok_or_else(acp_vendor_unsupported)?;
         let socket = acp_wire_socket(state)?;
-        check_acp_routes(
-            env,
-            &record.persona,
-            &record.session_id,
-            Some(&record),
-            &socket,
-        )?;
+        with_locked_saved_route_paths(env.route_files(), |paths| {
+            check_locked_acp_routes(
+                paths,
+                &record.persona,
+                &record.session_id,
+                Some(&record),
+                &socket,
+                true,
+            )
+        })?;
         Ok((factory, socket, agent?))
     })();
     let (factory, socket, agent) = match inputs {
@@ -600,13 +726,7 @@ fn resume_acp_fenced(
             // A manual restart that cannot proceed leaves the currently installed driver
             // available. On boot there is no live driver, so make the blocked state explicit.
             if state.acp_driver(&record.session_id).is_none()
-                && !matches!(
-                    error,
-                    LifecycleError::ProtocolConflict {
-                        code: "acp_route_occupied",
-                        ..
-                    }
-                )
+                && !acp_route_blocks_activation(&error)
             {
                 record_acp_stop(state, &assignments, &mut record, &error, by)?;
             }
@@ -681,32 +801,48 @@ pub(super) fn reconcile_exited_acp_drivers(
     use crate::acp_sessions::{EXIT_OBSERVATION_TIMEOUT, record_matches_driver};
 
     for (id, driver) in state.active_acp_drivers() {
-        let binding = driver.binding();
-        if !matches!(
-            driver.observe(&binding, EXIT_OBSERVATION_TIMEOUT),
-            Ok(AdapterReadiness::Exited)
-        ) {
-            continue;
-        }
-
         let candidate = {
             let store = state.try_open_lifecycle_store()?;
-            get_hosted_session_record(&*store, &id)?
+            let record = get_hosted_session_record(&*store, &id)?;
+            record.filter(|record| record.status == STATUS_RUNNING)
         };
-        let Some(candidate) = candidate.filter(|record| record.status == STATUS_RUNNING) else {
+        let Some(candidate) = candidate else {
             continue;
         };
-
         with_background_lifecycle_fence(env, &candidate, "ACP exit reconciliation", |_| {
-            let (removed, _assignments) = {
-                let record_lock = state.acp_record_mutation_lock(&id);
+            let binding = driver.binding();
+            let record_lock = state.acp_record_mutation_lock(&id);
+            let current_driver = || {
+                state
+                    .acp_driver(&id)
+                    .is_some_and(|active| Arc::ptr_eq(&active, &driver))
+            };
+            {
                 let _record_guard = record_lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if !state
-                    .acp_driver(&id)
-                    .is_some_and(|active| Arc::ptr_eq(&active, &driver))
-                {
+                if !current_driver() {
+                    return Ok(());
+                }
+                let store = state.open_store()?;
+                let _assignments = protect_hosted_launch(&store)?;
+                let record = reload_acp_record(&*store, &candidate)?;
+                verify_activation_binding(&*store, &record, driver.as_ref())?;
+            }
+            // This is a bounded observation, with the persona fence still held and
+            // no workspace-wide lock held across the driver call.
+            if !matches!(
+                driver.observe(&binding, EXIT_OBSERVATION_TIMEOUT),
+                Ok(AdapterReadiness::Exited)
+            ) {
+                return Ok(());
+            }
+
+            let (removed, _assignments) = {
+                let _record_guard = record_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !current_driver() {
                     return Ok(());
                 }
                 let store = state.open_store()?;
@@ -785,6 +921,9 @@ pub(crate) fn decommission_acp_http(
                 state.preflight_acp_queue_idle(&record.session_id)?;
                 state.preflight_acp_queue_retirement(&record)?;
                 if mode == DecommissionMode::Prepare {
+                    with_locked_saved_route_paths(env.route_files(), |paths| {
+                        read_locked_acp_routes(paths, &record.persona).map(|_| ())
+                    })?;
                     record.status = STATUS_DECOMMISSIONING.into();
                     record
                         .decommission_prepared_at_ms
@@ -793,15 +932,6 @@ pub(crate) fn decommission_acp_http(
                     persist_hosted_session(&*store, &record, by)?;
                     (assignments, record, agent, false)
                 } else {
-                    if env.spawn_runtime {
-                        let unit = hosted_tmux_target(&record.vendor, &record.persona);
-                        if env.runtime.exists(env.runtime.unit(&unit)) {
-                            return Err(acp_sessions::conflict(
-                                "acp_runtime_occupied",
-                                "The persona's native runtime is occupied",
-                            ));
-                        }
-                    }
                     // The endpoint may be absent in a Hub cleaning up a stopped session, but no
                     // foreign listener can own the old managed route.
                     let socket = state.acp_wire_socket().unwrap_or_default();
@@ -812,6 +942,15 @@ pub(crate) fn decommission_acp_http(
                         Some(&record),
                         &socket,
                     )?;
+                    if env.spawn_runtime {
+                        let unit = hosted_tmux_target(&record.vendor, &record.persona);
+                        if env.runtime.exists(env.runtime.unit(&unit)) {
+                            return Err(acp_sessions::conflict(
+                                "acp_runtime_occupied",
+                                "The persona's native runtime is occupied",
+                            ));
+                        }
+                    }
                     record.status = STATUS_DECOMMISSIONING.into();
                     record
                         .decommission_prepared_at_ms
@@ -890,4 +1029,240 @@ pub(crate) fn decommission_acp_http(
             prompt: None,
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acp_sessions::tests::FakeFactory;
+    use fl_core::vendor_adapter::InteractiveSessionProtocol;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn round_one_protocol_acp_resume_reuses_only_an_exact_saved_route() {
+        let home = tempfile::tempdir().unwrap();
+        let config = crate::HubServerConfig {
+            store_path: home.path().join("fixture.fls"),
+            home_override: Some(home.path().into()),
+            repo_root: home.path().into(),
+            ..Default::default()
+        };
+        let socket = home.path().join("hub-acp.sock");
+        let factory = Arc::new(FakeFactory::default());
+        factory.allow_resume.store(true, Ordering::Relaxed);
+        let state = crate::HubState::new(config.clone());
+        state.set_acp_wire_socket(Some(socket.clone()));
+        state
+            .acp_sessions
+            .registry
+            .register(InteractiveSessionProtocol::AcpV1Stdio, factory.clone());
+        crate::settings::update(
+            home.path(),
+            serde_json::from_value(serde_json::json!({"acp_opt_in":true})).unwrap(),
+        )
+        .unwrap();
+        let started = spin_up_acp_http(
+            &state,
+            &crate::api::lifecycle_env(&state),
+            &SpinUpRequest {
+                session_protocol: SessionProtocolKind::AcpV1Stdio,
+                persona: "bea".into(),
+                vendor: "claude".into(),
+                project: "test-project".into(),
+                role: "assistant".into(),
+                cwd: Some(home.path().canonicalize().unwrap().to_str().unwrap().into()),
+                posture: fl_core::permissions::Posture::Auto,
+                ..Default::default()
+            },
+            "owner",
+            Caller::Owner,
+        )
+        .unwrap();
+        let selected = get_hosted_session_by_id(&*state.open_store().unwrap(), &started.session_id)
+            .unwrap()
+            .unwrap();
+        let path = state.route_files().primary();
+        let mut table = RouteTable::read_writer_file(&path).unwrap().unwrap();
+        table.upsert_explicit(
+            "ada",
+            VendorRoute::codex("fixture-unrelated".into(), None),
+            stamp::now(),
+        );
+        let mut raw = serde_json::to_value(table).unwrap();
+        raw["entries"]["ada"]["route"]["session_protocol"] = serde_json::json!("future_v2");
+        let bytes = serde_json::to_vec(&raw).unwrap();
+        let legacy = home.path().join("legacy-routes.json");
+        std::fs::write(&legacy, &bytes).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let legacy_only = check_locked_acp_routes(
+            &[path.clone(), legacy.clone()],
+            &selected.persona,
+            &selected.session_id,
+            Some(&selected),
+            &socket,
+            true,
+        );
+        assert!(
+            matches!(
+                legacy_only,
+                Err(LifecycleError::ProtocolConflict {
+                    code: "acp_route_occupied",
+                    ..
+                })
+            ),
+            "the missing primary must not reuse the legacy route: {legacy_only:?}"
+        );
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(&legacy).unwrap(), bytes);
+        std::fs::write(&path, &bytes).unwrap();
+        drop(state);
+
+        let cold = crate::HubState::new(config);
+        cold.set_acp_wire_socket(Some(home.path().join("other-hub-acp.sock")));
+        cold.acp_sessions
+            .registry
+            .register(InteractiveSessionProtocol::AcpV1Stdio, factory.clone());
+        let read = || {
+            get_hosted_session_by_id(&*cold.open_store().unwrap(), &selected.session_id)
+                .unwrap()
+                .unwrap()
+        };
+        raw["entries"]["ada"]["unexpected_field"] = serde_json::json!(true);
+        let malformed = serde_json::to_vec(&raw).unwrap();
+        std::fs::write(&path, &malformed).unwrap();
+        assert!(RouteTable::read_dispatch_file(&path).is_err());
+        reconcile_acp_sessions_at_boot(&cold, std::slice::from_ref(&selected));
+        assert_eq!(read(), selected);
+        assert!(factory.resumes.lock().unwrap().is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), malformed);
+
+        std::fs::write(&path, &bytes).unwrap();
+        reconcile_acp_sessions_at_boot(&cold, std::slice::from_ref(&selected));
+        assert_eq!(read(), selected);
+        assert!(factory.resumes.lock().unwrap().is_empty());
+        assert!(cold.acp_driver(&selected.session_id).is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        cold.set_acp_wire_socket(Some(socket));
+        reconcile_acp_sessions_at_boot(&cold, std::slice::from_ref(&selected));
+        assert!(cold.acp_driver(&selected.session_id).is_some());
+        assert_eq!(read().status, STATUS_RUNNING);
+        assert_eq!(factory.resumes.lock().unwrap().len(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert!(RouteTable::read_writer_file(&path).is_err());
+    }
+
+    #[test]
+    fn round_one_protocol_acp_launch_refuses_quarantined_route_before_runtime_check() {
+        let home = tempfile::tempdir().unwrap();
+        let state = crate::HubState::new(crate::HubServerConfig {
+            store_path: home.path().join("fixture.fls"),
+            home_override: Some(home.path().into()),
+            repo_root: home.path().into(),
+            ..Default::default()
+        });
+        state.set_acp_wire_socket(Some(home.path().join("hub-acp.sock")));
+        let factory = Arc::new(FakeFactory::default());
+        state
+            .acp_sessions
+            .registry
+            .register(InteractiveSessionProtocol::AcpV1Stdio, factory.clone());
+        crate::settings::update(
+            home.path(),
+            serde_json::from_value(serde_json::json!({"acp_opt_in":true})).unwrap(),
+        )
+        .unwrap();
+
+        let path = state.route_files().primary();
+        let mut table = RouteTable::default();
+        table.upsert_explicit(
+            "ada",
+            VendorRoute::codex("fixture-quarantined-thread".into(), None),
+            stamp::now(),
+        );
+        table.save(Some(&path)).unwrap();
+        let mut raw = serde_json::to_value(table).unwrap();
+        raw["entries"]["ada"]["route"]["session_protocol"] = serde_json::json!("future_v2");
+        let bytes = serde_json::to_vec(&raw).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+
+        let runtime = FakeRuntime::running(&["Ada:claude"]);
+        let env = LifecycleEnv {
+            spawn_runtime: true,
+            runtime: &runtime,
+            ..crate::api::lifecycle_env(&state)
+        };
+        let result = spin_up_acp_http(
+            &state,
+            &env,
+            &SpinUpRequest {
+                session_protocol: SessionProtocolKind::AcpV1Stdio,
+                persona: "ada".into(),
+                vendor: "claude".into(),
+                project: "test-project".into(),
+                role: "assistant".into(),
+                cwd: Some(home.path().canonicalize().unwrap().to_str().unwrap().into()),
+                posture: fl_core::permissions::Posture::Auto,
+                ..Default::default()
+            },
+            "owner",
+            Caller::Owner,
+        );
+        assert_eq!(runtime.exists_calls.get(), 0, "native Host was queried");
+        assert!(
+            matches!(
+                result,
+                Err(LifecycleError::ProtocolConflict {
+                    code: "unknown_session_protocol",
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        assert!(factory.launches.lock().unwrap().is_empty());
+        assert!(factory.resumes.lock().unwrap().is_empty());
+        let store = state.open_store().unwrap();
+        assert!(store.list_agents(None, true).unwrap().is_empty());
+        assert!(list_hosted_sessions(&*store).unwrap().is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn round_one_protocol_acp_publication_requires_strict_writer_preflight() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("routes.json");
+        let mut table = RouteTable::default();
+        table.upsert_explicit(
+            "ada",
+            VendorRoute::codex("fixture-unrelated".into(), None),
+            stamp::now(),
+        );
+        let mut raw = serde_json::to_value(table).unwrap();
+        raw["entries"]["ada"]["route"]["session_protocol"] = serde_json::json!("native");
+        let bytes = serde_json::to_vec(&raw).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(
+            RouteTable::read_dispatch_file(&path)
+                .unwrap()
+                .unwrap()
+                .get("ada")
+                .is_some()
+        );
+        assert_eq!(
+            RouteTable::read_writer_file(&path).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert!(matches!(
+            check_locked_acp_routes(
+                std::slice::from_ref(&path),
+                "bea",
+                "claude:bea",
+                None,
+                &dir.path().join("hub-acp.sock"),
+                false,
+            ),
+            Err(LifecycleError::Store(_))
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
 }
